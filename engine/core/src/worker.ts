@@ -1,0 +1,534 @@
+// The worker protocol: what a worker's connection can ask for.
+
+import { type AssetEntries, assetSummary, getAsset, putAsset } from "./assets.ts";
+import {
+  get as getCatalog,
+  missingAsset,
+  isCatalogWait,
+  publish as publishCatalog,
+  recordWon,
+  validPath,
+  waitFor as catalogWaitFor,
+} from "./catalog.ts";
+import { updateCheckpoints } from "./checkpoints.ts";
+import { closeInput, findInput, recordInputDependency, submitInput } from "./inputs.ts";
+import {
+  abort,
+  cancel,
+  cancelDescendants,
+  complete,
+  executionKey,
+  latest,
+  outcome,
+  park,
+  recordDependency,
+  recordResult,
+  recordResultDependency,
+  suspend,
+} from "./lifecycle.ts";
+import type { Session, State, Retries, Tags } from "./state.ts";
+import { targetKey } from "./state.ts";
+import {
+  createChild,
+  parseCache,
+  parseConcurrency,
+  parseDefer,
+  parseStreams,
+  parseTags,
+  registerGroup,
+} from "./steps.ts";
+import type { Params } from "./steps.ts";
+import {
+  ack,
+  append,
+  closeFromWorker,
+  register,
+  streamExists,
+  subscribe,
+  unsubscribe,
+  waitKey,
+} from "./streams.ts";
+import type { Json } from "./topics.ts";
+import { type Stored, formatValue } from "./values.ts";
+
+export interface WorkerMessage {
+  id?: number;
+  request: string;
+  params: Json[];
+}
+
+export function normaliseRetries(value: Json | undefined): Retries | null {
+  if (!value) return null;
+  const r = value as Stored;
+  return {
+    limit: (r["limit"] as number | null | undefined) ?? null,
+    backoffMinMs: ((r["backoffMinMs"] ?? r["backoff_min_ms"]) as number) ?? 0,
+    backoffMaxMs: ((r["backoffMaxMs"] ?? r["backoff_max_ms"]) as number) ?? 0,
+  };
+}
+
+export function workerMessage(state: State, session: Session, message: WorkerMessage): void {
+  const { params } = message;
+  const conn = session.conn!;
+  const invalid = () => state.close(conn, "execution_invalid");
+  const owns = (id: Json | undefined) =>
+    session.running.has(id as string) || ownedByRow(state, session, id as string);
+
+  switch (message.request) {
+    case "declare_targets": {
+      const declared = params[0] as Record<string, Record<string, string[]>>;
+      session.targets = new Set(
+        Object.entries(declared).flatMap(([module, byType]) =>
+          Object.values(byType).flatMap((names) =>
+            names.map((name) => targetKey(session.workspaceId, module, name)),
+          ),
+        ),
+      );
+      session.concurrency = (params[1] as number) ?? 0;
+      state.sql.run(
+        "UPDATE sessions SET targets = ?, concurrency = ? WHERE id = ?",
+        JSON.stringify([...session.targets]),
+        session.concurrency,
+        session.id,
+      );
+      state.touchSessions(session.workspaceId);
+      return;
+    }
+    case "session_draining":
+      session.draining = true;
+      return;
+    case "started":
+      return;
+    case "record_heartbeats": {
+      const reported = params[0] as Record<string, number>;
+      for (const id of Object.keys(reported)) {
+        if (session.running.has(id)) session.running.set(id, true);
+      }
+      for (const [id, seen] of [...session.running]) {
+        if (seen && !(id in reported)) complete(state, id, { type: "abandoned" });
+      }
+      return;
+    }
+    case "put_result":
+      if (!owns(params[0])) return invalid();
+      recordResult(state, params[0] as string, {
+        type: "value",
+        value: formatValue(params[1] as Json[], state.sql),
+      });
+      return;
+    case "put_error": {
+      if (!owns(params[0])) return invalid();
+      const [type, errorMessage, frames, retryable] = params[1] as [
+        string,
+        string,
+        [string, number, string, string][],
+        boolean | undefined,
+      ];
+      recordResult(state, params[0] as string, {
+        type: "error",
+        error: {
+          type,
+          message: errorMessage,
+          frames: frames.map(([file, line, name, code]) => ({ file, line, name, code })),
+        },
+        retry: null,
+        retryable: retryable ?? null,
+      });
+      return;
+    }
+    case "put_timeout": {
+      if (!owns(params[0])) return invalid();
+      const id = params[0] as string;
+      recordResult(state, id, { type: "timeout" });
+      const key = executionKey(state, id);
+      if (key) cancelDescendants(state, key);
+      return;
+    }
+    case "suspend": {
+      if (!owns(params[0])) return invalid();
+      // A consumer that suspended mid-stream is held until the stream reaches
+      // the item it stopped at, or closes.
+      const wait = params[2] as Stored | null | undefined;
+      const valid =
+        wait?.["stream_id"] === undefined ||
+        (typeof wait["stream_id"] === "string" &&
+          Number.isInteger(wait["sequence"]) &&
+          (wait["sequence"] as number) >= 0);
+      if (!valid) return state.close(conn, "protocol_error");
+      const id = params[0] as string;
+      const dependencies =
+        typeof wait?.["stream_id"] === "string"
+          ? [waitKey(wait["stream_id"], wait["sequence"] as number)]
+          : [];
+      // One that asked for a catalog path's next version is held until the
+      // path has one newer than it could see.
+      if (wait?.["stream_id"] === undefined && wait?.["path"] !== undefined) {
+        const path = wait["path"];
+        if (!validPath(path)) return refuseCatalogWait(state, id, path);
+        dependencies.push(catalogWaitFor(state, executionKey(state, id)!, path, null));
+      }
+      const executeAfter = (params[1] as number | null) ?? null;
+      suspend(state, id, executeAfter, dependencies, false);
+      return;
+    }
+    case "catalog_publish":
+      if (!owns(params[0])) return invalid();
+      return catalogPublish(state, session, message);
+    case "catalog_get":
+      if (!owns(params[0])) return invalid();
+      return catalogGet(state, session, message);
+    case "stream_register":
+      if (!owns(params[0])) return invalid();
+      return register(state, conn, message.id!, params);
+    case "stream_append":
+      if (!owns(params[0])) return invalid();
+      return append(state, conn, params);
+    case "stream_close":
+      if (!owns(params[0])) return invalid();
+      return closeFromWorker(state, conn, params);
+    case "stream_subscribe":
+      if (!owns(params[1])) return invalid();
+      return subscribe(state, conn, params);
+    case "stream_ack":
+      if (!owns(params[0])) return invalid();
+      return ack(state, conn, params);
+    case "stream_unsubscribe":
+      if (!owns(params[0])) return invalid();
+      return unsubscribe(state, params);
+    case "submit":
+      return submit(state, session, message);
+    case "register_group": {
+      const [parent, group, name, concurrency] = params as [string, number, string | null, Json];
+      if (!owns(parent)) return invalid();
+      // Anything but a positive whole number is no limit.
+      const limit =
+        typeof concurrency === "number" && Number.isInteger(concurrency) && concurrency > 0
+          ? concurrency
+          : 0;
+      registerGroup(state, executionKey(state, parent)!, group, name ?? null, limit);
+      return;
+    }
+    case "select":
+      return select(state, session, message);
+    case "put_asset": {
+      if (!owns(params[0])) return invalid();
+      return persistAsset(state, session, message);
+    }
+    case "get_asset": {
+      if (!owns(params[1])) return invalid();
+      return readAsset(state, session, message);
+    }
+    case "cancel": {
+      const [handles, from] = params as [Stored[], string];
+      if (!owns(from)) return invalid();
+      // Only an execution or an input can be cancelled.
+      const cancellable = handles.every(
+        (h) => (h["type"] === "execution" || h["type"] === "input") && typeof h["id"] === "string",
+      );
+      if (!cancellable) return state.send(conn, [3, message.id!, "invalid_handle"]);
+      for (const handle of handles) {
+        if (handle["type"] === "execution") cancel(state, handle["id"] as string);
+        else closeInput(state, handle["id"] as string, "cancelled");
+      }
+      state.send(conn, [2, message.id!, null]);
+      return;
+    }
+    case "submit_input":
+      if (!owns(params[0])) return invalid();
+      return askInput(state, session, message);
+    case "checkpoint_update": {
+      if (!owns(params[0])) return invalid();
+      const [id, set, reset] = params as [string, Record<string, Json[]>, string[]];
+      const values = Object.fromEntries(
+        Object.entries(set ?? {}).map(([name, value]) => [name, formatValue(value, state.sql)]),
+      );
+      const result = updateCheckpoints(state, executionKey(state, id)!, values, reset ?? []);
+      if (message.id === undefined) return;
+      if (result === "completed") state.send(conn, [3, message.id, "execution_completed"]);
+      else state.send(conn, [2, message.id, null]);
+      return;
+    }
+    case "notify_terminated": {
+      for (const id of params[0] as string[]) {
+        if (session.running.has(id)) complete(state, id, { type: "crashed" });
+      }
+      return;
+    }
+    default:
+      // Not implemented yet: answer anything that's waiting for a reply.
+      if (message.id !== undefined) state.send(conn, [3, message.id, "not_implemented"]);
+  }
+}
+
+// A wait on a path that isn't one can't gate anything, and a successor that
+// isn't gated would only run at once and ask again, so the execution fails.
+// It's waiting to be stopped, which an error wouldn't do, so it's told to.
+function refuseCatalogWait(state: State, id: string, path: Json): void {
+  recordResult(state, id, {
+    type: "error",
+    error: {
+      type: "InvalidCatalogPath",
+      message: `invalid catalog path: ${JSON.stringify(path)}`,
+      frames: [],
+    },
+    retry: null,
+    retryable: false,
+  });
+  abort(state, id);
+}
+
+function catalogPublish(state: State, session: Session, message: WorkerMessage): void {
+  const [id, path, value] = message.params as [string, Json, Json[]];
+  const fail = (error: string) => state.send(session.conn!, [3, message.id!, error]);
+  if (!validPath(path)) return fail("invalid_path");
+  const stored = formatValue(value, state.sql);
+  if (missingAsset(stored)) return fail("asset_not_found");
+  const key = executionKey(state, id)!;
+  const { workspace_id } = state.sql.get<{ workspace_id: number }>(
+    "SELECT workspace_id FROM executions WHERE run_id = ? AND step = ? AND attempt = ?",
+    key.runId,
+    key.step,
+    key.attempt,
+  )!;
+  const { number } = publishCatalog(state, path, workspace_id, stored, key);
+  state.send(session.conn!, [2, message.id!, number]);
+}
+
+function catalogGet(state: State, session: Session, message: WorkerMessage): void {
+  const [id, path, number] = message.params as [string, Json, Json];
+  const fail = (error: string) => state.send(session.conn!, [3, message.id!, error]);
+  if (!validPath(path)) return fail("invalid_path");
+  const found = getCatalog(
+    state,
+    executionKey(state, id)!,
+    path,
+    typeof number === "number" ? number : null,
+  );
+  if (found === "invisible") return fail("invisible");
+  state.send(session.conn!, [2, message.id!, found as Json]);
+}
+
+function ownedByRow(state: State, session: Session, id: string): boolean {
+  const key = executionKey(state, id);
+  if (!key) return false;
+  const row = state.sql.get<{ session_id: number | null }>(
+    "SELECT session_id FROM executions WHERE run_id = ? AND step = ? AND attempt = ?",
+    key.runId,
+    key.step,
+    key.attempt,
+  );
+  return row?.session_id === session.id;
+}
+
+function submit(state: State, session: Session, message: WorkerMessage): void {
+  const [
+    module,
+    target,
+    type,
+    args,
+    parent,
+    group,
+    waitFor,
+    cache,
+    defer,
+    memo,
+    delayMs,
+    retries,
+    recurrent,
+    requires,
+    timeoutMs,
+    streams,
+    concurrency,
+  ] = message.params as [
+    string,
+    string,
+    string,
+    Json[][],
+    string,
+    Json,
+    number[] | null,
+    Json,
+    Json,
+    Params | null,
+    number | null,
+    Json,
+    boolean | null,
+    Json,
+    number | null | undefined,
+    Json,
+    Json,
+  ];
+  if (!session.running.has(parent)) return state.close(session.conn!, "execution_invalid");
+  const id = createChild(
+    state,
+    executionKey(state, parent)!,
+    session.workspaceId,
+    {
+      module,
+      target,
+      type,
+      arguments: args.map((a) => formatValue(a, state.sql)),
+      waitFor,
+      cache: parseCache(cache),
+      defer: parseDefer(defer),
+      memo,
+      delayMs,
+      retries: normaliseRetries(retries),
+      recurrent: recurrent === true,
+      requires: parseTags(requires),
+      timeoutMs: timeoutMs ?? 0,
+      streams: parseStreams(streams),
+      concurrency: parseConcurrency(concurrency),
+    },
+    group,
+  );
+  state.send(session.conn!, [2, message.id!, [id, module, target]]);
+}
+
+function persistAsset(state: State, session: Session, message: WorkerMessage): void {
+  const [from, name, entries] = message.params as [string, string | null, AssetEntries];
+  const { id, summary } = putAsset(state, name ?? null, entries);
+  const key = executionKey(state, from)!;
+  const row = state.sql.get<{ assets: string | null }>(
+    "SELECT assets FROM executions WHERE run_id = ? AND step = ? AND attempt = ?",
+    key.runId,
+    key.step,
+    key.attempt,
+  )!;
+  state.sql.run(
+    "UPDATE executions SET assets = ? WHERE run_id = ? AND step = ? AND attempt = ?",
+    JSON.stringify({ ...(row.assets ? (JSON.parse(row.assets) as Stored) : {}), [id]: summary }),
+    key.runId,
+    key.step,
+    key.attempt,
+  );
+  state.touchStep(key.run, key.step);
+  state.send(session.conn!, [
+    2,
+    message.id!,
+    [id, summary.name, summary.totalCount, summary.totalSize],
+  ]);
+}
+
+function readAsset(state: State, session: Session, message: WorkerMessage): void {
+  const [id, from] = message.params as [string, string];
+  const asset = getAsset(state, id);
+  if (!asset) return state.send(session.conn!, [3, message.id!, "not_found"]);
+  recordDependency(state, executionKey(state, from)!, id, {
+    type: "asset",
+    assetId: id,
+    asset: assetSummary(state.sql, id),
+  });
+  state.send(session.conn!, [2, message.id!, asset.entries]);
+}
+
+function askInput(state: State, session: Session, message: WorkerMessage): void {
+  const [from, template, placeholders, schema, key, title, actions, initial, requires] =
+    message.params as [
+      string,
+      string,
+      Record<string, Json[]> | null,
+      string | null,
+      string | null,
+      string | null,
+      Json,
+      Json,
+      Json,
+    ];
+  const result = submitInput(state, executionKey(state, from)!, session.workspaceId, {
+    template,
+    placeholders: Object.fromEntries(
+      Object.entries(placeholders ?? {}).map(([name, value]) => [
+        name,
+        formatValue(value, state.sql),
+      ]),
+    ),
+    schema: schema ?? null,
+    key: key ?? null,
+    title: title ?? null,
+    actions: actions ?? null,
+    initial: initial ?? null,
+    requires: parseTags(requires) as Tags,
+  });
+  state.send(
+    session.conn!,
+    "error" in result ? [3, message.id!, result.error] : [2, message.id!, result.id],
+  );
+}
+
+function select(state: State, session: Session, message: WorkerMessage): void {
+  const [handles, from, timeoutMs, suspends] = message.params as [
+    Stored[],
+    string,
+    number | null,
+    boolean,
+  ];
+  const conn = session.conn!;
+  const reply = (value: Json) => state.send(conn, [2, message.id!, value]);
+  if (!session.running.has(from)) return state.close(conn, "execution_invalid");
+  const kinds = ["execution", "input", "stream", "catalog"];
+  if (handles.some((h) => !kinds.includes(h["type"] as string))) {
+    return state.send(conn, [3, message.id!, "not_implemented"]);
+  }
+  // A catalog handle asks for the first version at a path after a number, or
+  // after whatever the execution can see. It's answered with that number.
+  const catalogs = handles.filter((h) => h["type"] === "catalog");
+  if (catalogs.some((h) => !validPath(h["path"]))) {
+    return state.send(conn, [3, message.id!, "invalid_path"]);
+  }
+  const numberOf = (h: Stored) => (h["number"] ?? null) as number | null;
+  const badNumber = (n: number | null) => n !== null && !(Number.isInteger(n) && n >= 0);
+  if (catalogs.some((h) => badNumber(numberOf(h)))) {
+    return state.close(conn, "protocol_error");
+  }
+  // A stream handle asks whether the stream has reached a sequence. It's
+  // answered without a value: the item reaches the consumer by subscription.
+  const streams = handles.filter((h) => h["type"] === "stream");
+  const sequenceOf = (h: Stored) => (h["sequence"] ?? 0) as number;
+  if (streams.some((h) => !Number.isInteger(sequenceOf(h)) || sequenceOf(h) < 0)) {
+    return state.close(conn, "protocol_error");
+  }
+  if (streams.some((h) => !streamExists(state, h["id"] as string))) {
+    return state.send(conn, [3, message.id!, "not_found"]);
+  }
+  const inputs = handles.map((h) =>
+    h["type"] === "input" ? findInput(state, h["id"] as string) : undefined,
+  );
+  if (handles.some((h, i) => h["type"] === "input" && !inputs[i])) {
+    return state.send(conn, [3, message.id!, "input_not_found"]);
+  }
+  const reader = executionKey(state, from)!;
+  for (const [index, handle] of handles.entries()) {
+    const input = inputs[index];
+    if (input) recordInputDependency(state, reader, input);
+    else if (handle["type"] === "execution") {
+      recordResultDependency(state, reader, handle["id"] as string);
+    }
+  }
+  const ids = handles.map((h) =>
+    h["type"] === "stream"
+      ? waitKey(h["id"] as string, sequenceOf(h))
+      : h["type"] === "catalog"
+        ? catalogWaitFor(state, reader, h["path"] as string, numberOf(h))
+        : latest(state, h["id"] as string),
+  );
+  for (const [index, id] of ids.entries()) {
+    const result = outcome(state, id);
+    if (!result) continue;
+    if (isCatalogWait(id)) recordWon(state, reader, id);
+    return reply({ winner: index, ...result });
+  }
+  if (timeoutMs === 0) {
+    reply(null);
+    if (suspends) suspend(state, from, null, ids, true);
+    return;
+  }
+  park(state, {
+    sessionId: session.id,
+    requestId: message.id!,
+    from,
+    handles: ids,
+    expiresAt: timeoutMs === null ? null : state.now() + timeoutMs,
+    suspend: suspends,
+  });
+}

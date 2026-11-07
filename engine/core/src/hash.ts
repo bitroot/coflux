@@ -33,8 +33,28 @@ export function utf8(text: string): Uint8Array {
   return new Uint8Array(bytes);
 }
 
+export function fromUtf8(bytes: Uint8Array): string {
+  let text = "";
+  for (let i = 0; i < bytes.length; ) {
+    const b = bytes[i]!;
+    const extra = b < 0x80 ? 0 : b < 0xe0 ? 1 : b < 0xf0 ? 2 : 3;
+    let c = extra === 0 ? b : b & (0x3f >> extra);
+    for (let j = 1; j <= extra; j++) c = (c << 6) | (bytes[i + j]! & 0x3f);
+    text += String.fromCodePoint(c);
+    i += extra + 1;
+  }
+  return text;
+}
+
 export function sha256(text: string): string {
-  const input = utf8(text);
+  return toHex(sha256Bytes(utf8(text)));
+}
+
+export function toHex(bytes: Uint8Array): string {
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+export function sha256Bytes(input: Uint8Array): Uint8Array {
   const length = ((input.length + 9 + 63) >> 6) << 6;
   const data = new Uint8Array(length);
   data.set(input);
@@ -83,12 +103,20 @@ export function sha256(text: string): string {
     h[6]! += g!;
     h[7]! += hh!;
   }
-  return [...h].map((x) => x.toString(16).padStart(8, "0")).join("");
+  const out = new Uint8Array(32);
+  const outView = new DataView(out.buffer);
+  for (let i = 0; i < 8; i++) outView.setUint32(i * 4, h[i]!);
+  return out;
 }
 
 const BASE64URL = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
 export function decodeBase64Url(text: string): string | null {
+  const bytes = base64UrlBytes(text);
+  return bytes && String.fromCharCode(...bytes);
+}
+
+export function base64UrlBytes(text: string): Uint8Array | null {
   const bytes: number[] = [];
   let bits = 0;
   let value = 0;
@@ -102,5 +130,21 @@ export function decodeBase64Url(text: string): string | null {
       bytes.push((value >> bits) & 255);
     }
   }
-  return String.fromCharCode(...bytes);
+  return new Uint8Array(bytes);
+}
+
+export function base64UrlEncode(bytes: Uint8Array): string {
+  let out = "";
+  let bits = 0;
+  let value = 0;
+  for (const byte of bytes) {
+    value = ((value << 8) | byte) & 0xffff;
+    bits += 8;
+    while (bits >= 6) {
+      bits -= 6;
+      out += BASE64URL[(value >> bits) & 63];
+    }
+  }
+  if (bits > 0) out += BASE64URL[(value << (6 - bits)) & 63];
+  return out;
 }

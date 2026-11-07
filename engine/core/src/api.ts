@@ -1,0 +1,655 @@
+// The HTTP API.
+
+import { type AssetEntries, assetExists, putAsset } from "./assets.ts";
+import { type Access, coversAny } from "./auth.ts";
+import {
+  catalogOption,
+  heads,
+  missingAsset,
+  publish as publishCatalog,
+  validPath,
+  versions,
+} from "./catalog.ts";
+import { sha256 } from "./hash.ts";
+import { closeInput, findInput, inputValue, respondInput } from "./inputs.ts";
+import { cancel, executionKey, rerun } from "./lifecycle.ts";
+import {
+  type PoolError,
+  createPool,
+  getPools,
+  parsePool,
+  parsePoolPatch,
+  parsePools,
+  replacePools,
+  setPoolEnabled,
+  updatePool,
+  validPoolName,
+} from "./pools.ts";
+import { deleteSecret, setSecret, validSecretName, validSecretValue } from "./secrets.ts";
+import type { State } from "./state.ts";
+import { QUEUE_GROUP } from "./state.ts";
+import { createToken, grants, parseScopes, revokeToken } from "./tokens.ts";
+import { createRun, parseCache, parseConcurrency, parseDefer, parseStreams, parseTags } from "./steps.ts";
+import type { Params } from "./steps.ts";
+import type { Json } from "./topics.ts";
+import { type Stored, formatValue } from "./values.ts";
+import { normaliseRetries } from "./worker.ts";
+import {
+  archiveWorkspace,
+  createWorkspace,
+  liveWorkspaceId as workspaceId,
+  pauseWorkspace,
+  resumeWorkspace,
+  updateWorkspace,
+} from "./workspaces.ts";
+
+export interface HttpRequest {
+  method: string;
+  path: string;
+  query: Record<string, string>;
+  headers: Record<string, string | undefined>;
+  body: string;
+}
+
+export interface HttpResponse {
+  status: number;
+  body?: string;
+  headers?: Record<string, string>;
+}
+
+const DEFAULT_ACTIVATION_TIMEOUT_MS = 600_000;
+const DEFAULT_RECONNECTION_TIMEOUT_MS = 30_000;
+const SESSION_ID_LENGTH = 12;
+const SECRET_LENGTH = 24;
+const IDEMPOTENCY_TTL_MS = 24 * 60 * 60 * 1000;
+
+export const json = (status: number, value: unknown): HttpResponse => ({
+  status,
+  body: JSON.stringify(value),
+  headers: { "content-type": "application/json" },
+});
+
+export const failure = (status: number, error: string, details?: unknown) =>
+  json(status, details === undefined ? { error } : { error, details });
+
+type Body = Record<string, Json>;
+
+const MAX_ASSET_ENTRIES = 1000;
+const MAX_ASSET_PATH_LENGTH = 1000;
+const MAX_ASSET_NAME_LENGTH = 200;
+const BLOB_KEY = /^[0-9a-f]{64}$/;
+
+const badRequest = (details: unknown) => failure(400, "bad_request", details);
+
+function registerManifests(state: State, body: Body): HttpResponse {
+  const workspace = workspaceId(state, body["workspaceId"]);
+  if (workspace === undefined) return failure(404, "not_found");
+  for (const [module, targets] of Object.entries(body["manifests"] as Body)) {
+    state.sql.run(
+      `INSERT INTO manifests (workspace_id, module, targets, created_at)
+       VALUES (?, ?, ?, ?)
+       ON CONFLICT (workspace_id, module) DO UPDATE
+       SET targets = excluded.targets, created_at = excluded.created_at`,
+      workspace,
+      module,
+      JSON.stringify(targets),
+      state.now(),
+    );
+  }
+  touchManifests(state, body["workspaceId"] as string);
+  return { status: 204 };
+}
+
+// The modules and workflow topics are rebuilt with the queue's, and this is rare.
+function touchManifests(state: State, workspace: string): void {
+  state.topics.touch(`workspaces/${workspace}/manifests`);
+  state.topics.touchGroup(QUEUE_GROUP, "");
+}
+
+function archiveModule(state: State, body: Body): HttpResponse {
+  const workspace = workspaceId(state, body["workspaceId"]);
+  if (workspace === undefined) return failure(404, "not_found");
+  state.sql.run(
+    "DELETE FROM manifests WHERE workspace_id = ? AND module = ?",
+    workspace,
+    body["moduleName"] as string,
+  );
+  touchManifests(state, body["workspaceId"] as string);
+  return { status: 204 };
+}
+
+function createSession(state: State, body: Body): HttpResponse {
+  const workspace = workspaceId(state, body["workspaceId"]);
+  if (workspace === undefined) return failure(404, "not_found");
+  const externalId = state.generateId("", "sessions", SESSION_ID_LENGTH);
+  const secret = state.randomId(SECRET_LENGTH);
+  const secretHash = sha256(secret);
+  const now = state.now();
+  const provides = parseTags(body["provides"]);
+  const accepts = parseTags(body["accepts"]);
+  const { id } = state.sql.get<{ id: number }>(
+    `INSERT INTO sessions (external_id, secret_hash, workspace_id, provides, accepts,
+       activation_timeout_ms, reconnection_timeout_ms, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
+    externalId,
+    secretHash,
+    workspace,
+    JSON.stringify(provides),
+    JSON.stringify(accepts),
+    DEFAULT_ACTIVATION_TIMEOUT_MS,
+    DEFAULT_RECONNECTION_TIMEOUT_MS,
+    now,
+  )!;
+  state.addSession({
+    id,
+    externalId,
+    secretHash,
+    workspaceId: workspace,
+    provides,
+    accepts,
+    targets: new Set(),
+    concurrency: 0,
+    draining: false,
+    conn: null,
+    running: new Map(),
+    executions: 0,
+    ordinals: new Map(),
+    seenWrittenAt: 0,
+    expiresAt: now + DEFAULT_ACTIVATION_TIMEOUT_MS,
+    reconnectionTimeoutMs: DEFAULT_RECONNECTION_TIMEOUT_MS,
+    lastSeenAt: now,
+    checkAt: null,
+  });
+  return json(200, { sessionId: `${externalId}.${secret}` });
+}
+
+// A JSON dict is told apart from the values the adapter encodes, as it is on the
+// way in from a worker.
+function encodeJson(value: Json): Json {
+  if (Array.isArray(value)) return value.map(encodeJson);
+  if (typeof value !== "object" || value === null) return value;
+  return {
+    type: "dict",
+    items: Object.entries(value).flatMap(([key, item]) => [key, encodeJson(item)]),
+  };
+}
+
+function parseArgument(state: State, argument: Json): Stored | string {
+  if (!Array.isArray(argument)) return "invalid";
+  const [kind, value] = argument;
+  if (kind === "asset") {
+    if (typeof value !== "string" || value.length > 100) return "invalid";
+    return formatValue(["raw", { type: "ref", index: 0 }, [["asset", value]]], state.sql);
+  }
+  if (kind !== "json") return "invalid";
+  try {
+    const data = encodeJson(JSON.parse(value as string) as Json);
+    return { type: "raw", data, references: [] };
+  } catch {
+    return "not_json";
+  }
+}
+
+function submitWorkflow(state: State, body: Body): HttpResponse {
+  const workspace = workspaceId(state, body["workspaceId"]);
+  if (workspace === undefined) return failure(404, "not_found");
+  const module = body["module"] as string;
+  const target = body["target"] as string;
+  const now = state.now();
+
+  const args: Stored[] = [];
+  const invalid: { [index: string]: string } = {};
+  for (const [index, argument] of (body["arguments"] as Json[]).entries()) {
+    const parsed = parseArgument(state, argument);
+    if (typeof parsed === "string") invalid[index] = parsed;
+    else args.push(parsed);
+  }
+  if (Object.keys(invalid).length > 0) return badRequest({ arguments: invalid });
+  const assets = args.flatMap((a) => a["references"] as Stored[]);
+  if (assets.some((reference) => !assetExists(state, reference["assetId"] as string))) {
+    return failure(404, "not_found", { arguments: "asset_unknown" });
+  }
+  const catalog = catalogOption(state, workspace, body["catalog"]);
+  if ("error" in catalog) return badRequest({ catalog: catalog.error });
+
+  const client = body["idempotencyKey"] as string | undefined;
+  const idempotencyKey = client ? sha256(`${body["workspaceId"]}\0${client}`) : null;
+  if (idempotencyKey) {
+    const existing = state.sql.get<{ external_id: string; created_at: number }>(
+      `SELECT external_id, created_at FROM runs WHERE idempotency_key = ?
+       ORDER BY created_at DESC LIMIT 1`,
+      idempotencyKey,
+    );
+    if (existing && existing.created_at > now - IDEMPOTENCY_TTL_MS) {
+      return json(200, {
+        runId: existing.external_id,
+        stepId: `${existing.external_id}:1`,
+        executionId: `${existing.external_id}:1:1`,
+      });
+    }
+  }
+
+  const run = createRun(
+    state,
+    {
+      module,
+      target,
+      type: "workflow",
+      arguments: args,
+      waitFor: (body["waitFor"] as number[] | null | undefined) ?? null,
+      cache: parseCache(body["cache"]),
+      defer: parseDefer(body["defer"]),
+      memo: (body["memo"] as Params | null | undefined) ?? null,
+      delayMs: (body["delayMs"] as number | null | undefined) ?? 0,
+      retries: normaliseRetries(body["retries"]),
+      recurrent: body["recurrent"] === true,
+      requires: parseTags(body["requires"]),
+      timeoutMs: (body["timeoutMs"] as number | null | undefined) ?? 0,
+      streams: parseStreams(body["streams"]),
+      concurrency: parseConcurrency(body["concurrency"]),
+    },
+    workspace,
+    { idempotencyKey, catalog: catalog.sequence },
+  );
+  return json(200, { runId: run, stepId: `${run}:1`, executionId: `${run}:1:1` });
+}
+
+// Relative, and staying inside whatever directory it's restored to.
+function validAssetPath(path: Json | undefined): path is string {
+  return (
+    typeof path === "string" &&
+    path !== "" &&
+    path.length <= MAX_ASSET_PATH_LENGTH &&
+    !path.includes("\\") &&
+    !path.includes("\0") &&
+    !path.split("/").some((part) => part === "" || part === "." || part === "..")
+  );
+}
+
+function parseAssetEntries(
+  value: Json | undefined,
+): { entries: AssetEntries } | { error: Json } {
+  if (!Array.isArray(value) || value.length === 0 || value.length > MAX_ASSET_ENTRIES) {
+    return { error: "invalid" };
+  }
+  const entries: AssetEntries = {};
+  for (const [index, entry] of value.entries()) {
+    const { path, blobKey, size, metadata } = (entry ?? {}) as Stored;
+    const valid =
+      validAssetPath(path) &&
+      typeof blobKey === "string" &&
+      BLOB_KEY.test(blobKey) &&
+      Number.isInteger(size) &&
+      (size as number) >= 0 &&
+      (metadata == null || (typeof metadata === "object" && !Array.isArray(metadata)));
+    if (!valid) return { error: { [index]: "invalid" } };
+    if (path in entries) return { error: "duplicate_path" };
+    entries[path] = [blobKey, size as number, metadata ?? {}];
+  }
+  return { entries };
+}
+
+function createAsset(state: State, body: Body): HttpResponse {
+  const parsed = parseAssetEntries(body["entries"]);
+  if ("error" in parsed) return badRequest({ entries: parsed.error });
+  const name = body["name"] ?? null;
+  if (name !== null && (typeof name !== "string" || name.length > MAX_ASSET_NAME_LENGTH)) {
+    return badRequest({ name: "invalid" });
+  }
+  if (workspaceId(state, body["workspaceId"]) === undefined) return failure(404, "not_found");
+  const { id, summary } = putAsset(state, name, parsed.entries);
+  return json(200, {
+    assetId: id,
+    name: summary.name,
+    totalCount: summary.totalCount,
+    totalSize: summary.totalSize,
+  });
+}
+
+function rerunStep(state: State, body: Body): HttpResponse {
+  const workspace = workspaceId(state, body["workspaceId"]);
+  if (workspace === undefined) return failure(404, "not_found");
+  const catalog = catalogOption(state, workspace, body["catalog"]);
+  if ("error" in catalog) return badRequest({ catalog: catalog.error });
+  const result = rerun(state, body["stepId"] as string, workspace);
+  if (typeof result === "string") return failure(404, "not_found");
+  // A snapshot chosen for this attempt alone. It's in place before it can be
+  // assigned, which happens once this operation is done.
+  if (catalog.sequence !== null || state.actor) {
+    const key = executionKey(state, result.executionId)!;
+    state.sql.run(
+      `UPDATE executions SET catalog_sequence = COALESCE(?, catalog_sequence), created_by = ?
+       WHERE run_id = ? AND step = ? AND attempt = ?`,
+      catalog.sequence,
+      state.actor && JSON.stringify(state.actor),
+      key.runId,
+      key.step,
+      key.attempt,
+    );
+  }
+  return json(200, result);
+}
+
+function getCatalog(state: State, body: Body): HttpResponse {
+  const workspace = workspaceId(state, body["workspaceId"]);
+  if (workspace === undefined) return failure(404, "not_found");
+  const prefix = body["prefix"];
+  if (prefix != null && typeof prefix !== "string") return badRequest({ prefix: "invalid" });
+  return json(200, { entries: heads(state, state.chain(workspace), prefix ?? null) });
+}
+
+function getCatalogVersions(state: State, body: Body): HttpResponse {
+  const { limit, before } = body;
+  const integer = (value: Json | undefined) => value == null || Number.isInteger(value);
+  if (!integer(limit)) return badRequest({ limit: "invalid" });
+  if (!integer(before)) return badRequest({ before: "invalid" });
+  const workspace = workspaceId(state, body["workspaceId"]);
+  if (workspace === undefined) return failure(404, "not_found");
+  if (!validPath(body["path"])) return badRequest({ path: "invalid" });
+  const count = Math.min((limit as number | null | undefined) || 50, 500);
+  return json(200, {
+    versions: versions(
+      state,
+      body["path"],
+      state.chain(workspace),
+      count,
+      (before as number | null | undefined) ?? null,
+    ),
+  });
+}
+
+// A value given from outside a run, the way a submitted argument is: a JSON
+// document, or an existing asset.
+function publishToCatalog(state: State, body: Body): HttpResponse {
+  const argument = parseArgument(state, body["argument"] ?? null);
+  if (typeof argument === "string") return badRequest({ argument });
+  const workspace = workspaceId(state, body["workspaceId"]);
+  if (workspace === undefined) return failure(404, "not_found");
+  const path = body["path"];
+  if (!validPath(path)) return badRequest({ path: "invalid" });
+  if (missingAsset(argument)) return failure(404, "not_found", { argument: "asset_unknown" });
+  const { version, created } = publishCatalog(state, path, workspace, argument, null);
+  return json(200, { version, created });
+}
+
+function cancelExecution(state: State, body: Body): HttpResponse {
+  const workspace = workspaceId(state, body["workspaceId"]);
+  const id = body["executionId"] as string;
+  if (workspace === undefined || !executionKey(state, id)) return failure(404, "not_found");
+  cancel(state, id, workspace);
+  return json(200, {});
+}
+
+function inputIdOf(body: Body): string | null {
+  const id = body["inputId"];
+  return typeof id === "string" ? id : null;
+}
+
+function getInput(state: State, body: Body): HttpResponse {
+  const id = inputIdOf(body);
+  if (id === null) return badRequest({ input_id: "required" });
+  const value = inputValue(state, id, false);
+  return value === undefined ? failure(404, "not_found") : json(200, value);
+}
+
+function answerInput(state: State, body: Body): HttpResponse {
+  const id = inputIdOf(body);
+  if (id === null) return badRequest({ input_id: "required" });
+  const result = respondInput(state, id, body["value"] ?? null);
+  if (result === "not_found") return failure(404, "not_found");
+  if (result === "already_responded") return failure(409, "already_responded");
+  if (typeof result === "object") return failure(422, "validation_failed", result.invalid);
+  return json(200, {});
+}
+
+function dismissInput(state: State, body: Body): HttpResponse {
+  const id = inputIdOf(body);
+  if (id === null) return badRequest({ input_id: "required" });
+  const result = closeInput(state, id, "dismissed");
+  if (result === "not_found") return failure(404, "not_found");
+  if (result === "already_responded") return failure(409, "already_responded");
+  return json(200, {});
+}
+
+// Changes a workspace named by the body, which has to be one that's still live.
+function withWorkspace(
+  state: State,
+  body: Body,
+  change: (id: number) => HttpResponse,
+): HttpResponse {
+  const id = workspaceId(state, body["workspaceId"]);
+  return id === undefined ? failure(404, "not_found") : change(id);
+}
+
+const poolFailure = (e: PoolError) => failure(e.status, e.error, e.details);
+
+// A request's errors by field, with nested ones as dotted paths, so that a bad
+// region in a pool's launcher is `pool.launcher.region`.
+function flatten(prefix: string, error: Json, out: { [field: string]: Json } = {}) {
+  if (typeof error === "object" && error !== null && !Array.isArray(error)) {
+    for (const [key, value] of Object.entries(error)) flatten(`${prefix}.${key}`, value, out);
+  } else {
+    out[prefix] = error;
+  }
+  return out;
+}
+
+// A live workspace the caller's grant covers, as its id and name.
+function workspaceFor(
+  state: State,
+  body: Body,
+): { id: number; name: string } | undefined {
+  return state.sql.get<{ id: number; name: string }>(
+    "SELECT id, name FROM workspaces WHERE external_id = ? AND state != 2",
+    (body["workspaceId"] as string) ?? "",
+  );
+}
+
+function poolOperation(state: State, name: string, body: Body, ifMatch: string | null) {
+  const workspace = workspaceFor(state, body);
+  if (name === "get_pools") {
+    if (!workspace) return failure(404, "not_found");
+    const { pools, hash } = getPools(state, workspace.id);
+    const reply = json(200, pools);
+    return { ...reply, headers: { ...reply.headers, etag: `"${hash}"` } };
+  }
+  if (name === "update_pools") {
+    const pools = parsePools(state, body["pools"]);
+    if ("error" in pools) return badRequest(flatten("pools", pools.error));
+    if (!workspace) return failure(404, "not_found");
+    const error = replacePools(state, workspace, pools.ok, ifMatch);
+    return error ? poolFailure(error) : { status: 204 };
+  }
+  if (!validPoolName(body["poolName"])) return badRequest({ poolName: "invalid" });
+  const poolName = body["poolName"];
+  switch (name) {
+    case "create_pool": {
+      const pool = parsePool(state, body["pool"]);
+      if ("error" in pool) return badRequest(flatten("pool", pool.error));
+      if (!workspace) return failure(404, "not_found");
+      const error = createPool(state, workspace, poolName, pool.ok);
+      return error ? poolFailure(error) : { status: 204 };
+    }
+    case "update_pool": {
+      if (!("pool" in body)) return badRequest({ pool: "required" });
+      const patch = parsePoolPatch(state, body["pool"]);
+      if ("error" in patch) return badRequest(flatten("pool", patch.error));
+      if (!workspace) return failure(404, "not_found");
+      const error = updatePool(state, workspace, poolName, patch.ok);
+      return error ? poolFailure(error) : { status: 204 };
+    }
+    default: {
+      if (!workspace) return failure(404, "not_found");
+      const found = setPoolEnabled(state, workspace.id, poolName, name === "enable_pool");
+      return found ? { status: 204 } : failure(404, "not_found");
+    }
+  }
+}
+
+function adminOperation(state: State, name: string, body: Body, access: Access): HttpResponse {
+  switch (name) {
+    case "create_token": {
+      if (!state.config.secret) {
+        return failure(501, "not_configured", {
+          message: "Service tokens require COFLUX_SECRET to be configured",
+        });
+      }
+      const tokenName = body["name"] ?? null;
+      if (tokenName !== null && typeof tokenName !== "string") {
+        return badRequest({ name: "invalid" });
+      }
+      const requested = body["workspaces"] == null ? null : parseScopes(body["workspaces"]);
+      if (body["workspaces"] != null && requested === null) {
+        return badRequest({ workspaces: "invalid" });
+      }
+      if (requested && !grants(access, requested)) {
+        return failure(403, "forbidden", {
+          message: "Cannot create token with broader access than your own",
+        });
+      }
+      return json(200, createToken(state, access, tokenName, requested));
+    }
+    case "revoke_token": {
+      const externalId = body["externalId"];
+      if (typeof externalId !== "string") return badRequest({ external_id: "required" });
+      const result = revokeToken(state, access, externalId);
+      if (result === "not_found") return failure(404, "not_found");
+      if (result === "forbidden") return failure(403, "forbidden");
+      return { status: 204 };
+    }
+    case "set_secret": {
+      const errors: { [field: string]: string } = {};
+      const reason = (field: string) => (body[field] == null ? "required" : "invalid");
+      const scopes = parseScopes(body["workspaces"]);
+      if (!validSecretName(body["name"])) errors["name"] = reason("name");
+      if (!validSecretValue(body["value"])) errors["value"] = reason("value");
+      if (!scopes) errors["workspaces"] = reason("workspaces");
+      if (Object.keys(errors).length > 0) return badRequest(errors);
+      const secretName = body["name"] as string;
+      const result = setSecret(state, access, scopes!, secretName, body["value"] as string);
+      if (result === "forbidden") return failure(403, "forbidden");
+      if (result === "no_secret") {
+        return badRequest({ message: "Secrets require COFLUX_SECRET to be configured" });
+      }
+      return json(200, { name: secretName, secrets: result });
+    }
+    case "delete_secret": {
+      const scopes = parseScopes(body["workspaces"]);
+      if (!validSecretName(body["name"])) return badRequest({ name: "invalid" });
+      if (!scopes) return badRequest({ workspaces: "invalid" });
+      const result = deleteSecret(state, access, scopes, body["name"] as string);
+      if (result === "forbidden") return failure(403, "forbidden");
+      if (result === "not_found") return failure(404, "not_found");
+      return json(200, { workspaces: result });
+    }
+    // Epochs are gone, and so is anything to rotate, but the super token can
+    // still ask.
+    default:
+      return access.type === "super" ? { status: 204 } : failure(403, "forbidden");
+  }
+}
+
+const ADMIN = new Set([
+  "create_token",
+  "revoke_token",
+  "set_secret",
+  "delete_secret",
+  "rotate_epoch",
+  "rotate_logs",
+]);
+const POOLS = new Set([
+  "create_pool",
+  "update_pool",
+  "update_pools",
+  "get_pools",
+  "enable_pool",
+  "disable_pool",
+]);
+const INPUTS = new Set(["get_input", "respond_input", "dismiss_input"]);
+
+// Everything that names a workspace, by id or by an input of it, needs a grant
+// that covers it.
+export function operation(
+  state: State,
+  name: string,
+  body: Body,
+  access: Access,
+  ifMatch: string | null = null,
+): HttpResponse {
+  if (ADMIN.has(name)) return adminOperation(state, name, body, access);
+  const covered = (workspaceName: string) => coversAny(access.workspaces, workspaceName);
+  if (name !== "update_workspace" && "workspaceId" in body) {
+    const workspace = workspaceFor(state, body);
+    if (workspace && !covered(workspace.name)) return failure(403, "forbidden");
+  }
+  if (INPUTS.has(name)) {
+    const input = findInput(state, inputIdOf(body) ?? "");
+    const workspace = input && state.sql.get<{ name: string }>(
+      "SELECT name FROM workspaces WHERE id = ?",
+      input.workspaceId,
+    );
+    if (workspace && !covered(workspace.name)) return failure(403, "forbidden");
+  }
+  if (POOLS.has(name)) return poolOperation(state, name, body, ifMatch);
+  switch (name) {
+    case "create_workspace": {
+      if (typeof body["name"] === "string" && !covered(body["name"])) {
+        return badRequest({ name: "restricted" });
+      }
+      const created = createWorkspace(state, body["name"], body["baseId"]);
+      return "errors" in created ? badRequest(created.errors) : json(200, created);
+    }
+    case "update_workspace":
+      return withWorkspace(state, body, (id) => {
+        const current = workspaceFor(state, body)!.name;
+        const renamed = typeof body["name"] === "string" ? body["name"] : current;
+        if (!covered(current) || !covered(renamed)) return badRequest({ name: "restricted" });
+        const errors = updateWorkspace(state, id, body["name"], body["baseId"]);
+        return errors ? badRequest(errors) : { status: 204 };
+      });
+    case "pause_workspace":
+      return withWorkspace(state, body, (id) => {
+        pauseWorkspace(state, id);
+        return { status: 204 };
+      });
+    case "resume_workspace":
+      return withWorkspace(state, body, (id) => {
+        resumeWorkspace(state, id);
+        return { status: 204 };
+      });
+    case "archive_workspace":
+      return withWorkspace(state, body, (id) =>
+        archiveWorkspace(state, id)
+          ? { status: 204 }
+          : badRequest({ workspaceId: "has_dependencies" }),
+      );
+    case "register_manifests":
+      return registerManifests(state, body);
+    case "archive_module":
+      return archiveModule(state, body);
+    case "create_asset":
+      return createAsset(state, body);
+    case "create_session":
+      return createSession(state, body);
+    case "submit_workflow":
+      return submitWorkflow(state, body);
+    case "rerun_step":
+      return rerunStep(state, body);
+    case "get_catalog":
+      return getCatalog(state, body);
+    case "get_catalog_versions":
+      return getCatalogVersions(state, body);
+    case "publish_catalog":
+      return publishToCatalog(state, body);
+    case "cancel_execution":
+      return cancelExecution(state, body);
+    case "get_input":
+      return getInput(state, body);
+    case "respond_input":
+      return answerInput(state, body);
+    case "dismiss_input":
+      return dismissInput(state, body);
+    default:
+      return failure(404, "not_found");
+  }
+}

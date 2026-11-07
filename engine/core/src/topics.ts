@@ -6,6 +6,10 @@
 // The cached value is lost across hibernation, in which case the next change sends
 // the whole value as a reset. Nothing changes while the engine sleeps, because it's
 // the only writer, so that reset is only ever a larger frame, never a surprise.
+//
+// A connection can see the workspaces its grant covers and nothing else. A topic
+// about one workspace is refused outright to a grant that doesn't cover it; one
+// that lists across workspaces is filtered, and held once per grant.
 
 import type { ConnId, Effect } from "./host.ts";
 
@@ -20,14 +24,26 @@ export type Json =
 type Update = [0, string[], Json] | [1, string[], string];
 
 export interface TopicSource {
-  // Null for a topic that doesn't exist. `part` rebuilds one key under `root`.
+  // Null for a topic that doesn't exist. `part` rebuilds one key under `root`, or
+  // gives undefined for one that's gone; without it, any change rebuilds the
+  // whole value.
   full(): Json | undefined;
   root: string[];
-  part(key: string): Json | undefined;
+  part?(key: string): Json | undefined;
+  // Turns the keys touched into the keys under `root` to rebuild, or "all" for
+  // the whole value. Without it, they're the same keys.
+  affected?(touched: Set<string>): Set<string> | "all";
+  // Topics showing the same thing from different places, to be touched as one.
+  group?: string;
+  // Whether what it shows depends on the subscriber's grant.
+  scoped?: boolean;
 }
+
+export type Route = (path: string, scopes: string[]) => TopicSource | null | "forbidden";
 
 interface Topic {
   path: string;
+  key: string;
   source: TopicSource;
   subscribers: Map<ConnId, Set<number>>;
   value: Json | undefined;
@@ -67,36 +83,61 @@ function at(value: Json, path: string[]): { [key: string]: Json } {
   return node as { [key: string]: Json };
 }
 
+const FULL = ["*"];
+
 export class Topics {
-  private readonly topics = new Map<string, Topic>();
-  private readonly connections = new Map<ConnId, Map<number, string>>();
+  // By path, and then by grant for those that are scoped.
+  private readonly topics = new Map<string, Map<string, Topic>>();
+  private readonly connections = new Map<ConnId, Map<number, Topic>>();
+  private readonly grants = new Map<ConnId, string[]>();
+  private readonly groups = new Map<string, Set<Topic>>();
 
   constructor(
-    private readonly route: (path: string) => TopicSource | null,
+    private readonly route: Route,
     private readonly emit: (effect: Effect) => void,
   ) {}
 
   // Re-establishes subscriptions after hibernation. The values come back lazily.
-  restore(conn: ConnId, subscriptions: Record<string, string>): void {
+  restore(conn: ConnId, subscriptions: Record<string, string>, scopes: string[] = FULL): void {
+    this.grants.set(conn, scopes);
     for (const [channel, path] of Object.entries(subscriptions)) {
       this.add(conn, Number(channel), path);
     }
   }
 
-  private add(conn: ConnId, channel: number, path: string): Topic | null {
-    let topic = this.topics.get(path);
+  // What a connection is granted, for as long as it's open.
+  grant(conn: ConnId, scopes: string[]): void {
+    this.grants.set(conn, scopes);
+  }
+
+  private add(conn: ConnId, channel: number, path: string): Topic | null | "forbidden" {
+    const scopes = this.grants.get(conn) ?? FULL;
+    const variants = this.topics.get(path);
+    const grantKey = scopes.join("\0");
+    let topic = variants?.get(grantKey) ?? variants?.get("");
+    // An unscoped topic is shared, but who may subscribe is still a question.
+    if (topic && !topic.source.scoped && grantKey !== "*") {
+      if (this.route(path, scopes) === "forbidden") return "forbidden";
+    }
     if (!topic) {
-      const source = this.route(path);
-      if (!source) return null;
-      topic = { path, source, subscribers: new Map(), value: undefined, dirty: new Set() };
-      this.topics.set(path, topic);
+      const source = this.route(path, scopes);
+      if (source === null || source === "forbidden") return source;
+      const key = source.scoped ? grantKey : "";
+      topic = { path, key, source, subscribers: new Map(), value: undefined, dirty: new Set() };
+      if (variants) variants.set(key, topic);
+      else this.topics.set(path, new Map([[key, topic]]));
+      if (source.group !== undefined) {
+        let group = this.groups.get(source.group);
+        if (!group) this.groups.set(source.group, (group = new Set()));
+        group.add(topic);
+      }
     }
     let channels = topic.subscribers.get(conn);
     if (!channels) topic.subscribers.set(conn, (channels = new Set()));
     channels.add(channel);
     let connection = this.connections.get(conn);
     if (!connection) this.connections.set(conn, (connection = new Map()));
-    connection.set(channel, path);
+    connection.set(channel, topic);
     return topic;
   }
 
@@ -105,12 +146,16 @@ export class Topics {
   }
 
   private attach(conn: ConnId): void {
-    const subscriptions = Object.fromEntries(this.connections.get(conn) ?? []);
-    this.emit({ type: "attach", conn, attachment: { kind: "topics", subscriptions } });
+    const subscriptions = Object.fromEntries(
+      [...(this.connections.get(conn) ?? [])].map(([channel, topic]) => [channel, topic.path]),
+    );
+    const workspaces = this.grants.get(conn) ?? FULL;
+    this.emit({ type: "attach", conn, attachment: { kind: "topics", subscriptions, workspaces } });
   }
 
-  capture(path: string): Json | undefined {
-    return this.route(path)?.full();
+  capture(path: string, scopes: string[]): Json | undefined | "forbidden" {
+    const source = this.route(path, scopes);
+    return source === "forbidden" ? source : source?.full();
   }
 
   message(conn: ConnId, text: string): void {
@@ -120,6 +165,10 @@ export class Topics {
       const topicPath = frame[2] as string | string[];
       const path = Array.isArray(topicPath) ? topicPath.join("/") : topicPath;
       const topic = this.add(conn, channel, path);
+      if (topic === "forbidden") {
+        this.send(conn, [RESPONSE.error, channel, "forbidden"]);
+        return;
+      }
       const value = topic ? (topic.value ?? topic.source.full()) : undefined;
       if (!topic || value === undefined) {
         if (topic) this.remove(conn, channel);
@@ -137,14 +186,21 @@ export class Topics {
 
   private remove(conn: ConnId, channel: number): void {
     const connection = this.connections.get(conn);
-    const path = connection?.get(channel);
-    if (path === undefined) return;
+    const topic = connection?.get(channel);
+    if (topic === undefined) return;
     connection!.delete(channel);
-    const topic = this.topics.get(path)!;
     const channels = topic.subscribers.get(conn)!;
     channels.delete(channel);
     if (channels.size === 0) topic.subscribers.delete(conn);
-    if (topic.subscribers.size === 0) this.topics.delete(path);
+    if (topic.subscribers.size > 0) return;
+    const variants = this.topics.get(topic.path)!;
+    variants.delete(topic.key);
+    if (variants.size === 0) this.topics.delete(topic.path);
+    const { group } = topic.source;
+    if (group === undefined) return;
+    const topics = this.groups.get(group)!;
+    topics.delete(topic);
+    if (topics.size === 0) this.groups.delete(group);
   }
 
   closed(conn: ConnId): void {
@@ -152,22 +208,37 @@ export class Topics {
       this.remove(conn, channel);
     }
     this.connections.delete(conn);
+    this.grants.delete(conn);
   }
 
   touch(path: string, key?: string): void {
-    const topic = this.topics.get(path);
-    if (!topic || topic.dirty === "all") return;
-    if (key === undefined) topic.dirty = "all";
-    else topic.dirty.add(key);
+    for (const topic of this.topics.get(path)?.values() ?? []) {
+      if (topic.dirty === "all") continue;
+      if (key === undefined) topic.dirty = "all";
+      else topic.dirty.add(key);
+    }
+  }
+
+  private *all(): Generator<Topic> {
+    for (const variants of this.topics.values()) yield* variants.values();
+  }
+
+  touchGroup(group: string, key: string): void {
+    for (const topic of this.groups.get(group) ?? []) {
+      if (topic.dirty !== "all") topic.dirty.add(key);
+    }
   }
 
   flush(): void {
-    for (const topic of this.topics.values()) {
-      const { dirty } = topic;
+    for (const topic of this.all()) {
+      let { dirty } = topic;
       if (dirty !== "all" && dirty.size === 0) continue;
       topic.dirty = new Set();
+      if (topic.value !== undefined && dirty !== "all" && topic.source.affected) {
+        dirty = topic.source.affected(dirty);
+      }
 
-      if (topic.value === undefined || dirty === "all") {
+      if (topic.value === undefined || dirty === "all" || !topic.source.part) {
         const value = topic.source.full();
         if (value === undefined) continue;
         if (topic.value === undefined) {
@@ -185,8 +256,14 @@ export class Topics {
       const updates: Update[] = [];
       const parent = at(topic.value, topic.source.root);
       for (const key of dirty) {
-        const value = topic.source.part(key);
-        if (value === undefined) continue;
+        const value = topic.source.part!(key);
+        if (value === undefined) {
+          if (key in parent) {
+            updates.push([1, topic.source.root, key]);
+            delete parent[key];
+          }
+          continue;
+        }
         const path = [...topic.source.root, key];
         if (key in parent) diff(path, parent[key]!, value, updates);
         else updates.push([0, path, value]);
@@ -209,6 +286,6 @@ export class Topics {
 
   // Forgets every cached value, as hibernation would.
   dropValues(): void {
-    for (const topic of this.topics.values()) topic.value = undefined;
+    for (const topic of this.all()) topic.value = undefined;
   }
 }

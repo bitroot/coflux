@@ -1,0 +1,136 @@
+// Matching what's ready to run with the workers that can run it.
+
+import { resolvePin } from "./catalog.ts";
+import { startingCheckpoints } from "./checkpoints.ts";
+import { hold, holdBack } from "./limits.ts";
+import { started } from "./reuse.ts";
+import type { Queued, Session, State, StreamsConfig, Tags } from "./state.ts";
+import type { Json } from "./topics.ts";
+import { WORKSPACE_ACTIVE, targetKey } from "./state.ts";
+import type { Stored } from "./values.ts";
+import { wireValue } from "./values.ts";
+
+function tagsMatch(have: Tags, want: Tags): boolean {
+  return Object.entries(want).every(([key, values]) =>
+    (have[key] ?? []).some((value) => values.includes(value)),
+  );
+}
+
+// Requirements are met by what a session provides or accepts, and a session that
+// accepts a tag takes only work that asks for it.
+function canRun(session: Session, requires: Tags): boolean {
+  const offers = { ...session.provides };
+  for (const [key, values] of Object.entries(session.accepts)) {
+    offers[key] = [...new Set([...(offers[key] ?? []), ...values])];
+  }
+  return tagsMatch(offers, requires) && tagsMatch(requires, session.accepts);
+}
+
+export function sessionFor(state: State, queued: Queued): Session | null {
+  if (state.workspaces.get(queued.workspaceId)?.state !== WORKSPACE_ACTIVE) return null;
+  const key = targetKey(queued.workspaceId, queued.module, queued.target);
+  const requires = queued.options.effectiveRequires ?? {};
+  let best: Session | null = null;
+  for (const session of state.sessions.values()) {
+    if (session.conn === null || session.draining) continue;
+    if (!session.targets.has(key)) continue;
+    const full = session.concurrency > 0 && session.running.size >= session.concurrency;
+    if (full || !canRun(session, requires)) continue;
+    if (!best || session.running.size < best.running.size) best = session;
+  }
+  return best;
+}
+
+// Limits are checked before a worker is looked for, so that what's held back by
+// one never takes a worker's slot.
+export function assign(state: State): void {
+  for (const [key, queue] of state.queues) {
+    while (queue.length > 0) {
+      const head = queue[0]!;
+      if (holdBack(state, head)) {
+        queue.shift();
+        continue;
+      }
+      const session = sessionFor(state, head);
+      if (!session) break;
+      assignTo(state, queue.shift()!, session);
+    }
+    if (queue.length === 0) state.queues.delete(key);
+  }
+}
+
+function assignTo(state: State, queued: Queued, session: Session): void {
+  const { runExternalId, step, attempt } = queued;
+  const now = state.now();
+  // The catalog it reads is fixed now, for its whole life.
+  const pin = resolvePin(state, { runId: queued.runId, run: runExternalId, step, attempt });
+  session.executions++;
+  state.sql.run(
+    `UPDATE executions SET session_id = ?, assigned_at = ?, catalog_sequence = ?, ordinal = ?
+     WHERE run_id = ? AND step = ? AND attempt = ?`,
+    session.id,
+    now,
+    pin,
+    session.executions,
+    queued.runId,
+    step,
+    attempt,
+  );
+  const id = `${runExternalId}:${step}:${attempt}`;
+  started(state, id);
+  hold(state, queued);
+  session.running.set(id, false);
+  session.ordinals.set(id, session.executions);
+  state.touchSessions(session.workspaceId);
+  if (session.checkAt === null) {
+    session.lastSeenAt = now;
+    session.checkAt = now + LIVENESS_TIMEOUT_MS;
+    // A worker that runs one thing at a time starts work from idle every time, so
+    // this is only written when what's stored has gone stale, not per execution.
+    // Stale by up to half the timeout is safe: a worker that's busy heartbeats far
+    // more often than that, so it's heard from again before a check could fail.
+    if (now - session.seenWrittenAt > LIVENESS_TIMEOUT_MS / 2) writeSeen(state, session, now);
+  }
+  const workspace = state.sql.get<{ external_id: string }>(
+    "SELECT external_id FROM workspaces WHERE id = ?",
+    queued.workspaceId,
+  )!;
+  state.command(session.conn!, "execute", [
+    id,
+    queued.module,
+    queued.target,
+    (JSON.parse(queued.arguments) as Stored[]).map(wireValue),
+    runExternalId,
+    workspace.external_id,
+    queued.options.timeoutMs ?? 0,
+    streamsWire(queued.options.streams),
+    startingCheckpoints(
+      state,
+      { runId: queued.runId, run: runExternalId, step, attempt },
+      queued.workspaceId,
+    ),
+  ]);
+  state.touchStep(runExternalId, step);
+}
+
+function streamsWire(streams: StreamsConfig | undefined): Json {
+  if (!streams) return null;
+  return streams.timeoutMs === null
+    ? { buffer: streams.buffer }
+    : { buffer: streams.buffer, timeout_ms: streams.timeoutMs };
+}
+
+export function writeSeen(state: State, session: Session, at: number): void {
+  state.sql.run(
+    "UPDATE sessions SET seen_at = ?, executions = ? WHERE id = ?",
+    at,
+    session.executions,
+    session.id,
+  );
+  session.seenWrittenAt = at;
+}
+
+// How long a worker with something running can stay silent. It heartbeats every
+// 5s while it has work. A socket can't be relied on to report this: one whose
+// client vanishes without closing stays open, and nothing tells the server.
+export const LIVENESS_TIMEOUT_MS = 30_000;

@@ -91,4 +91,275 @@ export const migrations: readonly string[] = [
   -- history. Costs two writes per execution: one in, one out.
   CREATE INDEX executions_active ON executions (created_at) WHERE completed_at IS NULL;
   `,
+  `
+  ALTER TABLE steps ADD COLUMN options TEXT NOT NULL DEFAULT '{}';
+  ALTER TABLE executions ADD COLUMN successor INTEGER;
+
+  ALTER TABLE runs ADD COLUMN idempotency_key TEXT;
+  CREATE INDEX runs_idempotency_key ON runs (idempotency_key)
+    WHERE idempotency_key IS NOT NULL;
+
+  -- What an execution is held back for. A row goes when what it names has an
+  -- answer, so anything here is still pending. Waits in a select are any-of:
+  -- first wins, and the others go with it. Depends on an external id, because
+  -- the execution it names may be in another run.
+  CREATE TABLE execution_waits (
+    run_id INTEGER NOT NULL,
+    step INTEGER NOT NULL,
+    attempt INTEGER NOT NULL,
+    dependency TEXT NOT NULL,
+    any_of INTEGER NOT NULL,
+    PRIMARY KEY (run_id, step, attempt, dependency)
+  ) STRICT, WITHOUT ROWID;
+
+  CREATE INDEX execution_waits_dependency ON execution_waits (dependency);
+
+  -- Calls blocked on a result. These last as long as the socket they came in on,
+  -- which can be longer than memory: the engine can lose its memory with it open,
+  -- and a worker only sends a call again if its connection dropped.
+  CREATE TABLE parked_calls (
+    session_id INTEGER NOT NULL,
+    request_id INTEGER NOT NULL,
+    source TEXT NOT NULL,
+    handles TEXT NOT NULL,
+    expires_at INTEGER,
+    suspend INTEGER NOT NULL,
+    PRIMARY KEY (session_id, request_id)
+  ) STRICT, WITHOUT ROWID;
+  `,
+  `
+  -- When a session with work running was last known to be alive. Silence is what
+  -- lets an engine be unloaded, so memory can't be what remembers this. Written when
+  -- work starts and when a liveness check passes, not for every message.
+  ALTER TABLE sessions ADD COLUMN seen_at INTEGER;
+  `,
+  `
+  -- What a run was started with, and by what: requires and memo, which its steps
+  -- inherit, and the execution that spawned it, by external id since it's in
+  -- another run. JSON, because they're only read with the run.
+  ALTER TABLE runs ADD COLUMN options TEXT NOT NULL DEFAULT '{}';
+
+  -- Memo hits are found through this on every memoised submit. Partial, so that
+  -- only memoised steps pay for it.
+  ALTER TABLE steps ADD COLUMN memo_key TEXT;
+  CREATE INDEX steps_memo ON steps (run_id, memo_key) WHERE memo_key IS NOT NULL;
+
+  -- Steps this attempt is linked to without having created them: memo hits on a
+  -- step of another parent. [step, attempt, group].
+  ALTER TABLE executions ADD COLUMN links TEXT;
+  -- What this attempt persisted: asset id -> summary.
+  ALTER TABLE executions ADD COLUMN assets TEXT;
+
+  -- What an attempt has read: the run topic's dependencies. Rows rather than JSON
+  -- on the attempt, because a parent reading each of thousands of children would
+  -- rewrite an ever larger row every time, and eventually outgrow it. The detail
+  -- is what the topic shows, so it survives what it names being archived.
+  CREATE TABLE execution_dependencies (
+    run_id INTEGER NOT NULL,
+    step INTEGER NOT NULL,
+    attempt INTEGER NOT NULL,
+    dependency TEXT NOT NULL,
+    detail TEXT NOT NULL,
+    PRIMARY KEY (run_id, step, attempt, dependency)
+  ) STRICT, WITHOUT ROWID;
+
+  -- Written when a cacheable step succeeds. Self-contained, so that a hit is one
+  -- primary key lookup and never needs the run that produced it, which may be in
+  -- cold storage. The result carries everything it refers to, assets included.
+  CREATE TABLE cache_entries (
+    cache_key TEXT NOT NULL,
+    workspace_id INTEGER NOT NULL,
+    execution TEXT NOT NULL,
+    module TEXT NOT NULL,
+    target TEXT NOT NULL,
+    result TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (cache_key, workspace_id)
+  ) STRICT, WITHOUT ROWID;
+
+  -- One row per asset, whatever it holds: a row per file was most of the database
+  -- in practice. The id is derived from the contents, which is what dedupes them,
+  -- with no hash column or index to pay for.
+  CREATE TABLE assets (
+    external_id TEXT PRIMARY KEY,
+    name TEXT,
+    entries TEXT NOT NULL,
+    total_count INTEGER NOT NULL,
+    total_size INTEGER NOT NULL,
+    created_at INTEGER NOT NULL
+  ) STRICT, WITHOUT ROWID;
+  `,
+  `
+  -- Questions a run asks a person. They're the run's history, so they're keyed
+  -- by it. What was asked is JSON, as it's only ever read whole. Submitters are
+  -- the run's attempts that asked it ([step, attempt]), and dependents the
+  -- executions, from any run, that have waited on it: an answer changes what
+  -- each of them shows. Written rarely, at human pace, so JSON is cheaper than
+  -- rows for both.
+  CREATE TABLE inputs (
+    run_id INTEGER NOT NULL,
+    number INTEGER NOT NULL,
+    workspace_id INTEGER NOT NULL,
+    key TEXT,
+    details TEXT NOT NULL,
+    submitters TEXT NOT NULL,
+    dependents TEXT NOT NULL DEFAULT '[]',
+    response TEXT,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (run_id, number)
+  ) STRICT, WITHOUT ROWID;
+
+  -- The checkpoint an attempt holds: every name it carries forward, with null
+  -- for one it reset. Null for an attempt that never wrote, which then holds
+  -- whatever it was handed. One column rather than a row per name, because
+  -- they're written often and always read whole.
+  ALTER TABLE executions ADD COLUMN checkpoints TEXT;
+  `,
+  `
+  -- The groups an attempt opened for its children: id -> [name, concurrency].
+  -- JSON on the attempt, like its links, as they're written rarely and read with it.
+  ALTER TABLE executions ADD COLUMN groups TEXT;
+  `,
+  `
+  -- A step's streams, by their index within it. Registrations are the attempts
+  -- that produced into it, in order, as [attempt, buffer, timeout_ms, head when
+  -- it registered]: the last one's config is in force. JSON, as there are only
+  -- more after a suspend. The closure says why, with the error if it errored.
+  CREATE TABLE streams (
+    run_id INTEGER NOT NULL,
+    step INTEGER NOT NULL,
+    idx INTEGER NOT NULL,
+    workspace_id INTEGER NOT NULL,
+    position INTEGER NOT NULL,
+    registrations TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    closed_at INTEGER,
+    closed_by INTEGER,
+    reason TEXT,
+    error TEXT,
+    PRIMARY KEY (run_id, step, idx)
+  ) STRICT, WITHOUT ROWID;
+
+  CREATE TABLE stream_items (
+    run_id INTEGER NOT NULL,
+    step INTEGER NOT NULL,
+    idx INTEGER NOT NULL,
+    sequence INTEGER NOT NULL,
+    attempt INTEGER NOT NULL,
+    value TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (run_id, step, idx, sequence)
+  ) STRICT, WITHOUT ROWID;
+
+  -- Open subscriptions, by consumer attempt and the id it gave. Gone when it
+  -- ends, so a wake reads only what's live. Where delivery had got to is
+  -- written when it starts and then only occasionally: see streams.ts. The
+  -- stream is by external id, as it may be another run's.
+  CREATE TABLE stream_subscriptions (
+    run_id INTEGER NOT NULL,
+    step INTEGER NOT NULL,
+    attempt INTEGER NOT NULL,
+    subscription INTEGER NOT NULL,
+    stream TEXT NOT NULL,
+    stride TEXT,
+    prefetch INTEGER NOT NULL,
+    cursor INTEGER NOT NULL,
+    delivered INTEGER NOT NULL,
+    acked INTEGER NOT NULL,
+    acked_seq INTEGER NOT NULL,
+    PRIMARY KEY (run_id, step, attempt, subscription)
+  ) STRICT, WITHOUT ROWID;
+  `,
+  `
+  -- The catalog: one row per publish at a path. It isn't run history, so it
+  -- stays hot however old it is, and each value is stored whole on its row, as
+  -- the run that published it may be in cold storage. The id is the catalog's
+  -- clock: rows are never deleted, so it only goes up. The number is the
+  -- per-path ordinal people use (path@6), allocated once across workspaces, so
+  -- within a path number order and id order agree. Published by an execution's
+  -- external id, or null for one published through the API.
+  CREATE TABLE catalog_versions (
+    id INTEGER PRIMARY KEY,
+    path TEXT NOT NULL,
+    number INTEGER NOT NULL,
+    workspace_id INTEGER NOT NULL,
+    value TEXT NOT NULL,
+    published_by TEXT,
+    created_at INTEGER NOT NULL
+  ) STRICT;
+
+  CREATE UNIQUE INDEX catalog_versions_path ON catalog_versions (path, number);
+
+  -- The catalog an execution reads, as a catalog_versions id: a snapshot chosen
+  -- for it when it's created, or else the one fixed when it's assigned.
+  ALTER TABLE executions ADD COLUMN catalog_sequence INTEGER;
+  -- The versions this attempt published, by id. JSON, as they're few and
+  -- only read with the attempt.
+  ALTER TABLE executions ADD COLUMN published TEXT;
+  `,
+  `
+  -- Service tokens. Found by the hash of their random part, on every request
+  -- that carries one. Who made one is a principal as JSON, {type, externalId},
+  -- as it is wherever something records who did it. Times are in seconds, as
+  -- the topics have always shown them.
+  CREATE TABLE tokens (
+    id INTEGER PRIMARY KEY,
+    external_id TEXT NOT NULL UNIQUE,
+    token_hash TEXT NOT NULL UNIQUE,
+    name TEXT,
+    workspaces TEXT,
+    created_by TEXT,
+    created_at INTEGER NOT NULL,
+    expires_at INTEGER,
+    revoked_at INTEGER
+  ) STRICT;
+
+  -- One current value per name and scope, encrypted. Nothing older is kept.
+  CREATE TABLE secrets (
+    name TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    nonce BLOB NOT NULL,
+    ciphertext BLOB NOT NULL,
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    updated_by TEXT,
+    PRIMARY KEY (name, scope)
+  ) STRICT, WITHOUT ROWID;
+
+  -- Studio's public keys, kid -> Ed25519 key, as last fetched. One row.
+  CREATE TABLE studio_keys (
+    id INTEGER PRIMARY KEY CHECK (id = 0),
+    keys TEXT NOT NULL,
+    fetched_at INTEGER NOT NULL
+  ) STRICT;
+
+  -- Pool definitions, as the API gives them back.
+  CREATE TABLE pools (
+    workspace_id INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    definition TEXT NOT NULL,
+    disabled INTEGER NOT NULL DEFAULT 0,
+    updated_at INTEGER NOT NULL,
+    updated_by TEXT,
+    PRIMARY KEY (workspace_id, name)
+  ) STRICT, WITHOUT ROWID;
+
+  -- Who started a run is in its options. Its workspace and root target are
+  -- columns, so that a workflow's recent runs are found without a scan.
+  ALTER TABLE runs ADD COLUMN workspace_id INTEGER;
+  ALTER TABLE runs ADD COLUMN module TEXT;
+  ALTER TABLE runs ADD COLUMN target TEXT;
+  CREATE INDEX runs_target ON runs (workspace_id, module, target, created_at);
+
+  -- Who asked for an attempt, where someone did: a re-run.
+  ALTER TABLE executions ADD COLUMN created_by TEXT;
+  -- Who published a version through the API.
+  ALTER TABLE catalog_versions ADD COLUMN created_by TEXT;
+  -- How many executions a session has been given, and which of them an
+  -- execution was. The count is only written when an execution ends that
+  -- nothing still running could tell it from: see lifecycle.ts.
+  ALTER TABLE sessions ADD COLUMN executions INTEGER NOT NULL DEFAULT 0;
+  ALTER TABLE executions ADD COLUMN ordinal INTEGER;
+  `,
 ];

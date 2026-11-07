@@ -1,0 +1,662 @@
+// Pool configuration: what each pool in a workspace is, stored as the API gives
+// it back. Nothing here launches anything yet.
+//
+// A definition is `{modules, provides, accepts, launcher}` plus the lifecycle
+// settings a pool can override. A launcher names secrets rather than holding
+// them, and a pool that names one its workspace can't see is refused when it's
+// saved, rather than found out when it's used.
+
+import { sha256 } from "./hash.ts";
+import { secretExists, validSecretName } from "./secrets.ts";
+import type { State } from "./state.ts";
+import { parseTags } from "./steps.ts";
+import type { Json } from "./topics.ts";
+
+type Obj = { [key: string]: Json };
+// Reasons by field, nested as the request is.
+type Errors = { [field: string]: Json };
+type Parsed<T> = { ok: T } | { error: Json };
+
+const POOL_NAME = /^[a-z][a-z0-9_-]{0,19}$/i;
+const MODULE_NAME = /^[a-z_][a-z0-9_]*(\.[a-z_][a-z0-9_]*)*$/i;
+const REGION = /^[a-z0-9-]{1,30}$/;
+const IAM_ROLE_ARN = /^arn:aws[a-z-]*:iam::\d{12}:role\/[\w+=,.@/-]+$/;
+const EXTERNAL_ID = /^[\w+=,.@:/-]{2,1224}$/;
+const LAMBDA_QUALIFIER = /^(\$LATEST|[0-9]+|[a-zA-Z0-9_-]{1,128})$/;
+const ECS_LAUNCH_TYPES = ["FARGATE", "EC2", "EXTERNAL"];
+const PULL_POLICIES = ["Always", "Never", "IfNotPresent"];
+const LAUNCHER_TYPES = ["docker", "process", "kubernetes", "ecs", "lambda"];
+const LAUNCH_POLICIES = ["gradual", "demand"];
+
+export const validPoolName = (name: Json | undefined): name is string =>
+  typeof name === "string" && POOL_NAME.test(name);
+
+const isObj = (value: Json | undefined): value is Obj =>
+  typeof value === "object" && value !== null && !Array.isArray(value);
+
+const isStringList = (value: Json | undefined, max: number) =>
+  Array.isArray(value) &&
+  value.length > 0 &&
+  value.length <= max &&
+  value.every((v) => typeof v === "string" && v !== "");
+
+// Field checks, each giving a reason or null. The reasons are a small fixed set,
+// so that a client can show them without parsing prose.
+
+interface StringRules {
+  nonEmpty?: boolean;
+  max?: number;
+  match?: RegExp;
+  secretName?: boolean;
+  prefixes?: string[];
+}
+
+type Check = (value: Json) => string | null;
+
+const string =
+  (rules: StringRules = {}): Check =>
+  (value) => {
+    if (typeof value !== "string") return "invalid";
+    if (rules.nonEmpty && value === "") return "required";
+    if (rules.max !== undefined && [...value].length > rules.max) return "too_long";
+    if (rules.match && !rules.match.test(value)) return "malformed";
+    if (rules.secretName && !validSecretName(value)) return "malformed";
+    if (rules.prefixes && !rules.prefixes.some((p) => value.startsWith(p))) return "malformed";
+    return null;
+  };
+
+const boolean: Check = (value) => (typeof value === "boolean" ? null : "invalid");
+
+const integer =
+  (min?: number): Check =>
+  (value) => {
+    if (!Number.isInteger(value)) return "invalid";
+    return min !== undefined && (value as number) < min ? "out_of_range" : null;
+  };
+
+const oneOf =
+  (values: string[]): Check =>
+  (value) =>
+    values.includes(value as string) ? null : "unknown_value";
+
+const list =
+  (max?: number): Check =>
+  (value) =>
+    !Array.isArray(value) ? "invalid" : max !== undefined && value.length > max ? "too_many" : null;
+
+const stringList =
+  (min?: number): Check =>
+  (value) => {
+    if (!Array.isArray(value)) return "invalid";
+    if (min !== undefined && value.length < min) return "required";
+    return value.every((v) => typeof v === "string") ? null : "invalid";
+  };
+
+const idList =
+  (max: number): Check =>
+  (value) =>
+    isStringList(value, max) ? null : "invalid";
+
+const object: Check = (value) => (isObj(value) ? null : "invalid");
+
+const envMap =
+  (secrets: boolean): Check =>
+  (value) => {
+    if (!isObj(value)) return "invalid";
+    const entries = Object.entries(value);
+    if (entries.some(([, v]) => (secrets ? !validSecretName(v) : typeof v !== "string"))) {
+      return "invalid";
+    }
+    return entries.some(([k]) => k.startsWith("COFLUX_")) ? "reserved" : null;
+  };
+
+// [field, check, required]. Order is the order errors are reported in.
+type Spec = [string, Check, boolean?][];
+
+const SPECS: { [type: string]: Spec } = {
+  docker: [
+    ["image", string({ max: 200 }), true],
+    ["dockerHost", string({ max: 200 })],
+    ["networkMode", string({ max: 200 })],
+  ],
+  process: [["directory", string({ max: 500 }), true]],
+  kubernetes: [
+    ["image", string({ max: 200 }), true],
+    ["namespace", string({ max: 253 })],
+    ["serviceAccount", string({ max: 253 })],
+    ["apiServer", string({ max: 500 })],
+    ["tokenSecret", string({ secretName: true })],
+    ["caCert", string()],
+    ["insecure", boolean],
+    ["imagePullPolicy", oneOf(PULL_POLICIES)],
+    ["nodeSelector", object],
+    ["tolerations", list()],
+    ["imagePullSecrets", stringList()],
+    ["hostAliases", list()],
+    ["resources", object],
+    ["labels", envMap(false)],
+    ["annotations", envMap(false)],
+    ["activeDeadlineSeconds", integer(1)],
+    ["volumes", list()],
+    ["volumeMounts", list()],
+  ],
+  ecs: [
+    ["cluster", string({ nonEmpty: true, max: 255 }), true],
+    ["taskDefinition", string({ nonEmpty: true, max: 500 }), true],
+    ["region", string({ match: REGION }), true],
+    ["containerName", string({ max: 255 })],
+    ["launchType", oneOf(ECS_LAUNCH_TYPES)],
+    ["capacityProvider", string({ max: 255 })],
+    ["subnets", idList(16)],
+    ["securityGroups", idList(5)],
+    ["assignPublicIp", boolean],
+    ["platformVersion", string({ max: 50 })],
+    ["credentialsSecret", string({ secretName: true })],
+    ["roleArn", string({ max: 2048, match: IAM_ROLE_ARN })],
+    ["roleExternalId", string({ match: EXTERNAL_ID })],
+    ["endpoint", string({ max: 500, prefixes: ["http://", "https://"] })],
+  ],
+  lambda: [
+    ["function", string({ nonEmpty: true, max: 170 }), true],
+    ["region", string({ match: REGION }), true],
+    ["qualifier", string({ match: LAMBDA_QUALIFIER })],
+    ["credentialsSecret", string({ secretName: true })],
+    ["roleArn", string({ max: 2048, match: IAM_ROLE_ARN })],
+    ["roleExternalId", string({ match: EXTERNAL_ID })],
+    ["endpoint", string({ max: 500, prefixes: ["http://", "https://"] })],
+  ],
+};
+
+const COMMON: Spec = [
+  ["serverHost", string({ max: 200 })],
+  ["serverSecure", boolean],
+  ["adapter", stringList(1)],
+  ["concurrency", integer(1)],
+  ["env", envMap(false)],
+  ["envSecrets", envMap(true)],
+];
+
+// Flags that are only kept when they're set.
+const TRUE_ONLY = new Set(["insecure", "assignPublicIp"]);
+
+function parseLauncher(state: State, value: Json): Parsed<Obj | null> {
+  if (value === null) return { ok: null };
+  if (!isObj(value)) return { error: "invalid" };
+  const type = value["type"] as string;
+  const allowed = state.config.launcherTypes ?? [];
+  if (!LAUNCHER_TYPES.includes(type) || !allowed.includes(type)) return { error: "invalid" };
+  const input = { ...value };
+  // A lone ID is accepted where a list is expected, so `--set subnets=subnet-1`
+  // works without JSON.
+  if (type === "ecs") {
+    for (const field of ["subnets", "securityGroups"]) {
+      if (typeof input[field] === "string") input[field] = [input[field]];
+    }
+  }
+  const launcher: Obj = { type };
+  for (const [field, check, required] of [...SPECS[type]!, ...COMMON]) {
+    const given = input[field];
+    if (given === undefined || given === null) {
+      if (required) return { error: { [field]: "required" } };
+      continue;
+    }
+    const reason = check(given);
+    if (reason) return { error: { [field]: reason } };
+    if (TRUE_ONLY.has(field) && given !== true) continue;
+    launcher[field] = given;
+  }
+  if (type === "ecs") {
+    // A capacity provider strategy decides the launch type itself.
+    if (launcher["capacityProvider"] !== undefined && launcher["launchType"] !== undefined) {
+      return { error: { capacityProvider: "exclusive", launchType: "exclusive" } };
+    }
+  }
+  if ((type === "ecs" || type === "lambda") && launcher["roleExternalId"] !== undefined) {
+    // An external ID is something to assume a role with, so it needs one.
+    if (launcher["roleArn"] === undefined) return { error: { roleArn: "required" } };
+  }
+  return { ok: launcher };
+}
+
+// A pool's modules are names, not patterns: a name already covers its
+// submodules, and none at all is everything.
+function parseModules(value: Json): Parsed<string[]> {
+  const modules = Array.isArray(value) ? value : [value];
+  return modules.every((m) => typeof m === "string" && m.length <= 100 && MODULE_NAME.test(m))
+    ? { ok: modules as string[] }
+    : { error: "invalid" };
+}
+
+function parseTagSet(value: Json): Parsed<Json> {
+  if (value === null) return { ok: {} };
+  if (!isObj(value) || Object.keys(value).length > 10) return { error: "invalid" };
+  const tags = parseTags(value);
+  const valid = Object.entries(tags).every(
+    ([key, values]) =>
+      /^[a-z0-9_-]{1,20}$/i.test(key) &&
+      values.length <= 10 &&
+      values.every((v) => /^[a-z0-9_-]{1,30}$/i.test(v)),
+  );
+  return valid ? { ok: tags as unknown as Json } : { error: "invalid" };
+}
+
+const parseIdleTimeout = (value: Json): Parsed<Json> =>
+  Number.isInteger(value) && (value as number) >= 0 ? { ok: value } : { error: "invalid" };
+
+const parsePositive = (value: Json): Parsed<Json> =>
+  Number.isInteger(value) && (value as number) >= 1 ? { ok: value } : { error: "invalid" };
+
+const parsePolicy = (value: Json): Parsed<Json> =>
+  LAUNCH_POLICIES.includes(value as string) ? { ok: value } : { error: "invalid" };
+
+const SETTINGS: [string, (value: Json) => Parsed<Json>][] = [
+  ["idleTimeoutMs", parseIdleTimeout],
+  ["launchPolicy", parsePolicy],
+  ["maxWorkers", parsePositive],
+  ["maxExecutions", parsePositive],
+  ["maxDurationMs", parsePositive],
+];
+
+export function parsePool(state: State, value: Json | undefined): Parsed<Obj> {
+  if (!isObj(value)) return { error: "invalid" };
+  const pool: Obj = { modules: [], provides: {}, accepts: {} };
+  const fields: [string, (value: Json) => Parsed<Json>][] = [
+    ["modules", parseModules],
+    ["provides", parseTagSet],
+    ["accepts", parseTagSet],
+    ...SETTINGS,
+    ["launcher", (v) => parseLauncher(state, v)],
+  ];
+  for (const [field, parse] of fields) {
+    if (!(field in value)) continue;
+    const parsed = parse(value[field]!);
+    if ("error" in parsed) return { error: { [field]: parsed.error } };
+    if (parsed.ok !== null || field === "launcher") pool[field] = parsed.ok;
+  }
+  if (!("launcher" in pool)) pool["launcher"] = null;
+  return { ok: pool };
+}
+
+// A patch: only the keys present, with null meaning unset.
+const UNSET = "\0unset";
+
+const LAUNCHER_PATCH: { [field: string]: (value: Json) => boolean } = {
+  image: (v) => typeof v === "string",
+  dockerHost: (v) => typeof v === "string",
+  networkMode: (v) => typeof v === "string",
+  directory: (v) => typeof v === "string",
+  namespace: (v) => typeof v === "string",
+  serviceAccount: (v) => typeof v === "string",
+  apiServer: (v) => typeof v === "string",
+  tokenSecret: validSecretName,
+  caCert: (v) => typeof v === "string",
+  insecure: (v) => typeof v === "boolean",
+  imagePullPolicy: (v) => PULL_POLICIES.includes(v as string),
+  nodeSelector: isObj,
+  tolerations: Array.isArray,
+  imagePullSecrets: Array.isArray,
+  hostAliases: Array.isArray,
+  resources: isObj,
+  cluster: (v) => typeof v === "string",
+  taskDefinition: (v) => typeof v === "string",
+  region: (v) => typeof v === "string",
+  containerName: (v) => typeof v === "string",
+  launchType: (v) => ECS_LAUNCH_TYPES.includes(v as string),
+  capacityProvider: (v) => typeof v === "string",
+  subnets: (v) => typeof v === "string" || isStringList(v, 16),
+  securityGroups: (v) => typeof v === "string" || isStringList(v, 5),
+  assignPublicIp: (v) => typeof v === "boolean",
+  platformVersion: (v) => typeof v === "string",
+  credentialsSecret: validSecretName,
+  roleArn: (v) => typeof v === "string" && IAM_ROLE_ARN.test(v),
+  roleExternalId: (v) => typeof v === "string" && EXTERNAL_ID.test(v),
+  endpoint: (v) => typeof v === "string",
+  function: (v) => typeof v === "string" && v !== "",
+  qualifier: (v) => typeof v === "string" && LAMBDA_QUALIFIER.test(v),
+  serverHost: (v) => typeof v === "string",
+  serverSecure: (v) => typeof v === "boolean",
+  adapter: (v) => Array.isArray(v) && v.length > 0 && v.every((a) => typeof a === "string"),
+  concurrency: (v) => Number.isInteger(v) && (v as number) >= 1,
+  env: (v) =>
+    isObj(v) &&
+    Object.entries(v).every(
+      ([k, val]) => (typeof val === "string" || val === null) && !k.startsWith("COFLUX_"),
+    ),
+  envSecrets: (v) =>
+    isObj(v) &&
+    Object.entries(v).every(
+      ([k, val]) => (val === null || validSecretName(val)) && !k.startsWith("COFLUX_"),
+    ),
+};
+
+function parseLauncherPatch(state: State, value: Json): Parsed<Json> {
+  if (value === null) return { ok: null };
+  if (!isObj(value)) return { error: "invalid" };
+  const patch: Obj = {};
+  if ("type" in value) {
+    const type = value["type"] as string;
+    if (!LAUNCHER_TYPES.includes(type) || !(state.config.launcherTypes ?? []).includes(type)) {
+      return { error: "invalid" };
+    }
+    patch["type"] = type;
+  }
+  for (const [field, valid] of Object.entries(LAUNCHER_PATCH)) {
+    if (!(field in value)) continue;
+    const given = value[field]!;
+    if (given === null) {
+      patch[field] = UNSET;
+      continue;
+    }
+    if (!valid(given)) return { error: { [field]: "invalid" } };
+    patch[field] =
+      (field === "subnets" || field === "securityGroups") && typeof given === "string"
+        ? [given]
+        : given;
+  }
+  return { ok: patch };
+}
+
+// Null for a patch that deletes the pool.
+export function parsePoolPatch(state: State, value: Json | undefined): Parsed<Obj | null> {
+  if (value === null || value === undefined) return { ok: null };
+  if (!isObj(value)) return { error: "invalid" };
+  const patch: Obj = {};
+  const fields: [string, (value: Json) => Parsed<Json>][] = [
+    ["modules", parseModules],
+    ["provides", parseTagSet],
+    ["accepts", parseTagSet],
+    ...SETTINGS,
+    ["launcher", (v) => parseLauncherPatch(state, v)],
+  ];
+  for (const [field, parse] of fields) {
+    if (!(field in value)) continue;
+    if (value[field] === null) {
+      patch[field] = UNSET;
+      continue;
+    }
+    const parsed = parse(value[field]!);
+    if ("error" in parsed) return { error: { [field]: parsed.error } };
+    patch[field] = parsed.ok;
+  }
+  return { ok: patch };
+}
+
+function applyPatch(existing: Obj, patch: Obj): Obj | "type_change" {
+  const pool: Obj = { ...existing };
+  for (const [field, value] of Object.entries(patch)) {
+    if (field === "launcher") continue;
+    if (value === UNSET) delete pool[field];
+    else pool[field] = value;
+  }
+  if (!("launcher" in patch)) return pool;
+  const launcherPatch = patch["launcher"]!;
+  if (launcherPatch === UNSET || launcherPatch === null) {
+    pool["launcher"] = null;
+    return pool;
+  }
+  const current = isObj(existing["launcher"]) ? existing["launcher"] : null;
+  const type = (launcherPatch as Obj)["type"];
+  if (type !== undefined && current?.["type"] !== undefined && type !== current["type"]) {
+    return "type_change";
+  }
+  // The environment maps merge by key, so a patch can set or unset one variable.
+  const launcher: Obj = { ...current };
+  for (const [field, value] of Object.entries(launcherPatch as Obj)) {
+    if (value === UNSET) {
+      delete launcher[field];
+    } else if ((field === "env" || field === "envSecrets") && isObj(value)) {
+      const merged: Obj = { ...(isObj(launcher[field]) ? (launcher[field] as Obj) : {}) };
+      for (const [k, v] of Object.entries(value)) {
+        if (v === null) delete merged[k];
+        else merged[k] = v;
+      }
+      if (Object.keys(merged).length === 0) delete launcher[field];
+      else launcher[field] = merged;
+    } else {
+      launcher[field] = value;
+    }
+  }
+  pool["launcher"] = launcher;
+  return pool;
+}
+
+// The secrets a launcher names, which each have to exist for the workspace.
+function missingSecrets(state: State, workspaceName: string, pool: Obj): string[] {
+  const launcher = isObj(pool["launcher"]) ? pool["launcher"] : {};
+  const names = [
+    launcher["tokenSecret"],
+    launcher["credentialsSecret"],
+    ...Object.values(isObj(launcher["envSecrets"]) ? launcher["envSecrets"] : {}),
+  ].filter((n): n is string => typeof n === "string");
+  return [...new Set(names)].filter((name) => !secretExists(state, workspaceName, name));
+}
+
+// Stable whatever order the keys were built in, so that an unchanged
+// definition is recognised as one.
+function canonical(value: Json): string {
+  if (Array.isArray(value)) return `[${value.map(canonical).join(",")}]`;
+  if (isObj(value)) {
+    const keys = Object.keys(value).sort();
+    return `{${keys.map((k) => `${JSON.stringify(k)}:${canonical(value[k]!)}`).join(",")}}`;
+  }
+  return JSON.stringify(value);
+}
+
+interface PoolRow {
+  name: string;
+  definition: string;
+  disabled: number;
+}
+
+function poolRows(state: State, workspaceId: number): PoolRow[] {
+  return state.sql.all<PoolRow>(
+    "SELECT name, definition, disabled FROM pools WHERE workspace_id = ? ORDER BY name",
+    workspaceId,
+  );
+}
+
+function poolRow(state: State, workspaceId: number, name: string): PoolRow | undefined {
+  return state.sql.get<PoolRow>(
+    "SELECT name, definition, disabled FROM pools WHERE workspace_id = ? AND name = ?",
+    workspaceId,
+    name,
+  );
+}
+
+function touchPool(state: State, workspaceId: number, name: string): void {
+  const workspace = state.workspaces.get(workspaceId)!.externalId;
+  state.topics.touch(`workspaces/${workspace}/pools`, name);
+  state.topics.touch(`workspaces/${workspace}/pools/${name}`);
+}
+
+function save(state: State, workspaceId: number, name: string, pool: Obj): void {
+  state.sql.run(
+    `INSERT INTO pools (workspace_id, name, definition, updated_at, updated_by)
+     VALUES (?, ?, ?, ?, ?)
+     ON CONFLICT (workspace_id, name) DO UPDATE SET definition = excluded.definition,
+       updated_at = excluded.updated_at, updated_by = excluded.updated_by`,
+    workspaceId,
+    name,
+    canonical(pool),
+    state.now(),
+    state.actor && JSON.stringify(state.actor),
+  );
+  touchPool(state, workspaceId, name);
+}
+
+type Workspace = { id: number; name: string };
+
+export type PoolError = { status: number; error: string; details?: Json };
+
+const secretsNotFound = (names: string[]): PoolError => ({
+  status: 400,
+  error: "secrets_not_found",
+  details: { secrets: names },
+});
+
+export function createPool(
+  state: State,
+  workspace: Workspace,
+  name: string,
+  pool: Obj,
+): PoolError | null {
+  const missing = missingSecrets(state, workspace.name, pool);
+  if (missing.length > 0) return secretsNotFound(missing);
+  if (poolRow(state, workspace.id, name)) return { status: 409, error: "already_exists" };
+  save(state, workspace.id, name, pool);
+  return null;
+}
+
+// The check is against the definition the patch leaves, not the patch: one that
+// names no secret can still leave the pool naming one that's gone.
+export function updatePool(
+  state: State,
+  workspace: Workspace,
+  name: string,
+  patch: Obj | null,
+): PoolError | null {
+  const row = poolRow(state, workspace.id, name);
+  if (!row) return { status: 404, error: "not_found" };
+  if (patch === null) {
+    state.sql.run("DELETE FROM pools WHERE workspace_id = ? AND name = ?", workspace.id, name);
+    touchPool(state, workspace.id, name);
+    return null;
+  }
+  const pool = applyPatch(JSON.parse(row.definition) as Obj, patch);
+  if (pool === "type_change") return { status: 409, error: "type_change" };
+  const missing = missingSecrets(state, workspace.name, pool);
+  if (missing.length > 0) return secretsNotFound(missing);
+  if (canonical(pool) !== row.definition) save(state, workspace.id, name, pool);
+  return null;
+}
+
+export function setPoolEnabled(
+  state: State,
+  workspaceId: number,
+  name: string,
+  enabled: boolean,
+): boolean {
+  if (!poolRow(state, workspaceId, name)) return false;
+  state.sql.run(
+    "UPDATE pools SET disabled = ? WHERE workspace_id = ? AND name = ?",
+    enabled ? 0 : 1,
+    workspaceId,
+    name,
+  );
+  touchPool(state, workspaceId, name);
+  return true;
+}
+
+const poolsHash = (rows: PoolRow[]) =>
+  sha256(rows.map((r) => `${r.name}:${r.definition}`).join("\0"));
+
+// As the API gives a pool back, for export: empty tags are left out.
+function configValue(definition: Obj): Obj {
+  const { provides, accepts, launcher, ...rest } = definition;
+  const config: Obj = { ...rest };
+  if (isObj(provides) && Object.keys(provides).length > 0) config["provides"] = provides;
+  if (isObj(accepts) && Object.keys(accepts).length > 0) config["accepts"] = accepts;
+  if (launcher) config["launcher"] = launcher;
+  return config;
+}
+
+export function getPools(state: State, workspaceId: number): { pools: Obj; hash: string } {
+  const rows = poolRows(state, workspaceId);
+  const pools: Obj = {};
+  for (const row of rows) pools[row.name] = configValue(JSON.parse(row.definition) as Obj);
+  return { pools, hash: poolsHash(rows) };
+}
+
+// Replaces every pool in the workspace at once, unless they've changed since the
+// caller looked. A pool that's kept keeps whether it's disabled.
+export function replacePools(
+  state: State,
+  workspace: Workspace,
+  pools: { [name: string]: Obj },
+  expected: string | null,
+): PoolError | null {
+  for (const pool of Object.values(pools)) {
+    const missing = missingSecrets(state, workspace.name, pool);
+    if (missing.length > 0) return secretsNotFound(missing);
+  }
+  const rows = poolRows(state, workspace.id);
+  if (expected !== null && poolsHash(rows) !== expected) {
+    return {
+      status: 412,
+      error: "conflict",
+      details: { message: "Pool configuration has changed" },
+    };
+  }
+  for (const row of rows) {
+    if (row.name in pools) continue;
+    state.sql.run("DELETE FROM pools WHERE workspace_id = ? AND name = ?", workspace.id, row.name);
+    touchPool(state, workspace.id, row.name);
+  }
+  const current = new Map(rows.map((r) => [r.name, r.definition]));
+  for (const [name, pool] of Object.entries(pools)) {
+    if (current.get(name) !== canonical(pool)) save(state, workspace.id, name, pool);
+  }
+  return null;
+}
+
+export function parsePools(state: State, value: Json | undefined): Parsed<{ [name: string]: Obj }> {
+  if (!isObj(value)) return { error: "invalid" };
+  const pools: { [name: string]: Obj } = {};
+  for (const [name, pool] of Object.entries(value)) {
+    if (!validPoolName(name)) return { error: { [name]: "invalid_name" } };
+    const parsed = parsePool(state, pool);
+    if ("error" in parsed) return { error: { [name]: parsed.error } };
+    pools[name] = parsed.ok;
+  }
+  return { ok: pools };
+}
+
+// As the topics show a pool.
+function poolValue(row: PoolRow): Json {
+  const { modules, provides, accepts, launcher, ...settings } = JSON.parse(row.definition) as Obj;
+  return {
+    modules: modules ?? [],
+    provides: provides ?? {},
+    accepts: accepts ?? {},
+    launcher: launcher ?? null,
+    state: row.disabled ? "disabled" : "active",
+    ...settings,
+  };
+}
+
+const liveWorkspace = (state: State, externalId: string) =>
+  state.sql.get<{ id: number }>(
+    "SELECT id FROM workspaces WHERE external_id = ? AND state != 2",
+    externalId,
+  )?.id;
+
+export function poolsTopic(state: State, workspace: string) {
+  return {
+    root: [],
+    full: () => {
+      const id = liveWorkspace(state, workspace);
+      if (id === undefined) return undefined;
+      const value: Obj = {};
+      for (const row of poolRows(state, id)) value[row.name] = poolValue(row);
+      return value;
+    },
+    part: (name: string) => {
+      const id = liveWorkspace(state, workspace);
+      const row = id === undefined ? undefined : poolRow(state, id, name);
+      return row && poolValue(row);
+    },
+  };
+}
+
+// The pool and the workers launched for it, of which there are none until
+// launchers are built.
+export function poolTopic(state: State, workspace: string, name: string) {
+  return {
+    root: [],
+    full: () => {
+      const id = liveWorkspace(state, workspace);
+      const row = id === undefined ? undefined : poolRow(state, id, name);
+      return row && { pool: poolValue(row), workers: {} };
+    },
+  };
+}
