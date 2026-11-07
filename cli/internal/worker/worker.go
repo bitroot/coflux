@@ -58,13 +58,17 @@ type Worker struct {
 	client      *api.Client
 	workspaceID string // resolved external workspace ID
 	sessionID   string
-	pool        *pool.Pool
-	blobs       *blob.Manager
-	logs        logstore.Store
-	metrics     metric.Store
-	tracker     *metric.Tracker
-	throttle    *metric.Throttle
-	checkpoints *checkpoint.Throttle
+
+	// Whether the last heartbeat sent reported nothing running. Only touched
+	// by the heartbeat loop.
+	heartbeatIdle bool
+	pool          *pool.Pool
+	blobs         *blob.Manager
+	logs          logstore.Store
+	metrics       metric.Store
+	tracker       *metric.Tracker
+	throttle      *metric.Throttle
+	checkpoints   *checkpoint.Throttle
 
 	connMu sync.RWMutex
 	conn   *api.Connection
@@ -970,11 +974,20 @@ func (w *Worker) sendHeartbeat(ctx context.Context) {
 	}
 	w.mu.RUnlock()
 
+	// Nothing running, and the server has been told so: stay quiet, so that an
+	// idle worker doesn't keep the server awake. The connection's pings are
+	// what show it's alive.
+	idle := len(statuses) == 0
+	if idle && w.heartbeatIdle {
+		return
+	}
+
 	// Send heartbeat via WebSocket (like Python does with record_heartbeats)
 	conn := w.getConn()
 	if conn == nil {
 		return // Not connected, skip heartbeat
 	}
+	w.heartbeatIdle = idle
 	if err := conn.Notify("record_heartbeats", statuses); err != nil {
 		w.logger.Error("heartbeat failed", "error", err)
 	}

@@ -9,7 +9,8 @@ import urllib.error
 import urllib.request
 import uuid
 
-_SERVER_DIR = os.path.join(os.path.dirname(__file__), "..", "..", "server")
+_REPO_DIR = os.path.join(os.path.dirname(__file__), "..", "..")
+_SERVER_DIR = os.path.join(_REPO_DIR, "server")
 
 
 def _find_free_port():
@@ -93,9 +94,11 @@ class ManagedServer:
             "COFLUX_CLI_PATH": cli_path,
             **self._extra_env,
         }
+        # COFLUX_SERVER_COMMAND runs the suite against another implementation.
+        command = os.environ.get("COFLUX_SERVER_COMMAND")
         self._proc = subprocess.Popen(
-            ["elixir", "-S", "mix", "run", "--no-halt"],
-            cwd=_SERVER_DIR,
+            command.split() if command else ["elixir", "-S", "mix", "run", "--no-halt"],
+            cwd=_REPO_DIR if command else _SERVER_DIR,
             env=env,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,

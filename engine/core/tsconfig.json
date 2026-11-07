@@ -1,0 +1,7 @@
+{
+  // No ambient types: importing from Node or any other host fails to compile here,
+  // which is what keeps the engine portable.
+  "extends": "../tsconfig.base.json",
+  "compilerOptions": { "types": [], "lib": ["ES2023"] },
+  "include": ["src"]
+}

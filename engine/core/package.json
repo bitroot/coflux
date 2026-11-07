@@ -1,0 +1,10 @@
+{
+  "name": "@coflux/core",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./conformance": "./src/sql/conformance.ts"
+  }
+}

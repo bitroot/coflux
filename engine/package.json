@@ -1,0 +1,23 @@
+{
+  "name": "coflux-engine",
+  "private": true,
+  "type": "module",
+  "workspaces": [
+    "core",
+    "node"
+  ],
+  "engines": {
+    "node": ">=25.7"
+  },
+  "scripts": {
+    "typecheck": "tsc -p core && tsc -p node",
+    "test": "npm run test --workspaces --if-present",
+    "server": "tsx node/src/main.ts",
+    "bench": "tsx bench/bench.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.6",
+    "tsx": "^4.23.15",
+    "typescript": "^7.0.2"
+  }
+}

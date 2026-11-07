@@ -1,0 +1,16 @@
+{
+  "name": "@coflux/node",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "ws": "^8.21.0",
+    "@coflux/core": "*"
+  },
+  "devDependencies": {
+    "@types/ws": "^8.18.2"
+  },
+  "scripts": {
+    "test": "node --import tsx --test test/*.test.ts"
+  }
+}
