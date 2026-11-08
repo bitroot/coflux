@@ -4,6 +4,7 @@ export type {
   EngineConfig,
   HttpRequest,
   HttpResponse,
+  Need,
   Upgrade,
 } from "./engine.ts";
 export type {

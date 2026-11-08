@@ -68,9 +68,11 @@ export class NodeSql implements Sql {
     }
   }
 
+  // What's in use: SQLite keeps pages it frees for reuse rather than shrinking.
   size(): number {
     const { size } = this.get<{ size: number }>(
-      "SELECT page_count * page_size AS size FROM pragma_page_count(), pragma_page_size()",
+      `SELECT (page_count - freelist_count) * page_size AS size
+       FROM pragma_page_count(), pragma_freelist_count(), pragma_page_size()`,
     )!;
     return size;
   }

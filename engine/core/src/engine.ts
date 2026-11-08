@@ -1,5 +1,17 @@
 import { type HttpRequest, type HttpResponse, failure, json, operation } from "./api.ts";
 import { authenticate, studioKeysFetched, studioKeysUrl } from "./auth.ts";
+import {
+  checkSize,
+  coldNeeds,
+  fetchBundle,
+  forcedPass,
+  forcing,
+  loaded,
+  noticeSize,
+  rehydrate,
+  runInPath,
+  stored,
+} from "./cold.ts";
 import { decodeBase64Url, sha256 } from "./hash.ts";
 import type { Attachment, ConnId, Host } from "./host.ts";
 import { abandon, admit, expireWaiter, index, queuedFrom, release } from "./lifecycle.ts";
@@ -12,10 +24,14 @@ import { type EngineConfig, type Session, State, type Tags } from "./state.ts";
 import { loadStreams } from "./streams.ts";
 import { Topics } from "./topics.ts";
 import { route } from "./views.ts";
-import { type WorkerMessage, workerMessage } from "./worker.ts";
+import { type WorkerMessage, namedRuns, workerMessage } from "./worker.ts";
 import { loadWorkspaces } from "./workspaces.ts";
 
 export type { EngineConfig, HttpRequest, HttpResponse };
+
+// What the host has to fetch before making a request: a URL, given to
+// `fetched`, or an object from cold storage, given to `coldLoaded`.
+export type Need = { type: "url"; url: string } | { type: "cold"; key: string };
 
 export type Upgrade =
   | { ok: true; protocol: string | null; attachment: Attachment }
@@ -66,7 +82,13 @@ export class Engine {
     state.streamWaiting.clear();
     state.catalogWaiting.clear();
     state.studioKeys = undefined;
+    state.putting.clear();
+    state.fetching.clear();
+    state.held.clear();
+    state.sizeCheckAt = undefined;
+    state.sizeReadAt = 0;
     const now = state.now();
+    state.forcedAt = forcing(state) ? now : null;
     loadWorkspaces(state);
 
     for (const row of sql.all<{
@@ -118,13 +140,19 @@ export class Engine {
 
     for (const { id, attachment } of state.host.connections()) {
       const a = attachment as
-        | { kind: "worker"; session: number }
+        | { kind: "worker"; session: number; held?: boolean }
         | { kind: "worker-pending" }
         | { kind: "topics"; subscriptions: Record<string, string>; workspaces?: string[] };
       if (a.kind === "worker") {
         const session = state.sessions.get(a.session);
         if (!session) {
           state.close(id, "session_invalid");
+          continue;
+        }
+        // Messages held for cold storage were lost with memory. Closing the
+        // connection makes the worker send what it's still waiting on again.
+        if (a.held) {
+          state.close(id, "messages_lost");
           continue;
         }
         session.conn = id;
@@ -233,8 +261,10 @@ export class Engine {
 
   // Runs an event as one transaction. Effects go out only once it has committed.
   // If it fails, what's in memory may disagree with the rolled-back database, so
-  // memory is rebuilt rather than trusted.
-  private op<T>(fn: () => T): T {
+  // memory is rebuilt rather than trusted. One that might have grown the
+  // database looks at its size, every so often: the timer and the host's
+  // callbacks pass `grows` as false.
+  private op<T>(fn: () => T, grows = true): T {
     const { state } = this;
     const before = state.effects.length;
     try {
@@ -243,6 +273,7 @@ export class Engine {
         assign(state);
         return value;
       });
+      if (grows) noticeSize(state);
       state.topics.flush();
       this.reschedule();
       this.flushEffects();
@@ -271,6 +302,8 @@ export class Engine {
     }
     for (const { executeAfter } of state.delayed) at = Math.min(at, executeAfter!);
     for (const { expiresAt } of state.timed) at = Math.min(at, expiresAt!);
+    if (typeof state.sizeCheckAt === "number") at = Math.min(at, state.sizeCheckAt);
+    if (state.forcedAt !== null) at = Math.min(at, state.forcedAt);
     const next = at === Infinity ? null : at;
     // Setting the timer can cost a write, so only say when it's changed. One
     // that's fired needs no clearing.
@@ -301,7 +334,15 @@ export class Engine {
       for (const waiter of [...state.timed]) {
         if (waiter.expiresAt! <= now) expireWaiter(state, waiter);
       }
-    });
+      // At most one batch of archiving per wake: a forced pass first, then one
+      // for size, which is unknown after losing memory, so looked at then.
+      const { sizeCheckAt } = state;
+      if (state.forcedAt !== null && state.forcedAt <= now) {
+        forcedPass(state);
+      } else if (sizeCheckAt === undefined || (sizeCheckAt !== null && sizeCheckAt <= now)) {
+        checkSize(state);
+      }
+    }, false);
   }
 
   // A socket can stay open after its client has gone, so a session with work
@@ -333,6 +374,7 @@ export class Engine {
   quiescent(): boolean {
     const { state } = this;
     if (state.delayed.length > 0 || state.waiting.size > 0) return false;
+    if (state.putting.size > 0 || state.fetching.size > 0 || state.held.size > 0) return false;
     for (const session of state.sessions.values()) {
       if (session.running.size > 0) return false;
     }
@@ -449,16 +491,105 @@ export class Engine {
   message(conn: ConnId, text: string): void {
     const { state } = this;
     const sessionId = state.workers.get(conn);
-    if (sessionId === undefined) {
-      this.op(() => state.topics.message(conn, text));
-      return;
+    if (sessionId !== undefined) state.sessions.get(sessionId)!.lastSeenAt = state.now();
+    const held = state.held.get(conn);
+    if (held) held.messages.push(text);
+    else this.receive(conn, text, new Set());
+  }
+
+  // Handles a message, unless it names an archived run whose bundle isn't
+  // loaded, in which case it's held until it is. Most only read the bundle; a
+  // worker's message that may change the run brings it back first. False if
+  // it was held.
+  private receive(conn: ConnId, text: string, failed: Set<string>): boolean {
+    const { state } = this;
+    const sessionId = state.workers.get(conn);
+    const message = sessionId === undefined ? null : (JSON.parse(text) as WorkerMessage);
+    const { reads, writes } = message
+      ? namedRuns(message)
+      : { reads: subscribedRun(text), writes: [] };
+    const { archived, unloaded } = coldNeeds(
+      state,
+      [...reads, ...writes].filter((run) => !failed.has(run)),
+    );
+    if (unloaded.length > 0) {
+      this.hold(conn, text, unloaded, failed);
+      return false;
     }
-    const session = state.sessions.get(sessionId)!;
-    session.lastSeenAt = state.now();
-    this.op(() => workerMessage(state, session, JSON.parse(text) as WorkerMessage));
+    if (!message) {
+      this.op(() => state.topics.message(conn, text));
+      return true;
+    }
+    const session = state.sessions.get(sessionId!)!;
+    this.op(() => {
+      for (const run of writes) if (archived.includes(run)) rehydrate(state, run);
+      workerMessage(state, session, message);
+    });
+    return true;
+  }
+
+  private hold(conn: ConnId, text: string, needs: string[], failed: Set<string>): void {
+    const { state } = this;
+    state.held.set(conn, { messages: [text], needs: new Set(needs), failed });
+    this.op(() => {
+      for (const run of needs) fetchBundle(state, run);
+      const session = state.workers.get(conn);
+      if (session !== undefined) {
+        state.effects.push({
+          type: "attach",
+          conn,
+          attachment: { kind: "worker", session, held: true },
+        });
+      }
+    }, false);
+  }
+
+  // Replays a connection's held messages, in order, until one has to wait.
+  private drain(conn: ConnId): void {
+    const { state } = this;
+    const held = state.held.get(conn);
+    if (!held) return;
+    state.held.delete(conn);
+    for (const [index, text] of held.messages.entries()) {
+      try {
+        if (!this.receive(conn, text, held.failed)) {
+          state.held.get(conn)!.messages.push(...held.messages.slice(index + 1));
+          return;
+        }
+      } catch (error) {
+        state.held.delete(conn);
+        this.op(() => state.close(conn, "protocol_error"), false);
+        throw error;
+      }
+    }
+    const session = state.workers.get(conn);
+    if (session !== undefined) {
+      this.op(() => {
+        state.effects.push({ type: "attach", conn, attachment: { kind: "worker", session } });
+      }, false);
+    }
+  }
+
+  // Cold storage
+
+  // The host has put an archived run's bundle, or failed to.
+  coldStored(key: string, ok: boolean): void {
+    this.op(() => stored(this.state, key, ok), false);
+  }
+
+  // The host has fetched a bundle, or failed to, which is a null body.
+  coldLoaded(key: string, body: string | null): void {
+    const { state } = this;
+    const ok = this.op(() => loaded(state, key, body), false);
+    for (const [conn, held] of [...state.held]) {
+      if (!held.needs.delete(key)) continue;
+      if (!ok) held.failed.add(key);
+      if (held.needs.size === 0) this.drain(conn);
+    }
   }
 
   closed(conn: ConnId): void {
+    this.state.held.delete(conn);
     this.op(() => {
       this.state.topics.closed(conn);
       this.disconnect(conn);
@@ -502,10 +633,14 @@ export class Engine {
     return authenticate(this.state, token, host) !== null;
   }
 
-  // A URL the engine needs fetched before it can answer this request, or null.
-  // The host fetches it and gives the result to `fetched`, then makes the
-  // request as usual. It's how Studio's keys are got without awaiting.
-  prefetch(request: HttpRequest): string | null {
+  // What the engine needs fetched before it can answer this request, since it
+  // can't wait for anything: Studio's keys, or archived runs the request names.
+  // The host fetches each, gives the results to `fetched` and `coldLoaded`, and
+  // asks again, until nothing's needed. Then it makes the request as usual. A
+  // request is only let have what it needs from cold storage once the keys it
+  // might need to be authenticated are in.
+  prefetch(request: HttpRequest): Need[] {
+    const { state } = this;
     const bearer =
       bearerToken(request) ??
       (request.headers["sec-websocket-protocol"] ?? "")
@@ -514,7 +649,22 @@ export class Engine {
         .filter((p) => p.startsWith("bearer."))
         .map((p) => decodeBase64Url(p.slice("bearer.".length)))[0] ??
       null;
-    return studioKeysUrl(this.state, bearer);
+    const url = studioKeysUrl(state, bearer);
+    if (url !== null) return [{ type: "url", url }];
+    if (!authenticate(state, bearer, request.headers["host"])) return [];
+    return coldNeeds(state, requestRuns(request)).unloaded.map((key) => ({ type: "cold", key }));
+  }
+
+  // Whether an archived run the request names isn't loaded. If one isn't, it's
+  // asked for, so that trying again can succeed.
+  private unavailable(runs: string[]): boolean {
+    const { state } = this;
+    const { unloaded } = coldNeeds(state, runs);
+    if (unloaded.length === 0) return false;
+    this.op(() => {
+      for (const run of unloaded) fetchBundle(state, run);
+    }, false);
+    return true;
   }
 
   // A status of 0 for a fetch that failed outright.
@@ -534,6 +684,7 @@ export class Engine {
     if (request.path.startsWith("/topics/")) {
       if (request.method !== "GET") return { status: 405 };
       const path = decodeURIComponent(request.path.slice("/topics/".length));
+      if (this.unavailable(requestRuns(request))) return failure(503, "unavailable");
       const value = state.topics.capture(path, access.workspaces);
       if (value === "forbidden") return failure(403, "forbidden");
       return value === undefined ? failure(404, "not_found") : json(200, value);
@@ -552,7 +703,14 @@ export class Engine {
     if (request.method !== "POST" || name === undefined) return failure(404, "not_found");
     const body = JSON.parse(request.body || "{}") as Record<string, never>;
     const ifMatch = request.headers["if-match"]?.trim().replace(/^"|"$/g, "") ?? null;
+    const runs = requestRuns(request);
+    if (this.unavailable(runs)) return failure(503, "unavailable");
     return this.op(() => {
+      // Reading an input reads its bundle. Anything else that names an
+      // archived run may change it, so the run comes back first.
+      if (name !== "get_input") {
+        for (const run of coldNeeds(state, runs).archived) rehydrate(state, run);
+      }
       state.actor = access.principal;
       try {
         return operation(state, name, body, access, ifMatch);
@@ -561,6 +719,42 @@ export class Engine {
       }
     });
   }
+}
+
+// The fields of API requests that name something in a run.
+const RUN_FIELDS: { [operation: string]: string } = {
+  rerun_step: "stepId",
+  cancel_execution: "executionId",
+  get_input: "inputId",
+  respond_input: "inputId",
+  dismiss_input: "inputId",
+};
+
+// The run a request names: the one a topic is about, or the one an operation
+// acts on.
+function requestRuns(request: HttpRequest): string[] {
+  try {
+    if (request.path.startsWith("/topics/")) {
+      const run = runInPath(decodeURIComponent(request.path.slice("/topics/".length)));
+      return run === null ? [] : [run];
+    }
+    const field = RUN_FIELDS[/^\/api\/(\w+)$/.exec(request.path)?.[1] ?? ""];
+    if (field === undefined) return [];
+    const id = (JSON.parse(request.body || "{}") as { [key: string]: unknown })[field];
+    const run = typeof id === "string" ? /^([^:/]+)[:/]/.exec(id)?.[1] : undefined;
+    return run === undefined ? [] : [run];
+  } catch {
+    return [];
+  }
+}
+
+// The run a topic subscription is for, if it's for one.
+function subscribedRun(text: string): string[] {
+  const frame = JSON.parse(text) as unknown[];
+  if (frame[0] !== 2) return [];
+  const path = Array.isArray(frame[2]) ? frame[2].join("/") : String(frame[2]);
+  const run = runInPath(path);
+  return run === null ? [] : [run];
 }
 
 function bearerToken(request: HttpRequest): string | null {

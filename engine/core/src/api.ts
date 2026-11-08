@@ -11,7 +11,8 @@ import {
   versions,
 } from "./catalog.ts";
 import { sha256 } from "./hash.ts";
-import { closeInput, findInput, inputValue, respondInput } from "./inputs.ts";
+import { IDEMPOTENCY_WINDOW_MS, startForced } from "./cold.ts";
+import { closeInput, inputValue, readInput, respondInput } from "./inputs.ts";
 import { cancel, executionKey, rerun } from "./lifecycle.ts";
 import {
   type PoolError,
@@ -61,7 +62,6 @@ const DEFAULT_ACTIVATION_TIMEOUT_MS = 600_000;
 const DEFAULT_RECONNECTION_TIMEOUT_MS = 30_000;
 const SESSION_ID_LENGTH = 12;
 const SECRET_LENGTH = 24;
-const IDEMPOTENCY_TTL_MS = 24 * 60 * 60 * 1000;
 
 export const json = (status: number, value: unknown): HttpResponse => ({
   status,
@@ -179,7 +179,7 @@ function parseArgument(state: State, argument: Json): Stored | string {
   const [kind, value] = argument;
   if (kind === "asset") {
     if (typeof value !== "string" || value.length > 100) return "invalid";
-    return formatValue(["raw", { type: "ref", index: 0 }, [["asset", value]]], state.sql);
+    return formatValue(["raw", { type: "ref", index: 0 }, [["asset", value]]], state);
   }
   if (kind !== "json") return "invalid";
   try {
@@ -220,7 +220,7 @@ function submitWorkflow(state: State, body: Body): HttpResponse {
        ORDER BY created_at DESC LIMIT 1`,
       idempotencyKey,
     );
-    if (existing && existing.created_at > now - IDEMPOTENCY_TTL_MS) {
+    if (existing && existing.created_at > now - IDEMPOTENCY_WINDOW_MS) {
       return json(200, {
         runId: existing.external_id,
         stepId: `${existing.external_id}:1`,
@@ -542,10 +542,13 @@ function adminOperation(state: State, name: string, body: Body, access: Access):
       if (result === "not_found") return failure(404, "not_found");
       return json(200, { workspaces: result });
     }
-    // Epochs are gone, and so is anything to rotate, but the super token can
-    // still ask.
+    // Epochs are gone. Rotating one now puts every settled run in cold
+    // storage, however new, which is the nearest thing: the first batch now,
+    // and the rest by the timer. Logs aren't rotated.
     default:
-      return access.type === "super" ? { status: 204 } : failure(403, "forbidden");
+      if (access.type !== "super") return failure(403, "forbidden");
+      if (name === "rotate_epoch") startForced(state);
+      return { status: 204 };
   }
 }
 
@@ -583,7 +586,7 @@ export function operation(
     if (workspace && !covered(workspace.name)) return failure(403, "forbidden");
   }
   if (INPUTS.has(name)) {
-    const input = findInput(state, inputIdOf(body) ?? "");
+    const input = readInput(state, inputIdOf(body) ?? "");
     const workspace = input && state.sql.get<{ name: string }>(
       "SELECT name FROM workspaces WHERE id = ?",
       input.workspaceId,

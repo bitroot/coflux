@@ -3,7 +3,14 @@
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { type Connection, type Effect, Engine, type EngineConfig, sha256 } from "@coflux/core";
+import {
+  type Connection,
+  type Effect,
+  Engine,
+  type EngineConfig,
+  type HttpRequest,
+  sha256,
+} from "@coflux/core";
 import { NodeSql } from "../src/sql.ts";
 
 const CONFIG = {
@@ -22,6 +29,11 @@ class Harness {
   now = 1_000_000;
   wakeAt: number | null = null;
   engine: Engine;
+  // Cold storage, in memory, with puts and gets left outstanding until the
+  // test settles them.
+  readonly store = new Map<string, string>();
+  puts: { key: string; body: string }[] = [];
+  gets: string[] = [];
 
   constructor(
     private readonly requireAuth = false,
@@ -66,23 +78,53 @@ class Harness {
       } else if (effect.type === "close") {
         this.closes.push({ conn: effect.conn, reason: effect.reason });
         this.sockets.delete(effect.conn);
+      } else if (effect.type === "coldPut") {
+        this.puts.push({ key: effect.key, body: effect.body });
+      } else if (effect.type === "coldGet") {
+        this.gets.push(effect.key);
       }
     }
   }
 
-  post(name: string, body: unknown): any {
-    const reply = this.engine.http({
+  // Completes every outstanding put and get, and any they lead to.
+  settle(): void {
+    while (this.puts.length > 0 || this.gets.length > 0) {
+      const put = this.puts.shift();
+      if (put) {
+        this.store.set(put.key, put.body);
+        this.engine.coldStored(put.key, true);
+      }
+      const get = this.gets.shift();
+      if (get !== undefined) this.engine.coldLoaded(get, this.store.get(get) ?? null);
+    }
+  }
+
+  // A request as a host makes it: anything it needs from cold storage first.
+  http(request: HttpRequest) {
+    for (const need of this.engine.prefetch(request)) {
+      if (need.type === "cold") this.engine.coldLoaded(need.key, this.store.get(need.key) ?? null);
+    }
+    return this.engine.http(request);
+  }
+
+  post(name: string, body: unknown, headers: Record<string, string> = {}): any {
+    const reply = this.http({
       method: "POST",
       path: `/api/${name}`,
       query: {},
-      headers: {},
+      headers,
       body: JSON.stringify(body),
     });
     return reply.body ? JSON.parse(reply.body) : null;
   }
 
+  // What tests use to put everything settled in cold storage.
+  rotate(): void {
+    this.post("rotate_epoch", {}, { authorization: "Bearer super-token" });
+  }
+
   run(workspace: string, id: string): any {
-    const reply = this.engine.http({
+    const reply = this.http({
       method: "GET",
       path: `/topics/workspaces/${workspace}/runs/${id}`,
       query: {},
@@ -152,7 +194,7 @@ class Harness {
 
   // The whole of a run's topic, as a workspace sees it.
   topic(workspace: string, id: string): any {
-    const reply = this.engine.http({
+    const reply = this.http({
       method: "GET",
       path: `/topics/workspaces/${workspace}/runs/${id}`,
       query: {},
@@ -207,7 +249,7 @@ class Harness {
   }
 
   get(path: string): any {
-    const reply = this.engine.http({
+    const reply = this.http({
       method: "GET",
       path: `/topics/${path}`,
       query: {},
@@ -1701,16 +1743,16 @@ test("Studio's keys are fetched through the host, and kept across losing memory"
     body: "",
   });
   const token = mint({ workspaces: ["staging"] });
-  assert.equal(harness.engine.prefetch(request(token)), url);
+  assert.deepEqual(harness.engine.prefetch(request(token)), [{ type: "url", url }]);
   assert.equal(harness.engine.http(request(token)).status, 401, "not until they're fetched");
   harness.engine.fetched(url, 200, jwks);
-  assert.equal(harness.engine.prefetch(request(token)), null);
+  assert.deepEqual(harness.engine.prefetch(request(token)), []);
   assert.deepEqual(JSON.parse(harness.engine.http(request(token)).body!).access, {
     workspaces: ["staging"],
   });
 
   harness.restart();
-  assert.equal(harness.engine.prefetch(request(token)), null);
+  assert.deepEqual(harness.engine.prefetch(request(token)), []);
   assert.equal(harness.engine.http(request(token)).status, 200);
 
   // Each claim is checked, and so is the signature.
@@ -1732,11 +1774,11 @@ test("Studio's keys are fetched through the host, and kept across losing memory"
 
   // An unknown key is looked for again, but not straight away again.
   const rotated = mint({}, "k2");
-  assert.equal(harness.engine.prefetch(request(rotated)), url);
+  assert.deepEqual(harness.engine.prefetch(request(rotated)), [{ type: "url", url }]);
   harness.engine.fetched(url, 500, "");
-  assert.equal(harness.engine.prefetch(request(rotated)), null);
+  assert.deepEqual(harness.engine.prefetch(request(rotated)), []);
   harness.now += 1_000;
-  assert.equal(harness.engine.prefetch(request(rotated)), url);
+  assert.deepEqual(harness.engine.prefetch(request(rotated)), [{ type: "url", url }]);
   // What's held still works after a failed fetch.
   assert.equal(harness.engine.http(request(token)).status, 200);
 });
@@ -1807,4 +1849,394 @@ test("a worker that runs one thing at a time doesn't cost a session write per ex
     harness.finish("a", harness.submit(workspace).executionId as string);
   }
   assert.equal(writes(), before, "seen_at isn't rewritten while it's fresh");
+});
+
+// Cold storage
+
+function coldSetup(extra: Partial<EngineConfig> = {}) {
+  const harness = new Harness(false, { superTokenHash: sha256("super-token"), ...extra });
+  const { id } = harness.post("create_workspace", { name: "default" });
+  return { harness, workspace: id as string };
+}
+
+const HISTORY = [
+  "steps",
+  "executions",
+  "execution_dependencies",
+  "execution_waits",
+  "inputs",
+  "streams",
+  "stream_items",
+  "stream_subscriptions",
+];
+
+// How many rows of a run's history are hot.
+function historyRows(harness: Harness, run: string): number {
+  const { id } = harness.sql.get<{ id: number }>("SELECT id FROM runs WHERE external_id = ?", run)!;
+  return HISTORY.reduce(
+    (total, table) =>
+      total +
+      harness.sql.get<{ n: number }>(`SELECT COUNT(*) AS n FROM ${table} WHERE run_id = ?`, id)!.n,
+    0,
+  );
+}
+
+const coldState = (harness: Harness, run: string) => ({
+  ...harness.sql.get<{ archiving: string | null; archived: string | null }>(
+    "SELECT archiving, archived FROM runs WHERE external_id = ?",
+    run,
+  )!,
+});
+
+// A finished run with a bit of everything: a child it waited on, a question
+// that was answered, and a stream that was closed.
+function finishedRun(harness: Harness, workspace: string) {
+  harness.worker("a", workspace, ["ok", "child"]);
+  const root = harness.submit(workspace).executionId as string;
+  const run = root.split(":")[0]!;
+  const child = harness.child("a", 1, root, "child", [["raw", 1, []]]);
+  harness.finish("a", child, 42);
+  harness.call("a", 2, "select", [[{ type: "execution", id: child }], root, null, false, false]);
+  harness.call("a", 3, "submit_input", [root, "Name?", {}, null, null, null, null, null, null]);
+  const input = harness.reply("a", 3)[2] as string;
+  harness.post("respond_input", { inputId: input, value: "Alice" });
+  harness.call("a", 4, "stream_register", [root, 0, null]);
+  const stream = harness.reply("a", 4)[2].id as string;
+  harness.message("a", "stream_append", [root, 0, 0, ["raw", "x", []]]);
+  harness.message("a", "stream_append", [root, 0, 1, ["raw", "y", []]]);
+  harness.message("a", "stream_close", [root, 0, null]);
+  harness.finish("a", root, "done");
+  return { root, run, child, input, stream };
+}
+
+test("an archived run's topics are what they were, served from its bundle", () => {
+  const { harness, workspace } = coldSetup();
+  const { run, child, input, stream } = finishedRun(harness, workspace);
+  const paths = [
+    `workspaces/${workspace}/runs/${run}`,
+    `workspaces/${workspace}/runs/${run}/steps`,
+    `workspaces/${workspace}/runs/${run}/executions/${child}`,
+    `streams/${stream}`,
+    `inputs/${input}`,
+    `workspaces/${workspace}/workflows/test/ok`,
+  ];
+  const before = paths.map((path) => harness.get(path));
+  assert.ok(before.every((value) => value !== undefined));
+  const asked = harness.post("get_input", { inputId: input });
+  assert.ok(historyRows(harness, run) > 0);
+
+  harness.rotate();
+  assert.deepEqual(harness.puts.map((p) => p.key), [run]);
+  assert.ok(coldState(harness, run).archiving, "noted while it's being put");
+  harness.settle();
+  assert.equal(historyRows(harness, run), 0);
+  assert.equal(coldState(harness, run).archiving, null);
+  assert.ok(coldState(harness, run).archived);
+
+  // Without the bundle in memory, as after a restart: the host fetches it first.
+  harness.restart();
+  assert.deepEqual(paths.map((path) => harness.get(path)), before);
+  assert.deepEqual(harness.post("get_input", { inputId: input }), asked);
+  assert.equal(historyRows(harness, run), 0, "reading doesn't bring it back");
+
+  // A subscription waits for the bundle.
+  harness.restart();
+  const subscribed = harness.subscribe("t", 1, paths[0]!);
+  assert.equal(subscribed(), undefined);
+  assert.deepEqual(harness.gets, [run]);
+  harness.settle();
+  assert.deepEqual(subscribed(), before[0]);
+});
+
+test("a re-run brings an archived run back, under the same id", () => {
+  const { harness, workspace } = coldSetup();
+  const { run, child } = finishedRun(harness, workspace);
+  const id = () =>
+    harness.sql.get<{ id: number }>("SELECT id FROM runs WHERE external_id = ?", run)!.id;
+  const before = id();
+  const rows = historyRows(harness, run);
+  harness.rotate();
+  harness.settle();
+  harness.restart();
+
+  const stepId = child.split(":").slice(0, 2).join(":");
+  assert.equal(harness.post("rerun_step", { workspaceId: workspace, stepId }).attempt, 2);
+  assert.equal(id(), before);
+  assert.equal(coldState(harness, run).archived, null);
+  assert.equal(historyRows(harness, run), rows + 1, "everything, and the new attempt");
+  assert.ok(harness.executes("a").includes(`${stepId}:2`));
+  const topic = harness.get(`workspaces/${workspace}/runs/${run}/steps`);
+  assert.deepEqual(Object.keys(topic.steps[stepId].attempts), ["1", "2"]);
+});
+
+test("a worker naming an archived run is held until it's fetched, and kept in order", () => {
+  const { harness, workspace } = coldSetup();
+  const { run, child } = finishedRun(harness, workspace);
+  harness.rotate();
+  harness.settle();
+  harness.restart();
+
+  const root = harness.submit(workspace).executionId as string;
+  const [other] = root.split(":");
+  harness.call("a", 10, "select", [[{ type: "execution", id: child }], root, null, false, false]);
+  harness.message("a", "put_result", [root, ["raw", 7, []]]);
+  assert.equal(harness.reply("a", 10), undefined);
+  assert.deepEqual(harness.gets, [run]);
+  assert.equal(harness.run(workspace, other!).result, null, "what came after waits too");
+
+  harness.settle();
+  assert.deepEqual(harness.reply("a", 10)[2], {
+    winner: 0,
+    status: "ok",
+    value: ["raw", 42, []],
+  });
+  assert.equal(harness.run(workspace, other!).result.value.data, 7);
+  assert.ok(coldState(harness, run).archived, "read from the bundle, not brought back");
+  assert.equal(historyRows(harness, run), 0);
+  assert.deepEqual(harness.closes, []);
+
+  // Cancelling would change it, so that brings it back.
+  harness.call("a", 11, "cancel", [[{ type: "execution", id: child }], root]);
+  assert.ok(harness.reply("a", 11));
+  assert.equal(coldState(harness, run).archived, null);
+});
+
+test("a value's data is never taken for a reference to an archived run", () => {
+  const { harness, workspace } = coldSetup();
+  const { run, child } = finishedRun(harness, workspace);
+  harness.rotate();
+  harness.settle();
+  harness.restart();
+
+  const root = harness.submit(workspace).executionId as string;
+  const [other] = root.split(":");
+  harness.message("a", "put_result", [root, ["raw", { id: child, input: `${run}/i1` }, []]]);
+  harness.call("a", 5, "submit", [
+    "test", "child", "task", [["raw", child, []]], root, null, [0], null, null, null, 0, null,
+  ]);
+  assert.deepEqual(harness.gets, [], "nothing fetched");
+  assert.ok(harness.reply("a", 5), "nothing held");
+  assert.deepEqual(harness.run(workspace, other!).result.value.data, { id: child, input: `${run}/i1` });
+  assert.ok(coldState(harness, run).archived);
+  assert.equal(historyRows(harness, run), 0);
+});
+
+test("waiting for an archived execution reads its outcome, and holds nothing back", () => {
+  const { harness, workspace } = coldSetup();
+  const { run, child } = finishedRun(harness, workspace);
+  harness.rotate();
+  harness.settle();
+  harness.restart();
+
+  const root = harness.submit(workspace).executionId as string;
+  harness.call("a", 5, "submit", [
+    "test", "child", "task", [["raw", { type: "ref", index: 0 }, [["execution", child, "test", "child"]]]],
+    root, null, [0], null, null, null, 0, null,
+  ]);
+  assert.equal(harness.reply("a", 5), undefined, "held for the bundle");
+  assert.deepEqual(harness.gets, [run]);
+  harness.settle();
+  const waiting = harness.reply("a", 5)[2][0] as string;
+  assert.ok(harness.executes("a").includes(waiting), "not gated: it's settled");
+  const dependencies = harness.execution(workspace, waiting).dependencies;
+  assert.deepEqual(dependencies[child], {
+    type: "result",
+    execution: { executionId: child, module: "test", target: "child" },
+    pending: false,
+  });
+  assert.ok(coldState(harness, run).archived);
+  assert.equal(historyRows(harness, run), 0);
+});
+
+test("waiting on an archived run's open input brings it back, and an answered one doesn't", () => {
+  const { harness, workspace } = coldSetup();
+  harness.worker("a", workspace, ["ok"]);
+  const asker = harness.submit(workspace).executionId as string;
+  const [run] = asker.split(":");
+  harness.call("a", 1, "submit_input", [asker, "A?", {}, null, null, null, null, null, null]);
+  const answered = harness.reply("a", 1)[2] as string;
+  harness.call("a", 2, "submit_input", [asker, "B?", {}, null, null, null, null, null, null]);
+  const open = harness.reply("a", 2)[2] as string;
+  harness.post("respond_input", { inputId: answered, value: "yes" });
+  harness.finish("a", asker);
+  harness.rotate();
+  harness.settle();
+  harness.restart();
+
+  const root = harness.submit(workspace).executionId as string;
+  harness.call("a", 3, "select", [[{ type: "input", id: answered }], root, null, false, false]);
+  harness.settle();
+  assert.deepEqual(harness.reply("a", 3)[2], { winner: 0, status: "ok", value: ["raw", "yes", []] });
+  assert.ok(coldState(harness, run!).archived);
+
+  harness.call("a", 4, "select", [[{ type: "input", id: open }], root, null, false, false]);
+  assert.equal(harness.reply("a", 4), undefined);
+  assert.equal(coldState(harness, run!).archived, null);
+  harness.post("respond_input", { inputId: open, value: "no" });
+  assert.deepEqual(harness.reply("a", 4)[2], { winner: 0, status: "ok", value: ["raw", "no", []] });
+});
+
+test("a worker's held messages lost with memory get its connection closed", () => {
+  const { harness, workspace } = coldSetup();
+  const { child } = finishedRun(harness, workspace);
+  harness.rotate();
+  harness.settle();
+  harness.restart();
+  const root = harness.submit(workspace).executionId as string;
+  harness.call("a", 10, "select", [[{ type: "execution", id: child }], root, null, false, false]);
+  assert.equal(harness.reply("a", 10), undefined);
+
+  harness.restart();
+  assert.deepEqual(harness.closes, [{ conn: "a", reason: "messages_lost" }]);
+  harness.settle();
+  assert.equal(harness.reply("a", 10), undefined);
+});
+
+test("archiving survives losing memory between its two steps, and a lost put is made again", () => {
+  const { harness, workspace } = coldSetup();
+  const { run } = finishedRun(harness, workspace);
+  harness.rotate();
+  harness.restart();
+  harness.settle();
+  assert.ok(coldState(harness, run).archived);
+  assert.equal(historyRows(harness, run), 0);
+
+  const second = harness.submit(workspace).executionId as string;
+  harness.finish("a", second);
+  const [again] = second.split(":");
+  harness.rotate();
+  harness.puts = [];
+  harness.restart();
+  assert.ok(coldState(harness, again!).archiving, "left noted, and hot");
+  assert.ok(historyRows(harness, again!) > 0);
+  harness.rotate();
+  assert.deepEqual(harness.puts.map((p) => p.key), [again]);
+  harness.settle();
+  assert.ok(coldState(harness, again!).archived);
+});
+
+test("a run that changes while it's being put stays hot, as does one whose put fails", () => {
+  const { harness, workspace } = coldSetup();
+  const { run } = finishedRun(harness, workspace);
+  const rows = historyRows(harness, run);
+  harness.rotate();
+  // Settled again by the time the put is confirmed, but not as it was put.
+  harness.post("rerun_step", { workspaceId: workspace, stepId: `${run}:1` });
+  harness.finish("a", `${run}:1:2`);
+  harness.settle();
+  assert.deepEqual(coldState(harness, run), { archiving: null, archived: null });
+  assert.equal(historyRows(harness, run), rows + 1);
+
+  harness.rotate();
+  const [put] = harness.puts.splice(0);
+  assert.equal(put!.key, run);
+  harness.engine.coldStored(put!.key, false);
+  assert.deepEqual(coldState(harness, run), { archiving: null, archived: null });
+  assert.ok(historyRows(harness, run) > 0);
+});
+
+test("a run something live still reads from isn't archived", () => {
+  const { harness, workspace } = coldSetup();
+  const { producer, consumer, stream } = streaming(harness, workspace);
+  harness.message("a", "stream_append", [producer, 0, 0, ["raw", 0, []]]);
+  harness.message("a", "stream_append", [producer, 0, 1, ["raw", 1, []]]);
+  harness.message("a", "stream_close", [producer, 0, null]);
+  harness.finish("a", producer);
+  harness.message("a", "stream_subscribe", [7, consumer, stream, 0, null, 1]);
+
+  harness.rotate();
+  assert.deepEqual(harness.puts, [], "the producer's run has a reader, the consumer's is running");
+  harness.finish("a", consumer);
+  harness.rotate();
+  assert.equal(harness.puts.length, 2);
+});
+
+test("passing the size threshold archives old settled runs, across losing memory", () => {
+  const { harness, workspace } = coldSetup({ archiveThreshold: 0 });
+  harness.worker("a", workspace);
+  const first = harness.submit(workspace).executionId as string;
+  harness.finish("a", first);
+  const [run] = first.split(":");
+  harness.advance(60_000, { hibernating: true });
+  assert.equal(harness.puts.length, 0, "too new");
+
+  harness.now += 25 * 60 * 60 * 1000;
+  harness.submit(workspace);
+  assert.equal(harness.wakeAt, harness.now, "a pass is due");
+  harness.advance(1, { hibernating: true });
+  assert.deepEqual(harness.puts.map((p) => p.key), [run], "only the old settled one");
+  harness.restart();
+  harness.settle();
+  assert.ok(coldState(harness, run!).archived);
+  harness.advance(60_000, { hibernating: true });
+  assert.equal(harness.wakeAt, null, "and then nothing more to do");
+  assert.deepEqual(harness.puts, []);
+});
+
+test("under the size threshold, nothing is archived or timed", () => {
+  const { harness, workspace } = coldSetup();
+  harness.worker("a", workspace);
+  harness.finish("a", harness.submit(workspace).executionId as string);
+  harness.now += 25 * 60 * 60 * 1000;
+  harness.finish("a", harness.submit(workspace).executionId as string);
+  assert.equal(harness.wakeAt, null);
+  assert.deepEqual(harness.puts, []);
+});
+
+// Runs each wake until there's nothing left, losing memory before each, as a
+// host that unloads between timers would. What each wake put, by count.
+function wakesUntilDone(harness: Harness): number[] {
+  const batches: number[] = [];
+  for (let wakes = 0; harness.wakeAt !== null; wakes++) {
+    assert.ok(wakes < 100, "it finishes");
+    harness.now = Math.max(harness.now, harness.wakeAt);
+    harness.wakeAt = null;
+    harness.restart();
+    harness.engine.wake();
+    batches.push(harness.puts.length);
+    harness.settle();
+  }
+  return batches;
+}
+
+test("a forced pass is done in batches, by the timer, across losing memory", () => {
+  const { harness, workspace } = coldSetup();
+  harness.worker("a", workspace);
+  const runs: string[] = [];
+  for (let i = 0; i < 120; i++) {
+    const id = harness.submit(workspace).executionId as string;
+    harness.finish("a", id);
+    runs.push(id.split(":")[0]!);
+  }
+  harness.rotate();
+  assert.equal(harness.puts.length, 50, "the first batch, before rotate_epoch returns");
+  harness.settle();
+  assert.equal(harness.wakeAt, harness.now, "and the rest straight after");
+  // A wake after losing memory may find the last batch already done.
+  assert.deepEqual(wakesUntilDone(harness).filter((n) => n > 0), [50, 20]);
+  assert.ok(runs.every((run) => coldState(harness, run).archived));
+});
+
+test("a forced pass examines a bounded number of runs at a time, each once", () => {
+  const { harness, workspace } = coldSetup();
+  harness.worker("a", workspace);
+  // Unfinished, with nothing to run them.
+  for (let i = 0; i < 450; i++) harness.submit(workspace, "nobody");
+  const settledRuns: string[] = [];
+  for (let i = 0; i < 10; i++) {
+    const id = harness.submit(workspace).executionId as string;
+    harness.finish("a", id);
+    settledRuns.push(id.split(":")[0]!);
+  }
+  // Newer than the pass, so not in it.
+  harness.rotate();
+  assert.equal(harness.puts.length, 0, "200 unsettled runs examined, and nothing more");
+  const later = harness.submit(workspace).executionId as string;
+  harness.finish("a", later);
+  const batches = wakesUntilDone(harness);
+  assert.deepEqual(batches.slice(0, 2), [0, 10], "200, then 50 more and the 10 settled");
+  assert.ok(batches.length <= 3, "the unsettled ones aren't gone over again");
+  assert.ok(settledRuns.every((run) => coldState(harness, run).archived));
+  assert.equal(coldState(harness, later.split(":")[0]!).archived, null);
+  assert.equal(harness.wakeAt, null);
 });

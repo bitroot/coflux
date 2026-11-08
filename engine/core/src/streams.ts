@@ -31,6 +31,7 @@
 
 import type { Key } from "./lifecycle.ts";
 import { executionKey, recordDependency, resolved } from "./lifecycle.ts";
+import { type RunRows, type StreamRow, runRows } from "./runrows.ts";
 import type { Session, State } from "./state.ts";
 import type { Json } from "./topics.ts";
 import { type Stored, formatValue, wireValue } from "./values.ts";
@@ -89,20 +90,6 @@ export interface Producer {
 // [attempt, buffer, timeoutMs, head when it registered]
 type Registration = [number, number | null, number | null, number];
 
-interface StreamRow {
-  run_id: number;
-  step: number;
-  idx: number;
-  workspace_id: number;
-  position: number;
-  registrations: string;
-  created_at: number;
-  closed_at: number | null;
-  closed_by: number | null;
-  reason: string | null;
-  error: string | null;
-}
-
 export const streamId = (run: string, step: number, idx: number) => `${run}:${step}_${idx}`;
 
 const STREAM_ID = /^([^:]+):(\d+)_(\d+)$/;
@@ -124,7 +111,10 @@ const registrations = (row: StreamRow) => JSON.parse(row.registrations) as Regis
 function locate(state: State, stream: string): Location | undefined {
   const match = STREAM_ID.exec(stream);
   if (!match) return undefined;
-  const row = state.sql.get<{ id: number }>("SELECT id FROM runs WHERE external_id = ?", match[1]!);
+  const row = state.sql.get<{ id: number }>(
+    "SELECT id FROM runs WHERE external_id = ? AND archived IS NULL",
+    match[1]!,
+  );
   return row && { runId: row.id, run: match[1]!, step: Number(match[2]), idx: Number(match[3]) };
 }
 
@@ -328,7 +318,7 @@ export function append(state: State, conn: string, params: Json[]): void {
     idx,
     sequence,
     key.attempt,
-    JSON.stringify(formatValue(value, state.sql)),
+    JSON.stringify(formatValue(value, state)),
     state.now(),
   );
   const stream = streamId(key.run, key.step, idx);
@@ -840,13 +830,24 @@ export function waitOutcome(state: State, id: string): Stored | null {
   const { stream, sequence } = parseWait(id)!;
   const at = locate(state, stream);
   const row = at && streamRow(state, at);
-  if (!at || !row) return { status: "not_found" };
+  if (!at || !row) return archivedStream(state, stream) ? { status: "ok" } : { status: "not_found" };
   return row.closed_at !== null || headOf(state, at) >= sequence ? { status: "ok" } : null;
+}
+
+// A stream of an archived run, from its loaded bundle. Its run is settled, so
+// it's closed, and waiting on it is over before it starts.
+function archivedStream(state: State, stream: string) {
+  const match = STREAM_ID.exec(stream);
+  const rows = match ? runRows(state, match[1]!) : undefined;
+  if (!match || !rows?.cold) return undefined;
+  const step = Number(match[2]);
+  const row = rows.stream(step, Number(match[3]));
+  return row && { rows, step, row };
 }
 
 export function streamExists(state: State, stream: string): boolean {
   const at = locate(state, stream);
-  return !!at && !!streamRow(state, at);
+  return (!!at && !!streamRow(state, at)) || !!archivedStream(state, stream);
 }
 
 // Whoever was waiting for this far into the stream, or for it to close.
@@ -888,12 +889,14 @@ function timerPause(state: State, stream: string, paused: boolean): void {
 // What a consumer recorded it read, as its dependencies show it.
 export function recordStreamDependency(state: State, key: Key, stream: string): void {
   const at = locate(state, stream);
-  if (!at) return;
-  const step = state.sql.get<{ module: string; target: string }>(
-    "SELECT module, target FROM steps WHERE run_id = ? AND number = ?",
-    at.runId,
-    at.step,
-  );
+  const cold = at ? undefined : archivedStream(state, stream);
+  const step = at
+    ? state.sql.get<{ module: string; target: string }>(
+        "SELECT module, target FROM steps WHERE run_id = ? AND number = ?",
+        at.runId,
+        at.step,
+      )
+    : cold?.rows.steps(cold.step)[0];
   if (!step) return;
   recordDependency(state, key, stream, {
     type: "stream",
@@ -948,54 +951,39 @@ function streamValue(row: StreamRow & { workspace: string }, run: string): { [ke
 // The streams of a run's steps, or of one, by step and then index, in the
 // workspaces shown.
 export function runStreams(
-  state: State,
-  runId: number,
-  run: string,
+  rows: RunRows,
   shown: Set<string>,
   step?: number,
 ): Map<number, { [index: string]: Json }> {
   const byStep = new Map<number, { [index: string]: Json }>();
-  for (const row of state.sql.all<StreamRow & { workspace: string }>(
-    `SELECT s.*, w.external_id AS workspace FROM streams s
-     JOIN workspaces w ON w.id = s.workspace_id
-     WHERE s.run_id = ? ${step === undefined ? "" : "AND s.step = ?"}`,
-    ...(step === undefined ? [runId] : [runId, step]),
-  )) {
+  for (const row of rows.streams(step)) {
     if (!shown.has(row.workspace)) continue;
     if (!byStep.has(row.step)) byStep.set(row.step, {});
-    byStep.get(row.step)![String(row.idx)] = streamValue(row, run);
+    byStep.get(row.step)![String(row.idx)] = streamValue(row, rows.run);
   }
   return byStep;
 }
 
+// Where a stream is, and its workspace, for checking who can see its topic.
+export function streamWorkspace(state: State, stream: string): number | undefined {
+  const match = STREAM_ID.exec(stream);
+  return match ? runRows(state, match[1]!)?.stream(Number(match[2]), Number(match[3]))?.workspace_id : undefined;
+}
+
 // The stream topic: its state and a bounded tail of items.
 export function streamTopic(state: State, stream: string): Json | undefined {
-  const at = locate(state, stream);
-  if (!at) return undefined;
-  const row = state.sql.get<StreamRow & { workspace: string; module: string; target: string }>(
-    `SELECT s.*, w.external_id AS workspace, st.module, st.target FROM streams s
-     JOIN workspaces w ON w.id = s.workspace_id
-     JOIN steps st ON st.run_id = s.run_id AND st.number = s.step
-     WHERE s.run_id = ? AND s.step = ? AND s.idx = ?`,
-    at.runId,
-    at.step,
-    at.idx,
-  );
-  if (!row) return undefined;
-  const items = state.sql
-    .all<{ sequence: number; value: string; attempt: number; created_at: number }>(
-      `SELECT sequence, value, attempt, created_at FROM stream_items
-       WHERE run_id = ? AND step = ? AND idx = ? ORDER BY sequence DESC LIMIT ?`,
-      at.runId,
-      at.step,
-      at.idx,
-      TAIL_SIZE,
-    )
-    .reverse();
+  const match = STREAM_ID.exec(stream);
+  const rows = match ? runRows(state, match[1]!) : undefined;
+  if (!match || !rows) return undefined;
+  const at = { run: rows.run, step: Number(match[2]), idx: Number(match[3]) };
+  const row = rows.stream(at.step, at.idx);
+  const [step] = rows.steps(at.step);
+  if (!row || !step) return undefined;
+  const items = rows.items(at.step, at.idx, TAIL_SIZE).reverse();
   const value = streamValue(row, at.run);
   return {
     id: stream,
-    step: { stepId: `${at.run}:${at.step}`, module: row.module, target: row.target },
+    step: { stepId: `${at.run}:${at.step}`, module: step.module, target: step.target },
     workspaceId: row.workspace,
     index: row.idx,
     position: row.position,

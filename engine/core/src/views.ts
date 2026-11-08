@@ -3,7 +3,8 @@
 import { getAsset } from "./assets.ts";
 import { coversAny } from "./auth.ts";
 import { catalogGate, catalogTopic, isCatalogWait } from "./catalog.ts";
-import { findInput, inputValue, isInputId, workspaceInputs } from "./inputs.ts";
+import { archivedOutcome } from "./cold.ts";
+import { inputValue, isInputId, readInput, workspaceInputs } from "./inputs.ts";
 import { finalResult } from "./lifecycle.ts";
 import { gatesFor } from "./limits.ts";
 import { executionSource, groupSource, runSource, stepsSource } from "./runtopics.ts";
@@ -12,7 +13,7 @@ import { secretsTopic } from "./secrets.ts";
 import type { RunOptions, State, StepOptions } from "./state.ts";
 import { QUEUE_GROUP } from "./state.ts";
 import { parseCache, parseConcurrency } from "./steps.ts";
-import { isStreamWait, streamTopic, waitGate } from "./streams.ts";
+import { isStreamWait, streamTopic, streamWorkspace, waitGate } from "./streams.ts";
 import { tokensTopic } from "./tokens.ts";
 import type { Json, TopicSource } from "./topics.ts";
 import type { Stored } from "./values.ts";
@@ -66,19 +67,12 @@ export function route(
   }
   const stream = /^streams\/(([^/:]+):(\d+)_(\d+))$/.exec(path);
   if (stream) {
-    const row = state.sql.get<{ workspace_id: number }>(
-      `SELECT s.workspace_id FROM streams s JOIN runs r ON r.id = s.run_id
-       WHERE r.external_id = ? AND s.step = ? AND s.idx = ?`,
-      stream[2]!,
-      Number(stream[3]),
-      Number(stream[4]),
-    );
-    if (!reaches(state, scopes, row?.workspace_id)) return "forbidden";
+    if (!reaches(state, scopes, streamWorkspace(state, stream[1]!))) return "forbidden";
     return { root: [], full: () => streamTopic(state, stream[1]!), part: () => undefined };
   }
   const input = /^inputs\/([^/]+\/i\d+)$/.exec(path);
   if (input) {
-    if (!reaches(state, scopes, findInput(state, input[1]!)?.workspaceId)) return "forbidden";
+    if (!reaches(state, scopes, readInput(state, input[1]!)?.workspaceId)) return "forbidden";
     return { root: [], full: () => inputValue(state, input[1]!, true), part: () => undefined };
   }
   const sessions = /^workspaces\/([^/]+)\/sessions$/.exec(path);
@@ -390,8 +384,13 @@ function workflowValue(
     module,
   );
   const definition = row && (JSON.parse(row.targets) as { [name: string]: Stored })[target];
-  const recent = state.sql.all<{ external_id: string; options: string; created_at: number }>(
-    `SELECT external_id, options, created_at FROM runs
+  const recent = state.sql.all<{
+    external_id: string;
+    options: string;
+    created_at: number;
+    archived: string | null;
+  }>(
+    `SELECT external_id, options, created_at, archived FROM runs
      WHERE workspace_id = ? AND module = ? AND target = ?
      ORDER BY created_at DESC LIMIT ?`,
     id,
@@ -404,12 +403,15 @@ function workflowValue(
   const runs: { [id: string]: Json } = {};
   for (const run of recent) {
     const options = JSON.parse(run.options) as RunOptions;
-    const result = finalResult(state, `${run.external_id}:1:1`);
+    const type =
+      run.archived === null
+        ? (finalResult(state, `${run.external_id}:1:1`)?.["type"] as string | undefined)
+        : archivedOutcome(run.archived);
     runs[run.external_id] = {
       id: run.external_id,
       createdAt: run.created_at,
       createdBy: (options.createdBy as unknown as Json) ?? null,
-      outcome: (result && OUTCOMES[result["type"] as string]) ?? null,
+      outcome: (type && OUTCOMES[type]) ?? null,
       active: active?.get(run.external_id) ?? null,
     };
   }

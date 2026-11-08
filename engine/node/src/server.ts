@@ -8,6 +8,7 @@ import {
   rmSync,
   statSync,
 } from "node:fs";
+import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import {
   createServer,
   type IncomingMessage,
@@ -23,6 +24,7 @@ import {
   Engine,
   type EngineConfig,
   type HttpRequest,
+  type Need,
   resolveProject,
   type RoutingConfig,
 } from "@coflux/core";
@@ -30,6 +32,7 @@ import { type WebSocket, WebSocketServer } from "ws";
 import { NodeSql } from "./sql.ts";
 
 const BLOB_KEY = /^[0-9a-f]{64}$/;
+const COLD_KEY = /^[A-Za-z0-9_-]+$/;
 
 interface Socket {
   ws: WebSocket;
@@ -41,10 +44,14 @@ class Project {
   readonly sockets = new Map<string, Socket>();
   readonly sql: NodeSql;
   readonly engine: Engine;
+  // Cold storage writes under way, which a response waits for.
+  readonly puts = new Set<Promise<void>>();
+  private readonly archive: string;
   private timer: NodeJS.Timeout | null = null;
 
   constructor(path: string, config: EngineConfig) {
     mkdirSync(dirname(path), { recursive: true });
+    this.archive = join(dirname(path), "archive");
     this.sql = new NodeSql(path);
     const project = this;
     this.engine = new Engine(
@@ -86,8 +93,56 @@ class Project {
             this.timer = setTimeout(() => this.engine.wake(), delay);
           }
           break;
+        case "coldPut": {
+          const put = this.coldPut(effect.key, effect.body).finally(() => this.puts.delete(put));
+          this.puts.add(put);
+          break;
+        }
+        case "coldGet":
+          void this.coldGet(effect.key);
+          break;
       }
     }
+  }
+
+  // A file per run, replaced whole by a rename.
+  private async coldPut(key: string, body: string): Promise<void> {
+    let ok = COLD_KEY.test(key);
+    if (ok) {
+      const temporary = join(this.archive, `tmp-${randomUUID()}`);
+      try {
+        await mkdir(this.archive, { recursive: true });
+        await writeFile(temporary, body);
+        await rename(temporary, join(this.archive, key));
+      } catch (error) {
+        console.error(error);
+        ok = false;
+        await rm(temporary, { force: true });
+      }
+    }
+    this.callback(() => this.engine.coldStored(key, ok));
+  }
+
+  // A callback that fails is the engine's problem, not the request's that
+  // happened to be waiting on it.
+  private callback(fn: () => void): void {
+    try {
+      fn();
+    } catch (error) {
+      console.error(error);
+    }
+  }
+
+  async coldGet(key: string): Promise<void> {
+    let body: string | null = null;
+    if (COLD_KEY.test(key)) {
+      try {
+        body = await readFile(join(this.archive, key), "utf8");
+      } catch {
+        body = null;
+      }
+    }
+    this.callback(() => this.engine.coldLoaded(key, body));
   }
 
   stop(): void {
@@ -128,6 +183,9 @@ export function config(env: NodeJS.ProcessEnv): ServerConfig {
       studioUrl: (env["COFLUX_STUDIO_URL"] ?? "https://studio.coflux.com").replace(/\/+$/, ""),
       studioTeams: list(env["COFLUX_STUDIO_TEAMS"]) ?? null,
       launcherTypes: list(env["COFLUX_LAUNCHER_TYPES"]) ?? [],
+      ...(env["COFLUX_ARCHIVE_THRESHOLD"]
+        ? { archiveThreshold: Number(env["COFLUX_ARCHIVE_THRESHOLD"]) }
+        : {}),
     },
     allowOrigins: list(env["COFLUX_ALLOW_ORIGINS"]) ?? [],
   };
@@ -139,15 +197,25 @@ function list(value: string | undefined): string[] | undefined {
   return items.length > 0 ? items : undefined;
 }
 
-// Whatever the engine needs fetched before it can answer, such as Studio's keys.
-async function prefetch(engine: Engine, request: HttpRequest): Promise<void> {
-  const url = engine.prefetch(request);
-  if (url === null) return;
+// Whatever the engine needs fetched before it can answer, such as Studio's keys
+// or archived runs. What one round fetches can show what the next needs.
+async function prefetch(project: Project, request: HttpRequest): Promise<void> {
+  const { engine } = project;
+  for (let round = 0; round < 3; round++) {
+    const needs = engine.prefetch(request);
+    if (needs.length === 0) return;
+    await Promise.all(needs.map((need) => fetchNeed(project, need)));
+  }
+}
+
+async function fetchNeed(project: Project, need: Need): Promise<void> {
+  if (need.type === "cold") return project.coldGet(need.key);
+  const { engine } = project;
   try {
-    const response = await fetch(url, { signal: AbortSignal.timeout(10_000) });
-    engine.fetched(url, response.status, await response.text());
+    const response = await fetch(need.url, { signal: AbortSignal.timeout(10_000) });
+    engine.fetched(need.url, response.status, await response.text());
   } catch {
-    engine.fetched(url, 0, "");
+    engine.fetched(need.url, 0, "");
   }
 }
 
@@ -247,9 +315,10 @@ export function start(config: ServerConfig): Promise<{ server: Server; stop(): v
         return;
       }
       const url = new URL(request.url ?? "/", "http://localhost");
-      const { engine } = project(resolved.project);
-      await prefetch(engine, toRequest(request, ""));
+      const target = project(resolved.project);
+      const { engine } = target;
       if (url.pathname.startsWith("/blobs/")) {
+        await prefetch(target, toRequest(request, ""));
         const token = /^Bearer (.+)$/.exec(request.headers.authorization ?? "")?.[1];
         if (!engine.authorizedForData(token ?? null, request.headers.host)) {
           response.writeHead(401).end();
@@ -260,7 +329,12 @@ export function start(config: ServerConfig): Promise<{ server: Server; stop(): v
       }
       const chunks: Buffer[] = [];
       for await (const chunk of request) chunks.push(chunk as Buffer);
-      const reply = engine.http(toRequest(request, Buffer.concat(chunks).toString()));
+      const engineRequest = toRequest(request, Buffer.concat(chunks).toString());
+      await prefetch(target, engineRequest);
+      const reply = engine.http(engineRequest);
+      // Whatever the request put in cold storage is there before it's answered,
+      // so that a client sees the effect of, say, `rotate_epoch` straight away.
+      await Promise.all(target.puts);
       response.writeHead(reply.status, reply.headers).end(reply.body);
     })().catch((error: unknown) => {
       console.error(error);
@@ -280,7 +354,7 @@ export function start(config: ServerConfig): Promise<{ server: Server; stop(): v
       return;
   }
   const target = project(resolved.project);
-  await prefetch(target.engine, toRequest(request, ""));
+  await prefetch(target, toRequest(request, ""));
   const upgrade = target.engine.upgrade(toRequest(request, ""));
   if (!upgrade.ok) {
     const { status, body = "" } = upgrade.response;

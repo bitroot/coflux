@@ -6,6 +6,7 @@
 // touched, so that an event costs the depth of the tree rather than the size of
 // the run. Losing it loses nothing: a topic without one builds it again.
 
+import { type ModelAttemptRow, type ModelStepRow, type RunRows, runRows } from "./runrows.ts";
 import type { State } from "./state.ts";
 import type { Json } from "./topics.ts";
 
@@ -84,38 +85,8 @@ export interface Changes {
   groups: Set<string>;
 }
 
-interface StepRow {
-  number: number;
-  module: string;
-  target: string;
-  type: string;
-  parent_step: number | null;
-  parent_attempt: number | null;
-  group_id: number | null;
-  created_at: number;
-}
-
-interface AttemptRow {
-  step: number;
-  attempt: number;
-  workspace: string;
-  created_at: number;
-  execute_after: number | null;
-  assigned_at: number | null;
-  completion_kind: string | null;
-  completed_at: number | null;
-  successor: number | null;
-  links: string | null;
-  groups: string | null;
-  handoff: string | null;
-}
-
-const STEP_COLUMNS = `number, module, target, type, parent_step, parent_attempt, created_at,
-  json_extract(options, '$.groupId') AS group_id`;
-
-const ATTEMPT_COLUMNS = `e.step, e.attempt, w.external_id AS workspace, e.created_at,
-  e.execute_after, e.assigned_at, e.completion_kind, e.completed_at, e.successor, e.links,
-  e.groups, json_extract(e.result, '$.execution.executionId') AS handoff`;
+type StepRow = ModelStepRow;
+type AttemptRow = ModelAttemptRow;
 
 const emptyChanges = (): Changes => ({
   dirty: new Set(),
@@ -164,7 +135,7 @@ export class RunModel {
   private changes = emptyChanges();
 
   private constructor(
-    private readonly state: State,
+    readonly rows: RunRows,
     readonly runId: number,
     readonly run: string,
     // A run shows the workspace it started in, plus the one it's viewed from, so
@@ -173,34 +144,20 @@ export class RunModel {
   ) {}
 
   static load(state: State, run: string, workspace: string): RunModel | undefined {
-    const row = state.sql.get<{ id: number }>("SELECT id FROM runs WHERE external_id = ?", run);
-    if (!row) return undefined;
-    const origin = state.sql.get<{ external_id: string }>(
-      `SELECT w.external_id FROM executions e
-       JOIN workspaces w ON w.id = e.workspace_id
-       WHERE e.run_id = ? AND e.step = 1 AND e.attempt = 1`,
-      row.id,
-    );
-    const shown = new Set([workspace, ...(origin ? [origin.external_id] : [])]);
-    const model = new RunModel(state, row.id, run, shown);
+    const rows = runRows(state, run);
+    if (!rows) return undefined;
+    const origin = rows.origin();
+    const shown = new Set([workspace, ...(origin ? [origin] : [])]);
+    const model = new RunModel(rows, rows.runId, run, shown);
     model.build();
     return model;
   }
 
   private build(): void {
-    const { sql } = this.state;
-    for (const row of sql.all<StepRow>(
-      `SELECT ${STEP_COLUMNS} FROM steps WHERE run_id = ? ORDER BY number`,
-      this.runId,
-    )) {
+    for (const row of this.rows.modelSteps()) {
       this.steps.set(row.number, this.stepFrom(row));
     }
-    for (const row of sql.all<AttemptRow>(
-      `SELECT ${ATTEMPT_COLUMNS} FROM executions e
-       JOIN workspaces w ON w.id = e.workspace_id
-       WHERE e.run_id = ? ORDER BY e.step, e.attempt`,
-      this.runId,
-    )) {
+    for (const row of this.rows.modelAttempts()) {
       if (!this.shown.has(row.workspace)) continue;
       const attempt = this.attemptFrom(row);
       this.steps.get(row.step)?.attempts.set(row.attempt, attempt);
@@ -300,12 +257,7 @@ export class RunModel {
   }
 
   private refresh(number: number): void {
-    const { sql } = this.state;
-    const row = sql.get<StepRow>(
-      `SELECT ${STEP_COLUMNS} FROM steps WHERE run_id = ? AND number = ?`,
-      this.runId,
-      number,
-    );
+    const [row] = this.rows.modelSteps(number);
     if (!row) return;
     let step = this.steps.get(number);
     if (!step) {
@@ -317,13 +269,7 @@ export class RunModel {
       }
     }
     this.changes.dirty.add(number);
-    for (const attemptRow of sql.all<AttemptRow>(
-      `SELECT ${ATTEMPT_COLUMNS} FROM executions e
-       JOIN workspaces w ON w.id = e.workspace_id
-       WHERE e.run_id = ? AND e.step = ? ORDER BY e.attempt`,
-      this.runId,
-      number,
-    )) {
+    for (const attemptRow of this.rows.modelAttempts(number)) {
       if (!this.shown.has(attemptRow.workspace)) continue;
       const attempt = this.attemptFrom(attemptRow);
       const existing = step.attempts.get(attempt.attempt);

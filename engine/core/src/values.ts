@@ -3,7 +3,8 @@
 // the wire form is rebuilt when one goes back to a worker.
 
 import { assetSummary } from "./assets.ts";
-import type { Host } from "./host.ts";
+import { stepTarget } from "./runrows.ts";
+import type { State } from "./state.ts";
 import type { Json } from "./topics.ts";
 
 export type Stored = { [key: string]: Json };
@@ -13,7 +14,7 @@ export function parseExecutionId(id: string) {
   return { run: run!, step: Number(step), attempt: Number(attempt) };
 }
 
-function formatReference(reference: Json[], sql: Host["sql"]): Json {
+function formatReference(reference: Json[], state: State): Json {
   switch (reference[0]) {
     case "fragment": {
       const [, format, blobKey, size, metadata] = reference;
@@ -22,12 +23,7 @@ function formatReference(reference: Json[], sql: Host["sql"]): Json {
     case "execution": {
       const id = reference[1] as string;
       const { run, step } = parseExecutionId(id);
-      const row = sql.get<{ module: string; target: string }>(
-        `SELECT s.module, s.target FROM steps s JOIN runs r ON r.id = s.run_id
-         WHERE r.external_id = ? AND s.number = ?`,
-        run,
-        step,
-      );
+      const row = stepTarget(state, run, step);
       return {
         type: "execution",
         executionId: id,
@@ -37,7 +33,7 @@ function formatReference(reference: Json[], sql: Host["sql"]): Json {
     }
     case "asset": {
       const assetId = reference[1] as string;
-      return { type: "asset", assetId, asset: assetSummary(sql, assetId) };
+      return { type: "asset", assetId, asset: assetSummary(state.sql, assetId) };
     }
     case "input":
       return { type: "input", inputId: reference[1] ?? null };
@@ -80,12 +76,25 @@ function wireReference(reference: Stored): Json[] {
   }
 }
 
-export function formatValue(value: Json[], sql: Host["sql"]): Stored {
+// The runs a value as a worker sends it refers to, by its execution references:
+// what formatting it reads. Nothing in its data is looked at.
+export function referencedRuns(value: Json | undefined): string[] {
+  if (!Array.isArray(value)) return [];
+  const references = value[0] === "raw" ? value[2] : value[3];
+  if (!Array.isArray(references)) return [];
+  return references.flatMap((reference) =>
+    Array.isArray(reference) && reference[0] === "execution" && typeof reference[1] === "string"
+      ? [parseExecutionId(reference[1]).run]
+      : [],
+  );
+}
+
+export function formatValue(value: Json[], state: State): Stored {
   if (value[0] === "raw") {
-    const references = (value[2] as Json[][]).map((r) => formatReference(r, sql));
+    const references = (value[2] as Json[][]).map((r) => formatReference(r, state));
     return { type: "raw", data: value[1]!, references };
   }
-  const references = (value[3] as Json[][]).map((r) => formatReference(r, sql));
+  const references = (value[3] as Json[][]).map((r) => formatReference(r, state));
   return { type: "blob", key: value[1]!, size: value[2]!, references };
 }
 

@@ -8,7 +8,7 @@ import {
   recordCatalogWait,
   unindexCatalogWait,
 } from "./catalog.ts";
-import { findInput, inputOutcome, isInputId, recordInputDependency, touchDependedInputs } from "./inputs.ts";
+import { inputOutcome, isInputId, readInput, recordInputDependency, touchDependedInputs } from "./inputs.ts";
 import {
   type ExecutionRef,
   contendDefer,
@@ -17,6 +17,7 @@ import {
   track,
   untrack,
 } from "./reuse.ts";
+import { archivedExecution, stepTarget } from "./runrows.ts";
 import type { Queued, Session, State, StepOptions, Waiter } from "./state.ts";
 import { WORKSPACE_ACTIVE } from "./state.ts";
 import { relinquish } from "./limits.ts";
@@ -68,9 +69,14 @@ export interface Key {
   attempt: number;
 }
 
+// An archived run's executions aren't found here: whatever means to change one
+// brings its run back first, and anything else treats it as gone.
 export function executionKey(state: State, id: string): Key | undefined {
   const { run, step, attempt } = parseExecutionId(id);
-  const row = state.sql.get<{ id: number }>("SELECT id FROM runs WHERE external_id = ?", run);
+  const row = state.sql.get<{ id: number }>(
+    "SELECT id FROM runs WHERE external_id = ? AND archived IS NULL",
+    run,
+  );
   return row && { runId: row.id, run, step, attempt };
 }
 
@@ -102,16 +108,33 @@ function touch(state: State, key: Key): void {
   state.touchStep(key.run, key.step);
 }
 
+// What an execution is, wherever it is: hot, or in a loaded bundle.
 function reference(state: State, id: string): ExecutionRef | null {
+  const { run, step } = parseExecutionId(id);
+  const target = stepTarget(state, run, step);
+  return target ? { executionId: id, ...target } : null;
+}
+
+// An execution's result and successor. One in an archived run is read from its
+// bundle, if that's loaded: it's settled, so this is all there will ever be.
+function resultRow(
+  state: State,
+  id: string,
+): { result: string | null; successor: number | null } | undefined {
   const key = executionKey(state, id);
-  if (!key) return null;
-  const step = state.sql.get<{ module: string; target: string }>(
-    "SELECT module, target FROM steps WHERE run_id = ? AND number = ?",
+  if (!key) return archivedExecution(state, id);
+  return state.sql.get<{ result: string | null; successor: number | null }>(
+    "SELECT result, successor FROM executions WHERE run_id = ? AND step = ? AND attempt = ?",
     key.runId,
     key.step,
+    key.attempt,
   );
-  return step ? { executionId: id, module: step.module, target: step.target } : null;
 }
+
+const attemptOf = (id: string, attempt: number) => {
+  const { run, step } = parseExecutionId(id);
+  return `${run}:${step}:${attempt}`;
+};
 
 // Whatever a new execution was deferred onto, or was deferred onto it. One of the
 // two is the execution being created, which isn't in line yet.
@@ -603,20 +626,14 @@ function ungate(
 }
 
 // What `select` reports for an execution, following retries to the attempt that
-// has the answer. Null while there isn't one.
+// has the answer. Null while there isn't one, which is never so for an archived
+// run's, as it's settled: either it's read from the bundle, or, without that,
+// it's not found. Either way it never holds anything back.
 export function outcome(state: State, id: string): Stored | null {
   if (isInputId(id)) return inputOutcome(state, id);
   if (isStreamWait(id)) return waitOutcome(state, id);
   if (isCatalogWait(id)) return catalogOutcome(state, id);
-  const key = executionKey(state, id);
-  if (!key) return { status: "not_found" };
-  const exists = state.sql.get(
-    "SELECT 1 AS found FROM executions WHERE run_id = ? AND step = ? AND attempt = ?",
-    key.runId,
-    key.step,
-    key.attempt,
-  );
-  if (!exists) return { status: "not_found" };
+  if (!resultRow(state, id)) return { status: "not_found" };
   const result = finalResult(state, id);
   if (!result) return null;
   switch (result["type"]) {
@@ -633,16 +650,9 @@ export function outcome(state: State, id: string): Stored | null {
 
 // How an execution ended, once it's certain, following whatever took over from it.
 export function finalResult(state: State, id: string): Stored | null {
-  const key = executionKey(state, id);
-  if (!key) return null;
-  const row = state.sql.get<{ result: string | null; successor: number | null }>(
-    "SELECT result, successor FROM executions WHERE run_id = ? AND step = ? AND attempt = ?",
-    key.runId,
-    key.step,
-    key.attempt,
-  );
+  const row = resultRow(state, id);
   if (!row) return null;
-  if (row.successor !== null) return finalResult(state, executionId(key, row.successor));
+  if (row.successor !== null) return finalResult(state, attemptOf(id, row.successor));
   if (!row.result) return null;
   const result = JSON.parse(row.result) as Stored;
   return HANDOFFS.has(result["type"] as string) ? (result["result"] as Stored | null) : result;
@@ -651,15 +661,8 @@ export function finalResult(state: State, id: string): Stored | null {
 // Follows retries forward: a handle may name an attempt that's been replaced.
 export function latest(state: State, id: string): string {
   if (isInputId(id) || isStreamWait(id) || isCatalogWait(id)) return id;
-  const key = executionKey(state, id);
-  if (!key) return id;
-  const row = state.sql.get<{ successor: number | null }>(
-    "SELECT successor FROM executions WHERE run_id = ? AND step = ? AND attempt = ?",
-    key.runId,
-    key.step,
-    key.attempt,
-  );
-  return row?.successor != null ? latest(state, executionId(key, row.successor)) : id;
+  const row = resultRow(state, id);
+  return row?.successor != null ? latest(state, attemptOf(id, row.successor)) : id;
 }
 
 export function park(state: State, waiter: Waiter): void {
@@ -881,7 +884,7 @@ export function recordWaitDependency(state: State, key: Key, id: string): void {
   if (wait) return recordStreamDependency(state, key, wait.stream);
   if (isCatalogWait(id)) return recordCatalogWait(state, key, id);
   if (!isInputId(id)) return recordResultDependency(state, key, id);
-  const input = findInput(state, id);
+  const input = readInput(state, id);
   if (input) recordInputDependency(state, key, input);
 }
 
@@ -906,7 +909,10 @@ export function rerun(
   workspaceId: number,
 ): { executionId: string; attempt: number } | "not_found" | "workspace_invalid" {
   const [run, number] = stepId.split(":");
-  const row = state.sql.get<{ id: number }>("SELECT id FROM runs WHERE external_id = ?", run!);
+  const row = state.sql.get<{ id: number }>(
+    "SELECT id FROM runs WHERE external_id = ? AND archived IS NULL",
+    run!,
+  );
   if (!row) return "not_found";
   const key = { runId: row.id, run: run!, step: Number(number), attempt: 1 };
   const step = state.sql.get<{ parent_step: number | null; parent_attempt: number | null }>(

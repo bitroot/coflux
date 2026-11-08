@@ -3,6 +3,7 @@
 // runs after every hibernation, so nothing may depend on having been here before.
 
 import type { Principal, StudioKeys } from "./auth.ts";
+import { Bundles } from "./cold.ts";
 import type { ConnId, Effect, Host } from "./host.ts";
 import { withdraw } from "./limits.ts";
 import type { Producer, Subscription } from "./streams.ts";
@@ -22,6 +23,18 @@ export interface EngineConfig {
   studioTeams?: string[] | null;
   // The launcher types pools may be configured with.
   launcherTypes?: string[];
+  // The database size, in bytes, past which settled runs go to cold storage.
+  archiveThreshold?: number;
+}
+
+// Messages from a connection held until the bundles of the archived runs they
+// name are fetched: what the first is waiting for, and fetches that failed,
+// for which they go ahead as though the run weren't there. Everything after
+// the first waits behind it, so that a connection's messages stay in order.
+export interface Held {
+  messages: string[];
+  needs: Set<string>;
+  failed: Set<string>;
 }
 
 export type Tags = { [key: string]: string[] };
@@ -225,6 +238,22 @@ export class State {
   studioKeys: StudioKeys | null | undefined = undefined;
   studioKeysTriedAt: number | null = null;
   verifiedTokens = new Set<string>();
+  // Cold storage, all safe to lose: fetched bundles; runs whose bundle is being
+  // put, and the runs being fetched, with when; messages held for a fetch; when
+  // the size was last looked at; and when an archiving pass is due, which is
+  // undefined when memory has been lost, so that the next wake looks. See
+  // `cold.ts`.
+  bundles = new Bundles();
+  putting = new Set<string>();
+  fetching = new Map<string, number>();
+  held = new Map<ConnId, Held>();
+  sizeReadAt = 0;
+  sizeCheckAt: number | null | undefined = undefined;
+  // When the next batch of a forced pass is due, if one's under way. Rebuilt
+  // from SQL.
+  forcedAt: number | null = null;
+  // Runs archived since the walk through them last started again.
+  cycleArchived = 0;
 
   constructor(
     readonly host: Host,

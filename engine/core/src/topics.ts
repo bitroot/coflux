@@ -229,6 +229,12 @@ export class Topics {
     }
   }
 
+  // Rebuilds a group's topics whole, as for a run brought back from cold
+  // storage, whose topics were built from its bundle.
+  resetGroup(group: string): void {
+    for (const topic of this.groups.get(group) ?? []) topic.dirty = "all";
+  }
+
   flush(): void {
     for (const topic of this.all()) {
       let { dirty } = topic;

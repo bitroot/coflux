@@ -362,4 +362,27 @@ export const migrations: readonly string[] = [
   ALTER TABLE sessions ADD COLUMN executions INTEGER NOT NULL DEFAULT 0;
   ALTER TABLE executions ADD COLUMN ordinal INTEGER;
   `,
+  `
+  -- Cold storage. While a run's bundle is being put, archiving holds its
+  -- digest. Once the put is confirmed the run's history goes, and archived
+  -- holds the digest a fetched bundle has to match, and how the run ended, for
+  -- the workflow topic. The row itself stays as the run's summary, so that its
+  -- id, workspace, target, idempotency key and options are all still here.
+  ALTER TABLE runs ADD COLUMN archiving TEXT;
+  ALTER TABLE runs ADD COLUMN archived TEXT;
+
+  -- How far the archiver's walk through runs, oldest first, has got, so that a
+  -- wake doesn't start it again from the beginning, over everything it's
+  -- archived. One row.
+  CREATE TABLE cold_storage (
+    id INTEGER PRIMARY KEY CHECK (id = 0),
+    cursor INTEGER NOT NULL
+  ) STRICT;
+  `,
+  `
+  -- A forced pass, as rotate_epoch starts: how far it's got, and the newest run
+  -- there was when it started, which is where it stops. Null when there's none.
+  ALTER TABLE cold_storage ADD COLUMN forced_cursor INTEGER;
+  ALTER TABLE cold_storage ADD COLUMN forced_until INTEGER;
+  `,
 ];

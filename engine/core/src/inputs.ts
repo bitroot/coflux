@@ -2,8 +2,10 @@
 // another execution, through the same gates and parked calls, so an answer that
 // comes after hibernation still finds whoever was waiting.
 
+import { rehydrate } from "./cold.ts";
 import { checkSchema, validate, validatePartial } from "./jsonschema.ts";
 import { type Key, executionKey, recordDependency, resolved } from "./lifecycle.ts";
+import { type InputRow as Row, type RunRows, runRows } from "./runrows.ts";
 import type { State, Tags } from "./state.ts";
 import type { Json } from "./topics.ts";
 import { type Stored, parseExecutionId } from "./values.ts";
@@ -27,19 +29,6 @@ export interface Response {
   createdAt: number;
 }
 
-interface Row {
-  run_id: number;
-  run: string;
-  number: number;
-  workspace_id: number;
-  key: string | null;
-  details: string;
-  submitters: string;
-  dependents: string;
-  response: string | null;
-  created_at: number;
-}
-
 export interface Input {
   runId: number;
   run: string;
@@ -52,6 +41,8 @@ export interface Input {
   dependents: string[];
   response: Response | null;
   createdAt: number;
+  // Read from an archived run's bundle, so not to be changed.
+  cold: boolean;
 }
 
 // `<run>/i<number>`. Execution ids are `<run>:<step>:<attempt>`, so the two can't
@@ -70,7 +61,7 @@ function parseInputId(id: string): { run: string; number: number } | null {
   return { run: id.slice(0, index), number: Number(number) };
 }
 
-function fromRow(row: Row): Input {
+function fromRow(row: Row, cold = false): Input {
   return {
     runId: row.run_id,
     run: row.run,
@@ -83,6 +74,7 @@ function fromRow(row: Row): Input {
     dependents: JSON.parse(row.dependents) as string[],
     response: row.response ? (JSON.parse(row.response) as Response) : null,
     createdAt: row.created_at,
+    cold,
   };
 }
 
@@ -98,15 +90,29 @@ export function findInput(state: State, id: string): Input | undefined {
   return row && fromRow(row);
 }
 
+// An input to show, which may be in cold storage, if its bundle is loaded. Only
+// for reading: anything that changes one finds it with `findInput`, once its
+// run has been brought back.
+export function readInput(state: State, id: string): Input | undefined {
+  const parsed = parseInputId(id);
+  const rows = parsed ? runRows(state, parsed.run) : undefined;
+  const row = parsed && rows?.input(parsed.number);
+  return row ? fromRow(row, rows!.cold) : undefined;
+}
+
+// An input to wait on. One that's archived and answered is read from its
+// bundle; one that's archived and still open brings its run back, as an
+// answer will change it, and so will recording who's waiting.
+export function openInput(state: State, id: string): Input | undefined {
+  const input = readInput(state, id);
+  if (!input?.cold || input.response) return input;
+  rehydrate(state, input.run);
+  return findInput(state, id);
+}
+
 // The run's inputs, for its topic.
-export function runInputs(state: State, runId: number): Input[] {
-  return state.sql
-    .all<Row>(
-      `SELECT i.*, r.external_id AS run FROM inputs i JOIN runs r ON r.id = i.run_id
-       WHERE i.run_id = ?`,
-      runId,
-    )
-    .map(fromRow);
+export function runInputs(rows: RunRows): Input[] {
+  return rows.inputs().map((row) => fromRow(row, rows.cold));
 }
 
 export interface InputRequest {
@@ -206,7 +212,7 @@ export function submitInput(
 
 // What `select` reports for an input. Null while it's unanswered.
 export function inputOutcome(state: State, id: string): Stored | null {
-  const input = findInput(state, id);
+  const input = readInput(state, id);
   if (!input) return { status: "not_found" };
   const { response } = input;
   if (!response) return null;
@@ -224,6 +230,8 @@ export function recordInputDependency(state: State, key: Key, input: Input): voi
     inputId: input.id,
     title: input.details.title,
   });
+  // Already answered, and archived: nothing will change it for anyone to see.
+  if (input.cold) return;
   const execution = `${key.run}:${key.step}:${key.attempt}`;
   if (input.dependents.includes(execution)) return;
   input.dependents.push(execution);
@@ -334,7 +342,7 @@ export function responseValue(response: Response | null): Json {
 
 // What the API and the input's topic show of it.
 export function inputValue(state: State, id: string, withActive: boolean): Json | undefined {
-  const input = findInput(state, id);
+  const input = readInput(state, id);
   if (!input) return undefined;
   const { details } = input;
   const value: Stored = {

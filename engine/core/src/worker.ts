@@ -11,7 +11,7 @@ import {
   waitFor as catalogWaitFor,
 } from "./catalog.ts";
 import { updateCheckpoints } from "./checkpoints.ts";
-import { closeInput, findInput, recordInputDependency, submitInput } from "./inputs.ts";
+import { closeInput, openInput, recordInputDependency, submitInput } from "./inputs.ts";
 import {
   abort,
   cancel,
@@ -49,7 +49,7 @@ import {
   waitKey,
 } from "./streams.ts";
 import type { Json } from "./topics.ts";
-import { type Stored, formatValue } from "./values.ts";
+import { type Stored, formatValue, referencedRuns } from "./values.ts";
 
 export interface WorkerMessage {
   id?: number;
@@ -65,6 +65,62 @@ export function normaliseRetries(value: Json | undefined): Retries | null {
     backoffMinMs: ((r["backoffMinMs"] ?? r["backoff_min_ms"]) as number) ?? 0,
     backoffMaxMs: ((r["backoffMaxMs"] ?? r["backoff_max_ms"]) as number) ?? 0,
   };
+}
+
+// The run an execution, step, stream or input id belongs to.
+const runOf = (id: Json | undefined): string[] => {
+  const run = typeof id === "string" ? /^([^:/]+)[:/]/.exec(id)?.[1] : undefined;
+  return run === undefined ? [] : [run];
+};
+
+const valuesIn = (values: Json | undefined): string[] =>
+  values && typeof values === "object" && !Array.isArray(values)
+    ? Object.values(values).flatMap(referencedRuns)
+    : [];
+
+// The other runs a message names, by the fields that carry ids, which may be
+// archived: those it only reads, and those it may change. What an execution
+// sends about itself, or as a parent, names a run that's running, so hot.
+export function namedRuns(message: WorkerMessage): { reads: string[]; writes: string[] } {
+  const { params } = message;
+  const handles = (index: number) =>
+    Array.isArray(params[index])
+      ? (params[index] as Json[]).flatMap((h) =>
+          h && typeof h === "object" && !Array.isArray(h) ? runOf(h["id"]) : [],
+        )
+      : [];
+  switch (message.request) {
+    case "select":
+      // An open input brings its run back once it's loaded: see `openInput`.
+      return { reads: handles(0), writes: [] };
+    case "cancel":
+      return { reads: [], writes: handles(0) };
+    // A subscription is delivered from the hot stream, for as long as it lasts.
+    case "stream_subscribe":
+      return { reads: [], writes: runOf(params[2]) };
+    case "suspend": {
+      const wait = params[2];
+      const stream = wait && typeof wait === "object" && !Array.isArray(wait) ? wait["stream_id"] : undefined;
+      return { reads: runOf(stream), writes: [] };
+    }
+    case "put_result":
+      return { reads: referencedRuns(params[1]), writes: [] };
+    case "submit":
+      return {
+        reads: Array.isArray(params[3]) ? params[3].flatMap(referencedRuns) : [],
+        writes: [],
+      };
+    case "catalog_publish":
+      return { reads: referencedRuns(params[2]), writes: [] };
+    case "stream_append":
+      return { reads: referencedRuns(params[3]), writes: [] };
+    case "checkpoint_update":
+      return { reads: valuesIn(params[1]), writes: [] };
+    case "submit_input":
+      return { reads: valuesIn(params[2]), writes: [] };
+    default:
+      return { reads: [], writes: [] };
+  }
 }
 
 export function workerMessage(state: State, session: Session, message: WorkerMessage): void {
@@ -113,7 +169,7 @@ export function workerMessage(state: State, session: Session, message: WorkerMes
       if (!owns(params[0])) return invalid();
       recordResult(state, params[0] as string, {
         type: "value",
-        value: formatValue(params[1] as Json[], state.sql),
+        value: formatValue(params[1] as Json[], state),
       });
       return;
     case "put_error": {
@@ -240,7 +296,7 @@ export function workerMessage(state: State, session: Session, message: WorkerMes
       if (!owns(params[0])) return invalid();
       const [id, set, reset] = params as [string, Record<string, Json[]>, string[]];
       const values = Object.fromEntries(
-        Object.entries(set ?? {}).map(([name, value]) => [name, formatValue(value, state.sql)]),
+        Object.entries(set ?? {}).map(([name, value]) => [name, formatValue(value, state)]),
       );
       const result = updateCheckpoints(state, executionKey(state, id)!, values, reset ?? []);
       if (message.id === undefined) return;
@@ -281,7 +337,7 @@ function catalogPublish(state: State, session: Session, message: WorkerMessage):
   const [id, path, value] = message.params as [string, Json, Json[]];
   const fail = (error: string) => state.send(session.conn!, [3, message.id!, error]);
   if (!validPath(path)) return fail("invalid_path");
-  const stored = formatValue(value, state.sql);
+  const stored = formatValue(value, state);
   if (missingAsset(stored)) return fail("asset_not_found");
   const key = executionKey(state, id)!;
   const { workspace_id } = state.sql.get<{ workspace_id: number }>(
@@ -367,7 +423,7 @@ function submit(state: State, session: Session, message: WorkerMessage): void {
       module,
       target,
       type,
-      arguments: args.map((a) => formatValue(a, state.sql)),
+      arguments: args.map((a) => formatValue(a, state)),
       waitFor,
       cache: parseCache(cache),
       defer: parseDefer(defer),
@@ -440,7 +496,7 @@ function askInput(state: State, session: Session, message: WorkerMessage): void 
     placeholders: Object.fromEntries(
       Object.entries(placeholders ?? {}).map(([name, value]) => [
         name,
-        formatValue(value, state.sql),
+        formatValue(value, state),
       ]),
     ),
     schema: schema ?? null,
@@ -492,7 +548,7 @@ function select(state: State, session: Session, message: WorkerMessage): void {
     return state.send(conn, [3, message.id!, "not_found"]);
   }
   const inputs = handles.map((h) =>
-    h["type"] === "input" ? findInput(state, h["id"] as string) : undefined,
+    h["type"] === "input" ? openInput(state, h["id"] as string) : undefined,
   );
   if (handles.some((h, i) => h["type"] === "input" && !inputs[i])) {
     return state.send(conn, [3, message.id!, "input_not_found"]);

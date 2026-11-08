@@ -8,7 +8,7 @@
 import { parsePrincipal } from "./auth.ts";
 import { catalogWaitPending, publishedBy } from "./catalog.ts";
 import { type AttemptCheckpoints, transition } from "./checkpoints.ts";
-import { findInput, runInputs } from "./inputs.ts";
+import { readInput, runInputs } from "./inputs.ts";
 import { outcome } from "./lifecycle.ts";
 import {
   type Attempt,
@@ -20,36 +20,11 @@ import {
   samePins,
   selection,
 } from "./runview.ts";
+import type { ExecutionRow, StepRow as StepColumns } from "./runrows.ts";
 import type { RunOptions, State, StepOptions } from "./state.ts";
 import { runStreams } from "./streams.ts";
 import type { Json, TopicSource } from "./topics.ts";
 import { type Stored, argumentReferences } from "./values.ts";
-
-interface ExecutionRow {
-  step: number;
-  attempt: number;
-  workspace_id: number;
-  checkpoints: string | null;
-  result: string | null;
-  result_at: number | null;
-  completed_at: number | null;
-  assets: string | null;
-  published: string | null;
-  created_by: string | null;
-}
-
-interface StepColumns {
-  number: number;
-  module: string;
-  target: string;
-  type: string;
-  arguments: string;
-  options: string;
-  parent_step: number | null;
-  parent_attempt: number | null;
-  memo_key: string | null;
-  created_at: number;
-}
 
 // As the topics show keys: enough to tell two apart at a glance.
 const shortKey = (key: string | null | undefined) => key?.slice(0, 10) ?? null;
@@ -89,10 +64,7 @@ export function runSource(state: State, workspace: string, run: string): TopicSo
       const model = RunModel.load(state, run, workspace);
       if (!model) return undefined;
       projection = new Projection(model, model.initial);
-      const row = state.sql.get<{ options: string; created_at: number }>(
-        "SELECT options, created_at FROM runs WHERE id = ?",
-        model.runId,
-      )!;
+      const row = model.rows.info();
       const options = JSON.parse(row.options) as RunOptions;
       return {
         createdAt: row.created_at,
@@ -205,10 +177,7 @@ export function groupSource(
         .filter((link) => link.groupId === groupId)
         .map((link) => link.step);
       const args = new Map<number, string>();
-      for (const row of state.sql.all<{ number: number; arguments: string }>(
-        "SELECT number, arguments FROM steps WHERE run_id = ?",
-        model.runId,
-      )) {
+      for (const row of model.rows.steps()) {
         if (isMember(row.number)) args.set(row.number, row.arguments);
       }
       const members: { [key: string]: Json } = {};
@@ -236,11 +205,7 @@ export function groupSource(
     part: (key) => {
       const step = stepOf(key);
       if (!isMember(step)) return undefined;
-      const row = state.sql.get<{ arguments: string }>(
-        "SELECT arguments FROM steps WHERE run_id = ? AND number = ?",
-        model.runId,
-        step,
-      );
+      const [row] = model.rows.steps(step);
       return row && memberValue(model, step, row.arguments);
     },
   };
@@ -322,7 +287,7 @@ function dependenciesOf(
       const waiting = detail["version"] === null && !!waits && catalogWaitPending(id, waits);
       value[id] = { ...detail, pending: waiting };
     } else if (detail["type"] === "input") {
-      const status = findInput(state, id)?.response?.type ?? null;
+      const status = readInput(state, id)?.response?.type ?? null;
       value[id] = { ...detail, status, pending: pending(id) };
     } else {
       value[id] = { ...detail, pending: pending(id) };
@@ -335,14 +300,11 @@ function dependenciesOf(
 // queries: a large run can't afford a query per step. Only the expanded attempt
 // of each has its detail read.
 function stepsValue(state: State, projection: Projection, number?: number): { [key: string]: Json } {
-  const { sql } = state;
   const { model } = projection;
-  const { runId, run } = model;
+  const { rows, run } = model;
   const values: { [key: string]: Json } = {};
   if (number !== undefined && !projection.visible.has(number)) return values;
   const one = number !== undefined;
-  const scope = (column: string) => (one ? `AND ${column} = ?` : "");
-  const params = one ? [runId, number] : [runId];
 
   const expanded = new Map<number, Attempt>();
   for (const n of one ? [number] : projection.visible) {
@@ -355,12 +317,7 @@ function stepsValue(state: State, projection: Projection, number?: number): { [k
   // one in a workspace this view doesn't show.
   const checkpointed = new Map<number, AttemptCheckpoints[]>();
   const details = new Map<number, ExecutionRow>();
-  for (const row of sql.all<ExecutionRow>(
-    `SELECT step, attempt, workspace_id, checkpoints, result, result_at, completed_at, assets,
-       published, created_by
-     FROM executions WHERE run_id = ? ${scope("step")} ORDER BY step, attempt`,
-    ...params,
-  )) {
+  for (const row of rows.executions(number)) {
     if (!expanded.has(row.step)) continue;
     if (!checkpointed.has(row.step)) checkpointed.set(row.step, []);
     checkpointed.get(row.step)!.push({
@@ -372,31 +329,24 @@ function stepsValue(state: State, projection: Projection, number?: number): { [k
   }
 
   const recorded = new Map<number, Map<string, Stored>>();
-  for (const row of sql.all<{ step: number; attempt: number; dependency: string; detail: string }>(
-    `SELECT step, attempt, dependency, detail FROM execution_dependencies
-     WHERE run_id = ? ${scope("step")}`,
-    ...params,
-  )) {
+  for (const row of rows.dependencies(number)) {
     if (!isExpanded(row.step, row.attempt)) continue;
     if (!recorded.has(row.step)) recorded.set(row.step, new Map());
     recorded.get(row.step)!.set(row.dependency, JSON.parse(row.detail) as Stored);
   }
 
   const waits = new Map<number, Set<string>>();
-  for (const row of sql.all<{ step: number; attempt: number; dependency: string }>(
-    `SELECT step, attempt, dependency FROM execution_waits WHERE run_id = ? ${scope("step")}`,
-    ...params,
-  )) {
+  for (const row of rows.waits(number)) {
     if (!isExpanded(row.step, row.attempt)) continue;
     if (!waits.has(row.step)) waits.set(row.step, new Set());
     waits.get(row.step)!.add(row.dependency);
   }
 
-  const streams = runStreams(state, runId, run, model.shown, number);
+  const streams = runStreams(rows, model.shown, number);
 
   // What each attempt asked, and whether it's been answered.
   const asked = new Map<number, { [id: string]: Json }>();
-  for (const input of runInputs(state, runId)) {
+  for (const input of runInputs(rows)) {
     for (const [step, attempt] of input.submitters) {
       if (!isExpanded(step, attempt)) continue;
       if (!asked.has(step)) asked.set(step, {});
@@ -407,12 +357,7 @@ function stepsValue(state: State, projection: Projection, number?: number): { [k
     }
   }
 
-  for (const step of sql.all<StepColumns>(
-    `SELECT number, module, target, type, arguments, options, parent_step, parent_attempt,
-       memo_key, created_at
-     FROM steps WHERE run_id = ? ${scope("number")} ORDER BY number`,
-    ...params,
-  )) {
+  for (const step of rows.steps(number)) {
     const attempt = expanded.get(step.number);
     const row = details.get(step.number);
     if (!attempt || !row) continue;
