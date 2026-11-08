@@ -21,6 +21,12 @@ type HTTPStore struct {
 	flushInterval time.Duration
 	logger        *slog.Logger
 
+	// Held for the whole of a flush, so that one waits for another already
+	// sending: otherwise Close or Flush could find the buffer empty and return
+	// while a timer's flush was still sending what it took, and a worker
+	// exiting then would lose it.
+	sending sync.Mutex
+
 	mu      sync.Mutex
 	buffer  []Entry
 	timer   *time.Timer
@@ -96,6 +102,9 @@ func (s *HTTPStore) flushLoop() {
 }
 
 func (s *HTTPStore) doFlush() {
+	s.sending.Lock()
+	defer s.sending.Unlock()
+
 	s.mu.Lock()
 	if len(s.buffer) == 0 {
 		s.mu.Unlock()
