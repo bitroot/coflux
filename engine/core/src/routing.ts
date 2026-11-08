@@ -56,3 +56,35 @@ export function resolveProject(
   if (!validProject(project)) return { ok: false, status: 400, error: "invalid_project" };
   return { ok: true, project };
 }
+
+// CORS headers for a response, which every response gets, allowing `origin`
+// only if it's one of `allowOrigins`, or matches one with a `*` standing for at
+// least one character. Ranges are allowed and exposed, for blobs.
+export function corsHeaders(
+  origin: string | undefined,
+  allowOrigins: readonly string[],
+): Record<string, string> {
+  const headers: Record<string, string> = {
+    "access-control-allow-methods": "OPTIONS, GET, POST, PUT, PATCH, DELETE",
+    "access-control-allow-headers": "content-type,authorization,x-api-version,x-project,range",
+    "access-control-expose-headers": "content-length,content-range,accept-ranges",
+    "access-control-max-age": "86400",
+  };
+  if (origin && allowOrigins.some((pattern) => originMatches(origin, pattern))) {
+    headers["access-control-allow-origin"] = origin;
+  }
+  return headers;
+}
+
+function originMatches(origin: string, pattern: string): boolean {
+  if (origin === pattern) return true;
+  const star = pattern.indexOf("*");
+  if (star < 0) return false;
+  const prefix = pattern.slice(0, star);
+  const suffix = pattern.slice(star + 1);
+  return (
+    origin.length > prefix.length + suffix.length &&
+    origin.startsWith(prefix) &&
+    origin.endsWith(suffix)
+  );
+}

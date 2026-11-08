@@ -17,6 +17,7 @@ import {
   type HttpRequest,
   type LaunchResult,
   type Need,
+  corsHeaders,
   resolveProject,
   type RoutingConfig,
 } from "@coflux/core";
@@ -482,20 +483,8 @@ export function start(config: ServerConfig): Promise<{ server: Server; stop(): v
   }
 
   function cors(request: IncomingMessage, response: ServerResponse): void {
-    response.setHeader("access-control-allow-methods", "OPTIONS, GET, POST, PUT, PATCH, DELETE");
-    response.setHeader(
-      "access-control-allow-headers",
-      "content-type,authorization,x-api-version,x-project,range",
-    );
-    response.setHeader(
-      "access-control-expose-headers",
-      "content-length,content-range,accept-ranges",
-    );
-    response.setHeader("access-control-max-age", "86400");
-    const origin = request.headers.origin;
-    if (origin && config.allowOrigins.some((pattern) => originMatches(origin, pattern))) {
-      response.setHeader("access-control-allow-origin", origin);
-    }
+    const headers = corsHeaders(request.headers.origin, config.allowOrigins);
+    for (const [name, value] of Object.entries(headers)) response.setHeader(name, value);
   }
 
   const blobStore = new FsBlobStore(join(config.dataDir, "blobs"), join(config.dataDir, "tmp"));
@@ -686,21 +675,6 @@ async function within(promise: Promise<unknown>, ms: number): Promise<void> {
   let timer: NodeJS.Timeout | undefined;
   const timeout = new Promise<void>((resolve) => (timer = setTimeout(resolve, ms)));
   await Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
-}
-
-// An allowed origin, or a pattern with a `*` standing for at least one
-// character.
-function originMatches(origin: string, pattern: string): boolean {
-  if (origin === pattern) return true;
-  const star = pattern.indexOf("*");
-  if (star < 0) return false;
-  const prefix = pattern.slice(0, star);
-  const suffix = pattern.slice(star + 1);
-  return (
-    origin.length > prefix.length + suffix.length &&
-    origin.startsWith(prefix) &&
-    origin.endsWith(suffix)
-  );
 }
 
 function chooseProtocol(protocols: Set<string>): string | false {

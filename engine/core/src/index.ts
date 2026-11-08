@@ -22,6 +22,6 @@ export type {
   SqlValue,
   StopResult,
 } from "./host.ts";
-export { resolveProject } from "./routing.ts";
+export { corsHeaders, resolveProject } from "./routing.ts";
 export type { Resolved, RoutingConfig } from "./routing.ts";
 export { migrate } from "./sql/migrate.ts";
