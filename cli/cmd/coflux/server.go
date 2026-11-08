@@ -19,16 +19,20 @@ import (
 var serverCmd = &cobra.Command{
 	Use:   "server",
 	Short: "Start a local Coflux server",
-	Long: `Start a local Coflux server using Docker.
+	Long: `Start a local Coflux server, using Docker or, with --native, without it.
 
-This is a convenience wrapper around Docker (which must be installed and running),
-useful for running the server in a development environment.
+This is useful for running the server in a development environment. By default it's a
+wrapper around Docker, which must be installed and running. With --native, the server
+runs as a process of its own instead: it's downloaded the first time, to match this
+version of the CLI, and then kept. Workers launched by the process launcher run on this
+machine.
 
 Server options can be set via flags, the [server] section in coflux.toml, or
 COFLUX_SERVER_* environment variables.
 
 Examples:
   coflux server
+  coflux server --native --no-auth
   coflux server --no-auth --project myproject
   coflux server --super-token mytoken --public-host %.localhost:7777`,
 	RunE: runServer,
@@ -44,6 +48,8 @@ func init() {
 	serverCmd.Flags().IntP("port", "p", 0, "Port to run server on (default 7777)")
 	serverCmd.Flags().StringP("data-dir", "d", "", "Directory to store data (default ./data)")
 	serverCmd.Flags().String("image", "", "Docker image to run")
+	serverCmd.Flags().Bool("native", false, "Run the server without Docker")
+	serverCmd.Flags().String("binary", "", "Server executable to run, without Docker (implies --native)")
 	serverCmd.Flags().String("project", "", "Restrict server to a single project")
 	serverCmd.Flags().String("public-host", "", "Public-facing host (use % prefix for subdomain routing)")
 	serverCmd.Flags().BoolVar(&serverNoAuth, "no-auth", false, "Disable authentication")
@@ -59,6 +65,8 @@ func init() {
 	serverCmd.Flags().MarkHidden("allow-origin")
 
 	serverCmd.MarkFlagsMutuallyExclusive("super-token", "super-token-hash")
+	serverCmd.MarkFlagsMutuallyExclusive("image", "native")
+	serverCmd.MarkFlagsMutuallyExclusive("image", "binary")
 
 	// Bind flags to viper under the server.* namespace
 	// Note: viper keys use plural forms (e.g., studio_teams) to match
@@ -67,6 +75,8 @@ func init() {
 	viper.BindPFlag("server.port", serverCmd.Flags().Lookup("port"))
 	viper.BindPFlag("server.data_dir", serverCmd.Flags().Lookup("data-dir"))
 	viper.BindPFlag("server.image", serverCmd.Flags().Lookup("image"))
+	viper.BindPFlag("server.native", serverCmd.Flags().Lookup("native"))
+	viper.BindPFlag("server.binary", serverCmd.Flags().Lookup("binary"))
 	viper.BindPFlag("server.project", serverCmd.Flags().Lookup("project"))
 	viper.BindPFlag("server.public_host", serverCmd.Flags().Lookup("public-host"))
 	viper.BindPFlag("server.secret", serverCmd.Flags().Lookup("secret"))
@@ -104,29 +114,32 @@ func runServer(cmd *cobra.Command, args []string) error {
 	}
 
 	// Resolve data directory to absolute path
+	// Found first, so that nothing's created if it can't be.
+	native := viper.GetBool("server.native")
+	binary := viper.GetString("server.binary")
+	if binary != "" {
+		// It's run from the data directory, so a relative path would be resolved
+		// from there.
+		abs, err := filepath.Abs(binary)
+		if err != nil {
+			return fmt.Errorf("failed to resolve %s: %w", binary, err)
+		}
+		binary = abs
+	} else if native {
+		var err error
+		if binary, err = serverBinary(version.Version); err != nil {
+			return err
+		}
+	}
+
 	absDataDir, err := resolveDataDir(dataDir)
 	if err != nil {
 		return err
 	}
 
-	// Determine pull policy based on image name
-	pullPolicy := "always"
-	if len(image) >= 7 && image[:7] == "sha256:" {
-		pullPolicy = "missing"
-	}
+	// The server's settings, as KEY=value, whichever way it's run.
+	var settings []string
 
-	// Build docker command
-	dockerArgs := []string{
-		"run",
-		"--rm",
-		"--pull", pullPolicy,
-		"--publish", fmt.Sprintf("%d:7777", port),
-		"--volume", fmt.Sprintf("%s:/data", absDataDir),
-		// Disable Erlang's interactive break handler (Ctrl+C menu).
-		"--env", "ERL_FLAGS=+Bd",
-	}
-
-	// Add environment variables for server configuration
 	project := viper.GetString("server.project")
 	publicHost := viper.GetString("server.public_host")
 	if project == "" && !strings.HasPrefix(publicHost, "%") {
@@ -134,13 +147,13 @@ func runServer(cmd *cobra.Command, args []string) error {
 		fmt.Printf("No project specified, using %q\n", project)
 	}
 	if project != "" {
-		dockerArgs = append(dockerArgs, "--env", "COFLUX_PROJECT="+project)
+		settings = append(settings, "COFLUX_PROJECT="+project)
 	}
 	if publicHost != "" {
-		dockerArgs = append(dockerArgs, "--env", "COFLUX_PUBLIC_HOST="+publicHost)
+		settings = append(settings, "COFLUX_PUBLIC_HOST="+publicHost)
 	}
 	if serverNoAuth {
-		dockerArgs = append(dockerArgs, "--env", "COFLUX_REQUIRE_AUTH=false")
+		settings = append(settings, "COFLUX_REQUIRE_AUTH=false")
 	}
 
 	// Handle super token: flag takes precedence, then config
@@ -156,38 +169,60 @@ func runServer(cmd *cobra.Command, args []string) error {
 		}
 	}
 	if tokenHash != "" {
-		dockerArgs = append(dockerArgs, "--env", "COFLUX_SUPER_TOKEN_HASH="+tokenHash)
+		settings = append(settings, "COFLUX_SUPER_TOKEN_HASH="+tokenHash)
 	}
 
 	if secret := viper.GetString("server.secret"); secret != "" {
-		dockerArgs = append(dockerArgs, "--env", "COFLUX_SECRET="+secret)
+		settings = append(settings, "COFLUX_SECRET="+secret)
 	}
 	if teams := viper.GetStringSlice("server.studio_teams"); len(teams) > 0 {
-		dockerArgs = append(dockerArgs, "--env", "COFLUX_STUDIO_TEAMS="+strings.Join(teams, ","))
+		settings = append(settings, "COFLUX_STUDIO_TEAMS="+strings.Join(teams, ","))
 	}
 	if types := viper.GetStringSlice("server.launcher_types"); len(types) > 0 {
-		dockerArgs = append(dockerArgs, "--env", "COFLUX_LAUNCHER_TYPES="+strings.Join(types, ","))
+		settings = append(settings, "COFLUX_LAUNCHER_TYPES="+strings.Join(types, ","))
 	}
 	if studioURL := viper.GetString("server.studio_url"); studioURL != "" {
-		dockerArgs = append(dockerArgs, "--env", "COFLUX_STUDIO_URL="+studioURL)
+		settings = append(settings, "COFLUX_STUDIO_URL="+studioURL)
 	}
 	if origins := viper.GetStringSlice("server.allow_origins"); len(origins) > 0 {
-		dockerArgs = append(dockerArgs, "--env", "COFLUX_ALLOW_ORIGINS="+strings.Join(origins, ","))
+		settings = append(settings, "COFLUX_ALLOW_ORIGINS="+strings.Join(origins, ","))
 	}
 
 	// Check config-level auth setting (--no-auth flag handled above)
 	if !serverNoAuth {
 		if auth := viper.Get("server.auth"); auth != nil {
 			if authBool, ok := auth.(bool); ok && !authBool {
-				dockerArgs = append(dockerArgs, "--env", "COFLUX_REQUIRE_AUTH=false")
+				settings = append(settings, "COFLUX_REQUIRE_AUTH=false")
 			}
 		}
 	}
 
-	dockerArgs = append(dockerArgs, image)
-
 	fmt.Printf("Starting Coflux server on port %d...\n", port)
 	fmt.Printf("Data directory: %s\n", absDataDir)
+
+	if binary != "" {
+		return runNative(binary, port, absDataDir, settings)
+	}
+
+	// Determine pull policy based on image name
+	pullPolicy := "always"
+	if len(image) >= 7 && image[:7] == "sha256:" {
+		pullPolicy = "missing"
+	}
+
+	dockerArgs := []string{
+		"run",
+		"--rm",
+		"--pull", pullPolicy,
+		"--publish", fmt.Sprintf("%d:7777", port),
+		"--volume", fmt.Sprintf("%s:/data", absDataDir),
+		// Disable Erlang's interactive break handler (Ctrl+C menu).
+		"--env", "ERL_FLAGS=+Bd",
+	}
+	for _, setting := range settings {
+		dockerArgs = append(dockerArgs, "--env", setting)
+	}
+	dockerArgs = append(dockerArgs, image)
 
 	// Run docker in its own process group so that Ctrl+C doesn't go
 	// directly to it. Instead, Go catches the signal and sends SIGTERM

@@ -11,7 +11,27 @@ The Coflux server, in TypeScript. It replaces the Elixir server in `server/`.
 
 ## Running it locally
 
-With Node 26:
+The simplest way is through the CLI, with nothing else installed:
+
+```bash
+coflux server --native --no-auth
+```
+
+It downloads the server matching the CLI's version the first time, keeps it in the
+user cache directory, and runs it on port 7777 with its data in `./data`. Workers that
+pools launch with the process launcher run on this machine. Without `--native` the CLI
+runs the server in Docker instead.
+
+A development build of the CLI has no released server to match, so build one and
+point the CLI at it:
+
+```bash
+npm --prefix engine install
+npm --prefix engine run build:binary
+coflux server --binary engine/dist/coflux-server --no-auth
+```
+
+Or run it straight from source, with Node 26:
 
 ```bash
 npm --prefix engine install

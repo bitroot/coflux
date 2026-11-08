@@ -235,11 +235,15 @@ export interface ServerConfig {
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
+// Set when the server is built into a single executable, which has no files of its
+// own to read the version from.
+declare const COFLUX_VERSION: string | undefined;
+
 export function config(env: NodeJS.ProcessEnv): ServerConfig {
-  const version = readFileSync(
-    new URL("../../../VERSION", import.meta.url),
-    "utf8",
-  ).trim();
+  const version =
+    typeof COFLUX_VERSION === "string"
+      ? COFLUX_VERSION
+      : readFileSync(new URL("../../../VERSION", import.meta.url), "utf8").trim();
   const minor = /^0\.(\d+)/.exec(version)?.[1];
   const major = /^(\d+)\./.exec(version)?.[1];
   return {

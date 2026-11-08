@@ -15,11 +15,13 @@
     "typecheck": "tsc -p core && tsc -p data && tsc -p launchers && tsc -p node",
     "test": "npm run test --workspaces --if-present",
     "server": "tsx node/src/main.ts",
-    "bench": "tsx bench/bench.ts"
+    "bench": "tsx bench/bench.ts",
+    "build:binary": "tsx node/scripts/build.ts"
   },
   "devDependencies": {
     "@types/node": "^26.6.6",
     "tsx": "^4.23.15",
-    "typescript": "^7.0.2"
+    "typescript": "^7.0.2",
+    "esbuild": "^0.28.2"
   }
 }
