@@ -1,4 +1,4 @@
-// The log and metric endpoints, over a database of their own.
+// The log and metric endpoints, over a store of their own.
 //
 // - POST /logs, POST /metrics: a worker writes a batch.
 // - GET /logs?run=..., GET /metrics?run=...: a page of what's stored, as JSON,
@@ -9,7 +9,6 @@
 // the request's token, and that limits which workspaces' entries are written
 // and read.
 
-import { type Sql, migrate } from "@coflux/core";
 import {
   type DataRequest,
   type Grant,
@@ -27,10 +26,9 @@ import {
   writable,
 } from "./http.ts";
 import type { Published, Publisher } from "./live.ts";
-import { type LogInput, insertLogs, logJson, parseMessages, queryLogs } from "./logs.ts";
-import { type MetricInput, insertMetrics, metricJson, parseEntries, queryMetrics } from "./metrics.ts";
-import { retain } from "./retention.ts";
-import { migrations } from "./schema.ts";
+import { type LogInput, logJson, parseMessages } from "./logs.ts";
+import { type MetricInput, metricJson, parseEntries } from "./metrics.ts";
+import type { DataStore } from "./store.ts";
 
 export interface DataConfig {
   // How long entries are kept after they arrive. Null keeps them forever.
@@ -47,13 +45,11 @@ export class DataService {
   private retainAt = 0;
 
   constructor(
-    private readonly sql: Sql,
+    private readonly store: DataStore,
     private readonly publisher: Publisher,
     private readonly now: () => number,
     private readonly config: DataConfig,
-  ) {
-    migrate(sql, migrations);
-  }
+  ) {}
 
   handle(feed: "logs" | "metrics", request: DataRequest, grant: Grant): Reply {
     if (request.method === "POST") return this.write(feed, request, grant);
@@ -69,7 +65,7 @@ export class DataService {
     const { retentionMs } = this.config;
     const now = this.now();
     if (retentionMs === null || (!force && now < this.retainAt)) return;
-    const more = retain(this.sql, now, retentionMs, force ? Number.POSITIVE_INFINITY : RETAIN_BATCHES);
+    const more = this.store.retain(now, retentionMs, force ? Number.POSITIVE_INFINITY : RETAIN_BATCHES);
     this.retainAt = more ? now : now + RETAIN_INTERVAL_MS;
   }
 
@@ -86,9 +82,12 @@ export class DataService {
       return failure(403, "forbidden");
     }
     const now = this.now();
-    if (feed === "logs") insertLogs(this.sql, inputs as LogInput[], now);
-    else insertMetrics(this.sql, inputs as MetricInput[], now);
-    for (const published of byRun(feed, inputs)) this.publisher.publish(published);
+    const stored =
+      feed === "logs"
+        ? this.store.insertLogs(inputs as LogInput[], now)
+        : this.store.insertMetrics(inputs as MetricInput[], now);
+    if (isError(stored)) return invalid(stored[0], stored[1]);
+    for (const published of byRun(feed, stored)) this.publisher.publish(published);
     this.retain();
     return json(200, { ok: true });
   }
@@ -105,16 +104,16 @@ export class DataService {
       workspaces: visible(grant, list(query["workspaces"])),
     };
     if (!wantsStream(request)) {
-      const { entries, cursor } = queryLogs(this.sql, {
+      const { entries, cursor } = this.store.queryLogs({
         ...filter,
         after: query["after"],
         limit: PAGE,
       });
       return json(200, { logs: entries.map(logJson), cursor });
     }
-    const through = newest(this.sql, "messages");
+    const through = this.store.newest("logs");
     const frames = pages((after) => {
-      const page = queryLogs(this.sql, { ...filter, after, limit: PAGE, through });
+      const page = this.store.queryLogs({ ...filter, after, limit: PAGE, through });
       return { entries: page.entries.map(logJson), cursor: page.cursor };
     });
     return { type: "stream", headers: STREAM_HEADERS, frames, subscription: { feed: "logs", ...filter } };
@@ -133,7 +132,7 @@ export class DataService {
     };
     // A stream is of a run, so one for an execution alone is answered once.
     if (!wantsStream(request) || run === null) {
-      const { entries, cursor } = queryMetrics(this.sql, {
+      const { entries, cursor } = this.store.queryMetrics({
         ...filter,
         run,
         after: query["after"],
@@ -141,9 +140,9 @@ export class DataService {
       });
       return json(200, { metrics: entries.map(metricJson), cursor });
     }
-    const through = newest(this.sql, "metrics");
+    const through = this.store.newest("metrics");
     const frames = pages((after) => {
-      const page = queryMetrics(this.sql, { ...filter, run, after, limit: PAGE, through });
+      const page = this.store.queryMetrics({ ...filter, run, after, limit: PAGE, through });
       return { entries: page.entries.map(metricJson), cursor: page.cursor };
     });
     return {
@@ -156,11 +155,6 @@ export class DataService {
 }
 
 const isError = (value: unknown[]): value is [string, string] => typeof value[0] === "string";
-
-// The newest row there is, which a stream's history stops at: anything after
-// it reaches the stream through its subscription instead.
-const newest = (sql: Sql, table: "messages" | "metrics") =>
-  sql.get<{ id: number | null }>(`SELECT MAX(id) AS id FROM ${table}`)?.id ?? 0;
 
 // A stream starts with everything there is, a frame per page, and always at
 // least one frame, which is how a client knows it's caught up. Each page is

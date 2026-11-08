@@ -16,6 +16,7 @@ import {
   type Grant,
   Hub,
   type Reply,
+  SqliteStore,
   serveBlob,
 } from "@coflux/data";
 import { NodeSql } from "./sql.ts";
@@ -95,7 +96,7 @@ export class ProjectData {
   constructor(path: string, config: DataConfig) {
     mkdirSync(dirname(path), { recursive: true });
     this.sql = new NodeSql(path);
-    this.service = new DataService(this.sql, this.hub, () => Date.now(), config);
+    this.service = new DataService(new SqliteStore(this.sql), this.hub, () => Date.now(), config);
   }
 
   respond(reply: Reply, response: ServerResponse): void {

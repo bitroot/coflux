@@ -303,8 +303,11 @@ function rerunStep(state: State, body: Body): HttpResponse {
   if (workspace === undefined) return failure(404, "not_found");
   const catalog = catalogOption(state, workspace, body["catalog"]);
   if ("error" in catalog) return badRequest({ catalog: catalog.error });
-  const result = rerun(state, body["stepId"] as string, workspace);
-  if (typeof result === "string") return failure(404, "not_found");
+  const stepId = body["stepId"] as string;
+  if (!/^[^:]+:[1-9][0-9]*$/.test(stepId)) return badRequest({ stepId: "invalid" });
+  const result = rerun(state, stepId, workspace);
+  if (result === "not_found") return failure(404, "not_found");
+  if (result === "workspace_invalid") return badRequest({ workspaceId: "invalid" });
   // A snapshot chosen for this attempt alone. It's in place before it can be
   // assigned, which happens once this operation is done.
   if (catalog.sequence !== null || state.actor) {

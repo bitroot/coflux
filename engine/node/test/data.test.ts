@@ -12,6 +12,7 @@ import {
   Hub,
   type Reply,
   type Subscription,
+  SqliteStore,
   parseRange,
   serveBlob,
 } from "@coflux/data";
@@ -27,7 +28,7 @@ class Data {
   readonly service: DataService;
 
   constructor(retentionMs: number | null = 30 * DAY) {
-    this.service = new DataService(this.sql, this.hub, () => this.now, { retentionMs });
+    this.service = new DataService(new SqliteStore(this.sql), this.hub, () => this.now, { retentionMs });
   }
 
   request(

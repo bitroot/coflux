@@ -670,7 +670,13 @@ test("a re-run in a derived workspace stays out of the base's view of the run", 
   assert.deepEqual(Object.keys(harness.topic(workspace, runId).steps[stepId].attempts), ["1"]);
   assert.deepEqual(Object.keys(harness.topic(derived, runId).steps[stepId].attempts), ["1", "2"]);
   const { id: sibling } = harness.post("create_workspace", { name: "sibling" });
-  assert.equal(harness.post("rerun_step", { workspaceId: sibling, stepId }).error, "not_found");
+  const refused = harness.post("rerun_step", { workspaceId: sibling, stepId });
+  assert.deepEqual(refused.details, { workspaceId: "invalid" });
+  assert.equal(harness.post("rerun_step", { workspaceId: derived, stepId: `${runId}:9` }).error, "not_found");
+  for (const malformed of [runId, `${runId}:0`, `${runId}:x`, `${stepId}:1`]) {
+    const refused = harness.post("rerun_step", { workspaceId: derived, stepId: malformed });
+    assert.deepEqual(refused.details, { stepId: "invalid" });
+  }
 });
 
 test("a cache hit reaches through a workspace's bases, and no further", () => {
