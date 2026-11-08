@@ -1,11 +1,12 @@
 // Pool configuration: what each pool in a workspace is, stored as the API gives
-// it back. Nothing here launches anything yet.
+// it back. Launching is in fleet.ts.
 //
 // A definition is `{modules, provides, accepts, launcher}` plus the lifecycle
 // settings a pool can override. A launcher names secrets rather than holding
 // them, and a pool that names one its workspace can't see is refused when it's
 // saved, rather than found out when it's used.
 
+import { refreshPool, workersValue } from "./fleet.ts";
 import { sha256 } from "./hash.ts";
 import { secretExists, validSecretName } from "./secrets.ts";
 import type { State } from "./state.ts";
@@ -464,6 +465,7 @@ function poolRow(state: State, workspaceId: number, name: string): PoolRow | und
 }
 
 function touchPool(state: State, workspaceId: number, name: string): void {
+  refreshPool(state, workspaceId, name);
   const workspace = state.workspaces.get(workspaceId)!.externalId;
   state.topics.touch(`workspaces/${workspace}/pools`, name);
   state.topics.touch(`workspaces/${workspace}/pools/${name}`);
@@ -648,15 +650,14 @@ export function poolsTopic(state: State, workspace: string) {
   };
 }
 
-// The pool and the workers launched for it, of which there are none until
-// launchers are built.
+// The pool and the workers launched for it.
 export function poolTopic(state: State, workspace: string, name: string) {
   return {
     root: [],
     full: () => {
       const id = liveWorkspace(state, workspace);
       const row = id === undefined ? undefined : poolRow(state, id, name);
-      return row && { pool: poolValue(row), workers: {} };
+      return row && { pool: poolValue(row), workers: workersValue(state, id!, name) };
     },
   };
 }

@@ -23,6 +23,8 @@ export interface EngineConfig {
   studioTeams?: string[] | null;
   // The launcher types pools may be configured with.
   launcherTypes?: string[];
+  // What launched workers connect to, as `host[:port]`, unless their pool says.
+  serverHost?: string;
   // The database size, in bytes, past which settled runs go to cold storage.
   archiveThreshold?: number;
 }
@@ -77,6 +79,65 @@ export interface Session {
   // When a message last arrived, and when to next check on that. See `checkLiveness`.
   lastSeenAt: number;
   checkAt: number | null;
+  // For a pool's worker: which, whether it has ever connected and said what
+  // it can run, by when it has to have said, and since when it's been idle.
+  // See `fleet.ts`.
+  workerId: number | null;
+  activated: boolean;
+  declared: boolean;
+  readyDeadline: number | null;
+  idleAt: number;
+}
+
+export type WorkerState = "active" | "draining";
+
+// A worker launched for a pool, until it's deactivated. What's in SQL is
+// marked; the rest decides when to poll and stop, and is safe to lose.
+export interface Worker {
+  id: number;
+  externalId: string;
+  workspaceId: number;
+  pool: string;
+  createdAt: number;
+  // SQL. The session is null once it has expired.
+  sessionId: number | null;
+  state: WorkerState;
+  // SQL. Null until the launch has landed.
+  data: unknown;
+  expiresAt: number | null;
+  // SQL: when it was asked to stop over its connection, and whether its
+  // launcher has accepted a stop.
+  signalledAt: number | null;
+  stopRequested: boolean;
+  // When a stop is next due: the grace after a signal, or a retry.
+  stopRetryAt: number | null;
+  // Asked of the launcher and not yet answered.
+  stopping: boolean;
+  lastPollAt: number | null;
+  pollingSince: number | null;
+  pollFailures: number;
+  firstPollFailureAt: number | null;
+}
+
+// How a pool's launches have gone, as in `pools.launches`.
+export interface Launches {
+  failures?: number;
+  failedAt?: number;
+  throttles?: number;
+  holdUntil?: number;
+  lifetimeMs?: number;
+}
+
+export interface Pool {
+  workspaceId: number;
+  name: string;
+  definition: { [key: string]: Json };
+  disabled: boolean;
+  launches: Launches;
+  // When it last launched a worker that started, which may since have gone, so
+  // that one that exits at once isn't replaced at once. Only in memory: after
+  // losing it, the latest of its active workers stands in.
+  launchedAt: number | null;
 }
 
 export interface Queued {
@@ -254,6 +315,14 @@ export class State {
   forcedAt: number | null = null;
   // Runs archived since the walk through them last started again.
   cycleArchived = 0;
+  // Pools, by workspace and name, and the workers launched for them that are
+  // still active, by id and by external id. Rebuilt from SQL. When a pool
+  // that wants a worker can next launch one, as the last pass found. See
+  // `fleet.ts`.
+  pools = new Map<number, Map<string, Pool>>();
+  fleet = new Map<number, Worker>();
+  workerIds = new Map<string, number>();
+  nextLaunchAt: number | null = null;
 
   constructor(
     readonly host: Host,
@@ -297,6 +366,19 @@ export class State {
   touchSessions(workspaceId: number): void {
     const workspace = this.workspaces.get(workspaceId);
     if (workspace) this.topics.touch(`workspaces/${workspace.externalId}/sessions`);
+  }
+
+  // A pool's topic shows whether its workers' sessions are connected, and how
+  // many executions they've had.
+  touchSession(session: Session): void {
+    this.touchSessions(session.workspaceId);
+    const worker = session.workerId === null ? undefined : this.fleet.get(session.workerId);
+    if (worker) this.touchWorkers(worker.workspaceId, worker.pool);
+  }
+
+  touchWorkers(workspaceId: number, pool: string): void {
+    const workspace = this.workspaces.get(workspaceId);
+    if (workspace) this.topics.touch(`workspaces/${workspace.externalId}/pools/${pool}`);
   }
 
   enqueue(queued: Queued): void {

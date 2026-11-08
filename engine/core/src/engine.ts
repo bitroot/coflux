@@ -1,5 +1,5 @@
 import { type HttpRequest, type HttpResponse, failure, json, operation } from "./api.ts";
-import { authenticate, studioKeysFetched, studioKeysUrl } from "./auth.ts";
+import { authenticate, coversAny, studioKeysFetched, studioKeysUrl } from "./auth.ts";
 import {
   checkSize,
   coldNeeds,
@@ -13,7 +13,17 @@ import {
   stored,
 } from "./cold.ts";
 import { decodeBase64Url, sha256 } from "./hash.ts";
-import type { Attachment, ConnId, Host } from "./host.ts";
+import {
+  activated,
+  fleetDeadline,
+  launched,
+  loadFleet,
+  polled,
+  runFleet,
+  stopped,
+  workerExited,
+} from "./fleet.ts";
+import type { Attachment, ConnId, Host, LaunchResult, PollResult, StopResult } from "./host.ts";
 import { abandon, admit, expireWaiter, index, queuedFrom, release } from "./lifecycle.ts";
 import { hold } from "./limits.ts";
 import { track, trackDeferrable } from "./reuse.ts";
@@ -106,11 +116,12 @@ export class Engine {
       disconnected_at: number | null;
       seen_at: number | null;
       executions: number;
+      idle_at: number | null;
       created_at: number;
     }>(
       `SELECT id, external_id, secret_hash, workspace_id, provides, accepts, targets, concurrency,
          activation_timeout_ms, reconnection_timeout_ms, activated_at,
-         disconnected_at, seen_at, executions, created_at
+         disconnected_at, seen_at, executions, idle_at, created_at
        FROM sessions WHERE expired_at IS NULL`,
     )) {
       state.addSession({
@@ -135,6 +146,15 @@ export class Engine {
         reconnectionTimeoutMs: row.reconnection_timeout_ms,
         lastSeenAt: row.seen_at ?? now,
         checkAt: null,
+        workerId: null,
+        activated: row.activated_at !== null,
+        declared: row.targets !== null,
+        // It last connected when its liveness was last written.
+        readyDeadline:
+          row.activated_at !== null && row.targets === null
+            ? (row.seen_at ?? now) + row.activation_timeout_ms
+            : null,
+        idleAt: row.idle_at ?? row.activated_at ?? row.created_at,
       });
     }
 
@@ -257,6 +277,7 @@ export class Engine {
     }
 
     loadStreams(state);
+    loadFleet(state);
   }
 
   // Runs an event as one transaction. Effects go out only once it has committed.
@@ -271,6 +292,7 @@ export class Engine {
       const result = state.sql.transaction(() => {
         const value = fn();
         assign(state);
+        if (runFleet(state)) assign(state);
         return value;
       });
       if (grows) noticeSize(state);
@@ -304,6 +326,7 @@ export class Engine {
     for (const { expiresAt } of state.timed) at = Math.min(at, expiresAt!);
     if (typeof state.sizeCheckAt === "number") at = Math.min(at, state.sizeCheckAt);
     if (state.forcedAt !== null) at = Math.min(at, state.forcedAt);
+    at = Math.min(at, fleetDeadline(state));
     const next = at === Infinity ? null : at;
     // Setting the timer can cost a write, so only say when it's changed. One
     // that's fired needs no clearing.
@@ -375,6 +398,8 @@ export class Engine {
     const { state } = this;
     if (state.delayed.length > 0 || state.waiting.size > 0) return false;
     if (state.putting.size > 0 || state.fetching.size > 0 || state.held.size > 0) return false;
+    // Workers have to be watched until they've gone.
+    if (state.fleet.size > 0) return false;
     for (const session of state.sessions.values()) {
       if (session.running.size > 0) return false;
     }
@@ -478,8 +503,9 @@ export class Engine {
     session.lastSeenAt = now;
     session.seenWrittenAt = now;
     if (session.running.size > 0) session.checkAt = now + LIVENESS_TIMEOUT_MS;
+    activated(state, session);
     state.workers.set(conn, session.id);
-    state.touchSessions(session.workspaceId);
+    state.touchSession(session);
     state.effects.push({
       type: "attach",
       conn,
@@ -570,6 +596,27 @@ export class Engine {
     }
   }
 
+  // Launchers
+
+  // A launch has landed, or failed. False if the worker is no longer wanted,
+  // in which case the host stops what it launched.
+  launched(worker: string, result: LaunchResult): boolean {
+    return this.op(() => launched(this.state, worker, result), false);
+  }
+
+  polled(worker: string, result: PollResult): void {
+    this.op(() => polled(this.state, worker, result), false);
+  }
+
+  stopped(worker: string, result: StopResult): void {
+    this.op(() => stopped(this.state, worker, result), false);
+  }
+
+  // The host has learnt that a worker has exited, without being asked.
+  workerExited(worker: string): void {
+    this.op(() => workerExited(this.state, worker), false);
+  }
+
   // Cold storage
 
   // The host has put an archived run's bundle, or failed to.
@@ -616,7 +663,7 @@ export class Engine {
       session.executions,
       session.id,
     );
-    state.touchSessions(session.workspaceId);
+    state.touchSession(session);
   }
 
   // HTTP
@@ -631,6 +678,23 @@ export class Engine {
   // are served outside the engine, so this is public.
   authorizedForData(token: string | null, host?: string): boolean {
     return authenticate(this.state, token, host) !== null;
+  }
+
+  // For logs and metrics, which are kept by workspace: the workspaces, by
+  // external id, whose entries a token may write and read. A session's token
+  // reaches only its own workspace. Null for a token that isn't let in.
+  dataGrant(token: string | null, host?: string): { workspaces: "*" | string[] } | null {
+    const access = authenticate(this.state, token, host);
+    if (!access) return null;
+    if (access.workspaces.includes("*")) return { workspaces: "*" };
+    const rows = this.state.sql.all<{ external_id: string; name: string }>(
+      "SELECT external_id, name FROM workspaces",
+    );
+    return {
+      workspaces: rows
+        .filter((row) => coversAny(access.workspaces, row.name))
+        .map((row) => row.external_id),
+    };
   }
 
   // What the engine needs fetched before it can answer this request, since it
@@ -678,8 +742,13 @@ export class Engine {
     if (version) return version;
     const data = request.path === "/logs" || request.path === "/metrics";
     const access = authenticate(state, bearerToken(request), request.headers["host"]);
-    // A session's token is only for what a worker reaches with it.
-    if (!access || (access.type === "session" && !data)) return failure(401, "unauthorized");
+    // A session's token is only for what a worker reaches with it: the data
+    // plane, and topics, as a launched worker looks its workspace up by name
+    // with the token it was launched with.
+    const topic = request.path.startsWith("/topics/");
+    if (!access || (access.type === "session" && !data && !topic)) {
+      return failure(401, "unauthorized");
+    }
 
     if (request.path.startsWith("/topics/")) {
       if (request.method !== "GET") return { status: 405 };
@@ -689,7 +758,8 @@ export class Engine {
       if (value === "forbidden") return failure(403, "forbidden");
       return value === undefined ? failure(404, "not_found") : json(200, value);
     }
-    // The data plane isn't built yet. Workers flush to these regardless.
+    // Hosts serve these with `@coflux/data`, asking `dataGrant` first. This
+    // is for one that doesn't, where workers flush to them regardless.
     if (data) return json(200, { ok: true });
 
     const name = /^\/api\/(\w+)$/.exec(request.path)?.[1];

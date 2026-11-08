@@ -385,4 +385,45 @@ export const migrations: readonly string[] = [
   ALTER TABLE cold_storage ADD COLUMN forced_cursor INTEGER;
   ALTER TABLE cold_storage ADD COLUMN forced_until INTEGER;
   `,
+  `
+  -- Workers launched for pools: one row through each one's whole life, with
+  -- the launcher's data for finding it again once its launch has landed. The
+  -- external id isn't indexed: only a live worker is looked up by it, and the
+  -- live ones are all in memory. What's only for deciding when to poll, or
+  -- whether a stop is due again, is in memory, and safe to lose.
+  CREATE TABLE workers (
+    id INTEGER PRIMARY KEY,
+    external_id TEXT NOT NULL,
+    workspace_id INTEGER NOT NULL,
+    pool TEXT NOT NULL,
+    session_id INTEGER,
+    state INTEGER NOT NULL DEFAULT 0, -- 0: active, 2: draining
+    data TEXT,
+    expires_at INTEGER,
+    started_at INTEGER,
+    start_error TEXT,
+    stopping_at INTEGER,
+    signalled_at INTEGER,
+    stop_requested_at INTEGER,
+    stop_error TEXT,
+    deactivated_at INTEGER,
+    error TEXT,
+    logs TEXT,
+    created_at INTEGER NOT NULL
+  ) STRICT;
+
+  CREATE INDEX workers_active ON workers (id) WHERE deactivated_at IS NULL;
+  -- The pool topic shows a pool's latest workers.
+  CREATE INDEX workers_pool ON workers (workspace_id, pool, id);
+
+  -- When a pool worker last went idle, which its idle timeout runs from. Only
+  -- written for a pool's workers, and only when they have a timeout to wait
+  -- out: the engine can be unloaded in the meantime.
+  ALTER TABLE sessions ADD COLUMN idle_at INTEGER;
+
+  -- How a pool's launches are going, as JSON: failures to back off from, a
+  -- throttle to wait out, and how long its workers are known to live for.
+  -- Written when one of those changes, which is rarely.
+  ALTER TABLE pools ADD COLUMN launches TEXT;
+  `,
 ];

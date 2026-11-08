@@ -1,13 +1,5 @@
-import { createHash, randomBytes, randomUUID } from "node:crypto";
-import {
-  createReadStream,
-  createWriteStream,
-  mkdirSync,
-  readFileSync,
-  renameSync,
-  rmSync,
-  statSync,
-} from "node:fs";
+import { randomBytes, randomUUID } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, readdirSync } from "node:fs";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import {
   createServer,
@@ -17,21 +9,23 @@ import {
 } from "node:http";
 import { dirname, join } from "node:path";
 import type { Duplex } from "node:stream";
-import { pipeline } from "node:stream/promises";
 import {
   type Connection,
   type Effect,
   Engine,
   type EngineConfig,
   type HttpRequest,
+  type LaunchResult,
   type Need,
   resolveProject,
   type RoutingConfig,
 } from "@coflux/core";
+import type { DataConfig } from "@coflux/data";
 import { type WebSocket, WebSocketServer } from "ws";
+import { FsBlobStore, ProjectData, blobs } from "./data.ts";
+import { Launchers } from "./launchers/index.ts";
 import { NodeSql } from "./sql.ts";
 
-const BLOB_KEY = /^[0-9a-f]{64}$/;
 const COLD_KEY = /^[A-Za-z0-9_-]+$/;
 
 interface Socket {
@@ -46,12 +40,20 @@ class Project {
   readonly engine: Engine;
   // Cold storage writes under way, which a response waits for.
   readonly puts = new Set<Promise<void>>();
+  private readonly dir: string;
   private readonly archive: string;
   private timer: NodeJS.Timeout | null = null;
+  private dataStore: ProjectData | null = null;
 
-  constructor(path: string, config: EngineConfig) {
-    mkdirSync(dirname(path), { recursive: true });
-    this.archive = join(dirname(path), "archive");
+  constructor(
+    path: string,
+    config: EngineConfig,
+    private readonly dataConfig: DataConfig,
+    private readonly launchers: Launchers,
+  ) {
+    this.dir = dirname(path);
+    mkdirSync(this.dir, { recursive: true });
+    this.archive = join(this.dir, "archive");
     this.sql = new NodeSql(path);
     const project = this;
     this.engine = new Engine(
@@ -101,8 +103,69 @@ class Project {
         case "coldGet":
           void this.coldGet(effect.key);
           break;
+        case "launch":
+          void this.launch(effect);
+          break;
+        case "poll":
+          void this.poll(effect);
+          break;
+        case "stop":
+          void this.stopWorker(effect);
+          break;
       }
     }
+  }
+
+  private async launch(effect: Extract<Effect, { type: "launch" }>): Promise<void> {
+    const launcher = this.launchers.get(effect.launcher.type);
+    let result: LaunchResult;
+    if (!launcher) {
+      result = { ok: false, error: "launch_unsupported" };
+    } else {
+      try {
+        result = await launcher.launch({
+          worker: effect.worker,
+          pool: effect.pool,
+          launcher: effect.launcher,
+          env: effect.env,
+          args: effect.args,
+          onExit: () => this.callback(() => this.engine.workerExited(effect.worker)),
+        });
+      } catch (error) {
+        console.error(error);
+        result = { ok: false, error: "launch_crashed" };
+      }
+    }
+    let wanted = true;
+    this.callback(() => {
+      wanted = this.engine.launched(effect.worker, result);
+    });
+    // Nothing will ever connect to it, and only this knows how to reach it.
+    if (!wanted && result.ok && launcher) {
+      await launcher.stop(result.data, effect.launcher).catch((error: unknown) => console.error(error));
+    }
+  }
+
+  private async poll(effect: Extract<Effect, { type: "poll" }>): Promise<void> {
+    const launcher = this.launchers.get(effect.launcher.type);
+    const result = launcher
+      ? await launcher.poll(effect.data, effect.launcher).catch((error: unknown) => {
+          console.error(error);
+          return { status: "failed" as const, reason: "poll_crashed" };
+        })
+      : { status: "failed" as const, reason: "launcher_unsupported" };
+    this.callback(() => this.engine.polled(effect.worker, result));
+  }
+
+  private async stopWorker(effect: Extract<Effect, { type: "stop" }>): Promise<void> {
+    const launcher = this.launchers.get(effect.launcher.type);
+    const result = launcher
+      ? await launcher.stop(effect.data, effect.launcher).catch((error: unknown) => {
+          console.error(error);
+          return { ok: false as const, error: "stop_crashed" };
+        })
+      : { ok: false as const, error: "launcher_unsupported" };
+    this.callback(() => this.engine.stopped(effect.worker, result));
   }
 
   // A file per run, replaced whole by a rename.
@@ -145,9 +208,16 @@ class Project {
     this.callback(() => this.engine.coldLoaded(key, body));
   }
 
+  // Logs and metrics, in a database of their own, opened when first used.
+  get data(): ProjectData {
+    this.dataStore ??= new ProjectData(join(this.dir, "data.sqlite"), this.dataConfig);
+    return this.dataStore;
+  }
+
   stop(): void {
     if (this.timer) clearTimeout(this.timer);
     for (const { ws } of this.sockets.values()) ws.terminate();
+    this.dataStore?.stop();
     this.sql.close();
   }
 }
@@ -157,8 +227,13 @@ export interface ServerConfig {
   dataDir: string;
   routing: RoutingConfig;
   engine: EngineConfig;
+  data: DataConfig;
   allowOrigins: string[];
+  // What the process launcher runs.
+  cliPath: string;
 }
+
+const DAY_MS = 24 * 60 * 60 * 1000;
 
 export function config(env: NodeJS.ProcessEnv): ServerConfig {
   const version = readFileSync(
@@ -171,7 +246,11 @@ export function config(env: NodeJS.ProcessEnv): ServerConfig {
     port: Number(env["PORT"] ?? 7777),
     dataDir: env["COFLUX_DATA_DIR"] ?? "data",
     routing: {
-      project: env["COFLUX_PROJECT"] ?? null,
+      // With nothing to say which project a request is for, there's one, as
+      // `coflux server` sets up. Otherwise every request would be refused.
+      project:
+        env["COFLUX_PROJECT"] ??
+        (env["COFLUX_PUBLIC_HOST"]?.startsWith("%") ? null : "default"),
       publicHost: env["COFLUX_PUBLIC_HOST"] ?? null,
     },
     engine: {
@@ -187,8 +266,25 @@ export function config(env: NodeJS.ProcessEnv): ServerConfig {
         ? { archiveThreshold: Number(env["COFLUX_ARCHIVE_THRESHOLD"]) }
         : {}),
     },
+    // Days to keep logs and metrics for, with 0 for ever.
+    data: { retentionMs: retention(env["COFLUX_DATA_RETENTION_DAYS"]) },
     allowOrigins: list(env["COFLUX_ALLOW_ORIGINS"]) ?? [],
+    cliPath: env["COFLUX_CLI_PATH"] || "coflux",
   };
+}
+
+// What a project's launched workers connect to: the public host, with the
+// project in place of a `%`, or else this server.
+function serverHost(config: ServerConfig, project: string): string {
+  const { publicHost } = config.routing;
+  if (publicHost) return publicHost.replace("%", project);
+  return config.port === 80 || config.port === 443 ? "localhost" : `localhost:${config.port}`;
+}
+
+function retention(value: string | undefined): number | null {
+  const days = Number(value || 30);
+  if (!Number.isFinite(days) || days < 0) throw new Error("invalid COFLUX_DATA_RETENTION_DAYS");
+  return days === 0 ? null : days * DAY_MS;
 }
 
 // A comma-separated list, or undefined for one that's unset or empty.
@@ -222,15 +318,34 @@ async function fetchNeed(project: Project, need: Need): Promise<void> {
 export function start(config: ServerConfig): Promise<{ server: Server; stop(): void }> {
   const projects = new Map<string, Project>();
   const sockets = new WebSocketServer({ noServer: true, handleProtocols: chooseProtocol });
+  const launchers = new Launchers(
+    config.engine.launcherTypes ?? [],
+    config.cliPath,
+    join(config.dataDir, "workers"),
+  );
 
   function project(id: string): Project {
     let found = projects.get(id);
     if (!found) {
       const path = join(config.dataDir, "projects", id, "engine.sqlite");
-      found = new Project(path, { ...config.engine, project: id });
+      found = new Project(
+        path,
+        { ...config.engine, project: id, serverHost: serverHost(config, id) },
+        config.data,
+        launchers,
+      );
       projects.set(id, found);
     }
     return found;
+  }
+
+  // Every project there already is, so that workers launched before a restart
+  // are watched again without waiting for a request to bring their project up.
+  const projectsDir = join(config.dataDir, "projects");
+  if (existsSync(projectsDir)) {
+    for (const id of readdirSync(projectsDir)) {
+      if (existsSync(join(projectsDir, id, "engine.sqlite"))) project(id);
+    }
   }
 
   function resolve(request: IncomingMessage) {
@@ -255,50 +370,28 @@ export function start(config: ServerConfig): Promise<{ server: Server; stop(): v
   }
 
   function cors(request: IncomingMessage, response: ServerResponse): void {
+    response.setHeader("access-control-allow-methods", "OPTIONS, GET, POST, PUT, PATCH, DELETE");
+    response.setHeader(
+      "access-control-allow-headers",
+      "content-type,authorization,x-api-version,x-project,range",
+    );
+    response.setHeader(
+      "access-control-expose-headers",
+      "content-length,content-range,accept-ranges",
+    );
+    response.setHeader("access-control-max-age", "86400");
     const origin = request.headers.origin;
-    if (origin && config.allowOrigins.includes(origin)) {
+    if (origin && config.allowOrigins.some((pattern) => originMatches(origin, pattern))) {
       response.setHeader("access-control-allow-origin", origin);
-      response.setHeader("access-control-allow-headers", "*");
-      response.setHeader("access-control-allow-methods", "*");
     }
   }
 
-  async function blobs(
-    request: IncomingMessage,
-    response: ServerResponse,
-    key: string | undefined,
-  ): Promise<void> {
-    if (!key || !BLOB_KEY.test(key)) {
-      response.writeHead(400).end();
-      return;
-    }
-    const path = join(config.dataDir, "blobs", key.slice(0, 2), key.slice(2));
-    if (request.method === "PUT") {
-      const temporary = join(config.dataDir, "blobs", `tmp-${randomUUID()}`);
-      mkdirSync(dirname(path), { recursive: true });
-      const hash = createHash("sha256");
-      request.on("data", (chunk) => hash.update(chunk));
-      await pipeline(request, createWriteStream(temporary));
-      if (hash.digest("hex") !== key) {
-        rmSync(temporary);
-        response.writeHead(400).end();
-        return;
-      }
-      renameSync(temporary, path);
-      response.writeHead(204).end();
-      return;
-    }
-    let size: number;
-    try {
-      size = statSync(path).size;
-    } catch {
-      response.writeHead(404).end();
-      return;
-    }
-    response.writeHead(200, { "content-length": size, "accept-ranges": "bytes" });
-    if (request.method === "HEAD") response.end();
-    else await pipeline(createReadStream(path), response);
-  }
+  const blobStore = new FsBlobStore(join(config.dataDir, "blobs"), join(config.dataDir, "tmp"));
+
+  const unauthorized = (response: ServerResponse) =>
+    response
+      .writeHead(401, { "content-type": "application/json" })
+      .end(JSON.stringify({ error: "unauthorized" }));
 
   const server = createServer((request, response) => {
     void (async () => {
@@ -317,21 +410,34 @@ export function start(config: ServerConfig): Promise<{ server: Server; stop(): v
       const url = new URL(request.url ?? "/", "http://localhost");
       const target = project(resolved.project);
       const { engine } = target;
+      // The data plane: authorized by the engine, and stored outside it.
+      const token = /^Bearer (.+)$/.exec(request.headers.authorization ?? "")?.[1]?.trim() ?? null;
       if (url.pathname.startsWith("/blobs/")) {
         await prefetch(target, toRequest(request, ""));
-        const token = /^Bearer (.+)$/.exec(request.headers.authorization ?? "")?.[1];
-        if (!engine.authorizedForData(token ?? null, request.headers.host)) {
-          response.writeHead(401).end();
+        if (!engine.authorizedForData(token, request.headers.host)) {
+          unauthorized(response);
           return;
         }
-        await blobs(request, response, url.pathname.slice("/blobs/".length));
+        await blobs(blobStore, url.pathname.slice("/blobs/".length), request, response);
         return;
       }
       const chunks: Buffer[] = [];
       for await (const chunk of request) chunks.push(chunk as Buffer);
       const engineRequest = toRequest(request, Buffer.concat(chunks).toString());
       await prefetch(target, engineRequest);
+      if (url.pathname === "/logs" || url.pathname === "/metrics") {
+        const grant = engine.dataGrant(token, request.headers.host);
+        if (!grant) {
+          unauthorized(response);
+          return;
+        }
+        target.data.handle(url.pathname === "/logs" ? "logs" : "metrics", engineRequest, grant, response);
+        return;
+      }
       const reply = engine.http(engineRequest);
+      // The engine authorizes rotating logs, and what it means now is
+      // applying retention straight away.
+      if (url.pathname === "/api/rotate_logs" && reply.status === 204) target.data.service.retain(true);
       // Whatever the request put in cold storage is there before it's answered,
       // so that a client sees the effect of, say, `rotate_epoch` straight away.
       await Promise.all(target.puts);
@@ -397,10 +503,26 @@ export function start(config: ServerConfig): Promise<{ server: Server; stop(): v
         stop() {
           server.close();
           for (const p of projects.values()) p.stop();
+          launchers.stop();
         },
       });
     });
   });
+}
+
+// An allowed origin, or a pattern with a `*` standing for at least one
+// character.
+function originMatches(origin: string, pattern: string): boolean {
+  if (origin === pattern) return true;
+  const star = pattern.indexOf("*");
+  if (star < 0) return false;
+  const prefix = pattern.slice(0, star);
+  const suffix = pattern.slice(star + 1);
+  return (
+    origin.length > prefix.length + suffix.length &&
+    origin.startsWith(prefix) &&
+    origin.endsWith(suffix)
+  );
 }
 
 function chooseProtocol(protocols: Set<string>): string | false {

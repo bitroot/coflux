@@ -1,0 +1,71 @@
+# Coflux engine
+
+The Coflux server, in TypeScript. It replaces the Elixir server in `server/`.
+
+- `core/`: the orchestration engine. It has no access to Node: everything it needs
+  from where it runs goes through `host.ts`.
+- `data/`: logs, metrics and blobs, kept apart from orchestration.
+- `launchers/`: the Kubernetes, ECS and Lambda launchers, which only need `fetch`.
+- `node/`: the self-hosted server, with the process and Docker launchers.
+- `bench/`: a load generator, for either host.
+
+## Running it locally
+
+With Node 26:
+
+```bash
+npm --prefix engine install
+COFLUX_REQUIRE_AUTH=false npm --prefix engine run server
+```
+
+It listens on port 7777, serves one project called `default`, and keeps its data in
+`./data`. Then follow the getting started guide from "Defining workflows":
+`coflux worker --dev` and `coflux submit` work against it as they do against the
+Elixir server.
+
+Or with Docker, from the repository root:
+
+```bash
+docker build -f engine/Dockerfile -t coflux-engine .
+docker run -p 7777:7777 -v "$(pwd)/data:/data" -e COFLUX_REQUIRE_AUTH=false coflux-engine
+```
+
+The image is a drop-in for the Elixir one, so `coflux server --image <image id>` also
+works. Pass the `sha256:` id from `docker image inspect`, because the CLI only skips
+pulling for those.
+
+## Settings
+
+All optional.
+
+| Variable | Default | |
+|---|---|---|
+| `PORT` | `7777` | |
+| `COFLUX_DATA_DIR` | `data` | Databases, archived runs, blobs and worker output |
+| `COFLUX_PROJECT` | `default` | Serves only this project |
+| `COFLUX_PUBLIC_HOST` | | The public host. Starting it with `%.`, as in `%.localhost:7777`, serves a project per subdomain |
+| `COFLUX_REQUIRE_AUTH` | `true` | `false` turns authentication off, for local use only |
+| `COFLUX_SUPER_TOKEN_HASH` | | SHA-256 hex of a token with full access |
+| `COFLUX_SECRET` | | Signs service tokens and encrypts secrets. Neither works without it |
+| `COFLUX_STUDIO_URL` | `https://studio.coflux.com` | Where Studio's signing keys come from |
+| `COFLUX_STUDIO_TEAMS` | | Studio teams whose members can sign in, comma-separated |
+| `COFLUX_ALLOW_ORIGINS` | | Origins allowed by CORS, comma-separated, such as a local Studio |
+| `COFLUX_LAUNCHER_TYPES` | | Launchers pools may use: `process`, `docker`, `kubernetes`, `ecs`, `lambda` |
+| `COFLUX_CLI_PATH` | `coflux` | The CLI the process launcher runs |
+| `COFLUX_DATA_RETENTION_DAYS` | `30` | How long logs and metrics are kept, with `0` for ever |
+| `COFLUX_ARCHIVE_THRESHOLD` | 6 GB | Database size in bytes beyond which settled runs are archived |
+
+## Development
+
+```bash
+npm --prefix engine run typecheck
+npm --prefix engine test
+
+# The e2e suite, against this server
+go build -C cli -o coflux ./cmd/coflux
+COFLUX_SERVER_COMMAND="engine/node_modules/.bin/tsx engine/node/src/main.ts" \
+  COFLUX_BIN=cli/coflux pytest tests -n auto --timeout=120
+```
+
+The pool tests need the longer timeout: some wait out a 30s stop grace period or a
+60s function timeout.

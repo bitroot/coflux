@@ -12,6 +12,7 @@ import {
 } from "./catalog.ts";
 import { sha256 } from "./hash.ts";
 import { IDEMPOTENCY_WINDOW_MS, startForced } from "./cold.ts";
+import { changeWorker, openSession } from "./fleet.ts";
 import { closeInput, inputValue, readInput, respondInput } from "./inputs.ts";
 import { cancel, executionKey, rerun } from "./lifecycle.ts";
 import {
@@ -57,11 +58,6 @@ export interface HttpResponse {
   body?: string;
   headers?: Record<string, string>;
 }
-
-const DEFAULT_ACTIVATION_TIMEOUT_MS = 600_000;
-const DEFAULT_RECONNECTION_TIMEOUT_MS = 30_000;
-const SESSION_ID_LENGTH = 12;
-const SECRET_LENGTH = 24;
 
 export const json = (status: number, value: unknown): HttpResponse => ({
   status,
@@ -121,46 +117,24 @@ function archiveModule(state: State, body: Body): HttpResponse {
 function createSession(state: State, body: Body): HttpResponse {
   const workspace = workspaceId(state, body["workspaceId"]);
   if (workspace === undefined) return failure(404, "not_found");
-  const externalId = state.generateId("", "sessions", SESSION_ID_LENGTH);
-  const secret = state.randomId(SECRET_LENGTH);
-  const secretHash = sha256(secret);
-  const now = state.now();
-  const provides = parseTags(body["provides"]);
-  const accepts = parseTags(body["accepts"]);
-  const { id } = state.sql.get<{ id: number }>(
-    `INSERT INTO sessions (external_id, secret_hash, workspace_id, provides, accepts,
-       activation_timeout_ms, reconnection_timeout_ms, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
-    externalId,
-    secretHash,
+  const { token } = openSession(
+    state,
     workspace,
-    JSON.stringify(provides),
-    JSON.stringify(accepts),
-    DEFAULT_ACTIVATION_TIMEOUT_MS,
-    DEFAULT_RECONNECTION_TIMEOUT_MS,
-    now,
-  )!;
-  state.addSession({
-    id,
-    externalId,
-    secretHash,
-    workspaceId: workspace,
-    provides,
-    accepts,
-    targets: new Set(),
-    concurrency: 0,
-    draining: false,
-    conn: null,
-    running: new Map(),
-    executions: 0,
-    ordinals: new Map(),
-    seenWrittenAt: 0,
-    expiresAt: now + DEFAULT_ACTIVATION_TIMEOUT_MS,
-    reconnectionTimeoutMs: DEFAULT_RECONNECTION_TIMEOUT_MS,
-    lastSeenAt: now,
-    checkAt: null,
-  });
-  return json(200, { sessionId: `${externalId}.${secret}` });
+    parseTags(body["provides"]),
+    parseTags(body["accepts"]),
+  );
+  return json(200, { sessionId: token });
+}
+
+// Draining a worker as though it had gone idle, or putting it back.
+function changeWorkerState(state: State, body: Body, value: "active" | "draining"): HttpResponse {
+  const workspace = workspaceId(state, body["workspaceId"]);
+  if (workspace === undefined || typeof body["workerId"] !== "string") {
+    return failure(404, "not_found");
+  }
+  return changeWorker(state, workspace, body["workerId"], value)
+    ? { status: 204 }
+    : failure(404, "not_found");
 }
 
 // A JSON dict is told apart from the values the adapter encodes, as it is on the
@@ -634,6 +608,10 @@ export function operation(
       return createAsset(state, body);
     case "create_session":
       return createSession(state, body);
+    case "stop_worker":
+      return changeWorkerState(state, body, "draining");
+    case "resume_worker":
+      return changeWorkerState(state, body, "active");
     case "submit_workflow":
       return submitWorkflow(state, body);
     case "rerun_step":

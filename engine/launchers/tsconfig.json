@@ -1,0 +1,8 @@
+{
+  // No host's types: these launchers only make HTTP requests, and are to run
+  // on any host. What they use of the platform is declared in
+  // src/platform.d.ts, which is only what hosts share.
+  "extends": "../tsconfig.base.json",
+  "compilerOptions": { "types": [], "lib": ["ES2023"] },
+  "include": ["src"]
+}

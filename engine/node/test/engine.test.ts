@@ -34,6 +34,8 @@ class Harness {
   readonly store = new Map<string, string>();
   puts: { key: string; body: string }[] = [];
   gets: string[] = [];
+  // Launches, polls and stops, left for the test to answer.
+  launcherCalls: Extract<Effect, { type: "launch" | "poll" | "stop" }>[] = [];
 
   constructor(
     private readonly requireAuth = false,
@@ -82,6 +84,8 @@ class Harness {
         this.puts.push({ key: effect.key, body: effect.body });
       } else if (effect.type === "coldGet") {
         this.gets.push(effect.key);
+      } else {
+        this.launcherCalls.push(effect);
       }
     }
   }
@@ -428,13 +432,23 @@ test("the data plane takes a live session's token, and nothing else", () => {
   assert.equal(harness.engine.authorizedForData(token), true);
   assert.equal(harness.engine.authorizedForData(sessionId), true);
   const api = harness.engine.http({
+    method: "POST",
+    path: "/api/create_workspace",
+    query: {},
+    headers: { authorization: `Bearer ${sessionId}` },
+    body: JSON.stringify({ name: "other" }),
+  });
+  assert.equal(api.status, 401, "a session token doesn't open the API");
+  // A launched worker looks its workspace up with the token it was given.
+  const topic = harness.engine.http({
     method: "GET",
     path: "/topics/workspaces",
     query: {},
     headers: { authorization: `Bearer ${sessionId}` },
     body: "",
   });
-  assert.equal(api.status, 401, "a session token doesn't open the API");
+  assert.equal(topic.status, 200);
+  assert.deepEqual(Object.keys(JSON.parse(topic.body!)), [workspaceId]);
 });
 
 test("a failed operation sends nothing and leaves nothing behind", () => {
@@ -2239,4 +2253,238 @@ test("a forced pass examines a bounded number of runs at a time, each once", () 
   assert.ok(settledRuns.every((run) => coldState(harness, run).archived));
   assert.equal(coldState(harness, later.split(":")[0]!).archived, null);
   assert.equal(harness.wakeAt, null);
+});
+
+test("the data plane's grant is a token's workspaces, by id", () => {
+  const { harness, post, staging, production } = secured();
+  const grant = (token: string | null) => harness.engine.dataGrant(token, "p1.localhost:7777");
+  const { token } = post("create_token", { name: "ci", workspaces: ["staging"] });
+  const { sessionId } = post("create_session", { workspaceId: production });
+
+  assert.deepEqual(grant("super-token"), { workspaces: "*" });
+  assert.deepEqual(grant(token), { workspaces: [staging] });
+  assert.deepEqual(grant(sessionId), { workspaces: [production] });
+  assert.equal(grant(null), null);
+  assert.equal(grant("wrong"), null);
+  harness.restart();
+  assert.deepEqual(grant(sessionId), { workspaces: [production] }, "after losing memory");
+});
+
+// Launchers. The harness keeps launches, polls and stops for the test to
+// answer as a host would, or not at all, as a host that's lost them wouldn't.
+
+function fleet(pool: Record<string, unknown> = {}) {
+  const harness = new Harness(false, { launcherTypes: ["process"] });
+  const { id: workspace } = harness.post("create_workspace", { name: "default" });
+  const reply = harness.http({
+    method: "POST",
+    path: "/api/create_pool",
+    query: {},
+    headers: {},
+    body: JSON.stringify({
+      workspaceId: workspace,
+      poolName: "p",
+      pool: { modules: ["test"], launcher: { type: "process", directory: "/tmp" }, ...pool },
+    }),
+  });
+  assert.equal(reply.status, 204, reply.body ?? "");
+  return { harness, workspace: workspace as string };
+}
+
+// Takes the calls of one kind the engine has made of its launchers.
+function calls(harness: Harness, type: "launch" | "poll" | "stop"): any[] {
+  const found = harness.launcherCalls.filter((c) => c.type === type);
+  harness.launcherCalls = harness.launcherCalls.filter((c) => c.type !== type);
+  return found;
+}
+
+// What a launched worker does: connects with the session it was given, and
+// says what it can run, one thing at a time.
+function connectLaunched(harness: Harness, conn: string, workspace: string, launch: any): void {
+  const token = Buffer.from(launch.env.COFLUX_SESSION).toString("base64url");
+  const upgrade = harness.engine.upgrade({
+    method: "GET",
+    path: "/worker",
+    query: { workspaceId: workspace },
+    headers: { "sec-websocket-protocol": `session.${token}, v1` },
+    body: "",
+  });
+  assert.ok(upgrade.ok);
+  harness.sockets.set(conn, upgrade.attachment);
+  harness.engine.opened(conn, upgrade.attachment);
+  harness.message(conn, "declare_targets", [{ test: { workflow: ["ok"] } }, 1]);
+}
+
+const poolWorkers = (harness: Harness, workspace: string): any[] =>
+  Object.values(harness.get(`workspaces/${workspace}/pools/p`).workers);
+
+const sentTo = (harness: Harness, conn: string, command: string) =>
+  harness.sent.filter(
+    (s) => s.conn === conn && s.frame[0] === 1 && s.frame[1].command === command,
+  );
+
+test("a pool launches for waiting work, which its worker takes once the launch has landed, across losing memory", () => {
+  const { harness, workspace } = fleet();
+  const { executionId } = harness.submit(workspace);
+  const [launch] = calls(harness, "launch");
+  assert.deepEqual(launch.args, ["test"]);
+  assert.equal(launch.env.COFLUX_WORKSPACE, "default");
+  assert.equal(launch.launcher.directory, "/tmp");
+  harness.restart();
+  harness.submit(workspace);
+  assert.equal(calls(harness, "launch").length, 0, "one at a time, even after losing memory");
+  connectLaunched(harness, "w", workspace, launch);
+  assert.deepEqual(harness.executes("w"), [], "not before its launch has landed");
+  harness.restart();
+  assert.equal(harness.engine.launched(launch.worker, { ok: true, data: { pid: 1 } }), true);
+  assert.deepEqual(harness.executes("w"), [executionId]);
+  const [worker] = poolWorkers(harness, workspace);
+  assert.ok(worker.startedAt);
+  assert.equal(worker.connected, true);
+  assert.equal(worker.executions, 1);
+});
+
+test("an idle worker is asked to leave, then stopped through its launcher, with memory lost before every wake", () => {
+  const { harness, workspace } = fleet();
+  const { executionId } = harness.submit(workspace);
+  const [launch] = calls(harness, "launch");
+  harness.engine.launched(launch.worker, { ok: true, data: { pid: 1 } });
+  connectLaunched(harness, "w", workspace, launch);
+  // Its idle timeout runs from when it finished, not from when it was ready.
+  harness.now += 10_000;
+  harness.finish("w", executionId);
+  harness.restart();
+  harness.advance(4_999, { hibernating: true });
+  assert.equal(sentTo(harness, "w", "stop").length, 0, "not idle for long enough");
+  harness.advance(1, { hibernating: true });
+  assert.equal(sentTo(harness, "w", "stop").length, 1, "asked over its connection");
+  assert.equal(poolWorkers(harness, workspace)[0].state, "draining");
+  harness.advance(29_999, { hibernating: true });
+  assert.equal(calls(harness, "stop").length, 0, "given its grace");
+  harness.advance(1, { hibernating: true });
+  const [stop] = calls(harness, "stop");
+  assert.deepEqual(stop.data, { pid: 1 });
+  harness.engine.stopped(launch.worker, { ok: true });
+  harness.advance(60_000, { hibernating: true });
+  assert.equal(calls(harness, "stop").length, 0, "a stop that's been accepted isn't asked again");
+  assert.equal(poolWorkers(harness, workspace)[0].stoppedAt, null, "asked isn't stopped");
+  calls(harness, "poll");
+  harness.restart();
+  harness.disconnect("w");
+  // Losing memory lost when it was last polled, so it's polled straight away.
+  assert.equal(calls(harness, "poll").length, 1);
+  harness.engine.polled(launch.worker, { status: "running" });
+  harness.advance(5_000, { hibernating: true });
+  assert.equal(calls(harness, "poll").length, 1, "a disconnected worker is polled every 5s");
+  harness.engine.polled(launch.worker, { status: "exited", error: null, logs: null });
+  const [worker] = poolWorkers(harness, workspace);
+  assert.ok(worker.deactivatedAt);
+  assert.equal(worker.stoppedAt, worker.deactivatedAt);
+  assert.equal(worker.error, null);
+  assert.equal(sentTo(harness, "w", "stop").length, 1, "asked once");
+  assert.equal(harness.wakeAt, null, "nothing left to watch");
+});
+
+test("a launch whose result never comes is given up on, and its work launched for again", () => {
+  const { harness, workspace } = fleet();
+  harness.submit(workspace);
+  calls(harness, "launch");
+  harness.advance(599_999, { hibernating: true });
+  assert.equal(calls(harness, "launch").length, 0);
+  harness.advance(1, { hibernating: true });
+  const [replacement, worker] = poolWorkers(harness, workspace);
+  assert.equal(worker.error, "launch_incomplete");
+  assert.equal(replacement.deactivatedAt, null);
+  assert.equal(calls(harness, "launch").length, 1, "launched again");
+});
+
+test("a demand pool launches for each waiting execution up to its maximum, and failures together back it off once", () => {
+  const { harness, workspace } = fleet({ launchPolicy: "demand", maxWorkers: 2 });
+  for (let i = 0; i < 3; i++) harness.submit(workspace);
+  const launches = calls(harness, "launch");
+  assert.equal(launches.length, 2);
+  for (const launch of launches) {
+    harness.engine.launched(launch.worker, { ok: false, error: "launch_server_error", detail: "Try again" });
+  }
+  assert.equal(calls(harness, "launch").length, 0, "backing off");
+  harness.advance(4_999, { hibernating: true });
+  assert.equal(calls(harness, "launch").length, 0);
+  harness.advance(1, { hibernating: true });
+  assert.equal(calls(harness, "launch").length, 2, "one backoff of 5s, where two would be 10s");
+  const failed = poolWorkers(harness, workspace).filter((w) => w.startError === "launch_server_error");
+  assert.deepEqual(failed.map((w) => w.logs), ["Try again", "Try again"]);
+});
+
+test("a throttled pool is held back briefly, rather than backing off", () => {
+  const { harness, workspace } = fleet();
+  harness.submit(workspace);
+  for (let i = 0; i < 2; i++) {
+    const [launch] = calls(harness, "launch");
+    harness.engine.launched(launch.worker, { ok: false, error: "launch_throttled" });
+    harness.advance(4_999, { hibernating: true });
+    assert.equal(calls(harness, "launch").length, 0, "held");
+    harness.advance(1, { hibernating: true });
+    harness.launcherCalls = harness.launcherCalls.filter((c) => c.type === "launch");
+  }
+  assert.equal(calls(harness, "launch").length, 1, "the second hold is as short as the first");
+});
+
+test("a worker takes no more than its pool allows, though memory is lost in between, then leaves", () => {
+  const { harness, workspace } = fleet({ maxExecutions: 2, idleTimeoutMs: 60_000 });
+  const first = harness.submit(workspace).executionId as string;
+  const [launch] = calls(harness, "launch");
+  harness.engine.launched(launch.worker, { ok: true, data: {} });
+  connectLaunched(harness, "w", workspace, launch);
+  harness.finish("w", first);
+  harness.restart();
+  const second = harness.submit(workspace).executionId as string;
+  assert.deepEqual(harness.executes("w"), [first, second]);
+  harness.restart();
+  harness.submit(workspace);
+  assert.deepEqual(harness.executes("w"), [first, second], "spent");
+  harness.finish("w", second);
+  assert.equal(sentTo(harness, "w", "stop").length, 1, "let go once done, whatever its idle timeout");
+});
+
+test("work sent to a worker that will be ended is capped to finish before then", () => {
+  const { harness, workspace } = fleet();
+  const { executionId } = harness.submit(workspace);
+  const [launch] = calls(harness, "launch");
+  harness.engine.launched(launch.worker, {
+    ok: true,
+    data: {},
+    launchedAt: harness.now,
+    expiresAt: harness.now + 60_000,
+  });
+  harness.restart();
+  connectLaunched(harness, "w", workspace, launch);
+  const [execute] = sentTo(harness, "w", "execute");
+  assert.equal(execute!.frame[1].params[0], executionId);
+  assert.equal(execute!.frame[1].params[6], 50_000, "what's left of it, less a margin");
+});
+
+test("a worker that connects and never says what it can run is broken, and counts against its pool", () => {
+  const { harness, workspace } = fleet();
+  harness.submit(workspace);
+  const [launch] = calls(harness, "launch");
+  harness.engine.launched(launch.worker, { ok: true, data: {} });
+  const token = Buffer.from(launch.env.COFLUX_SESSION).toString("base64url");
+  const upgrade = harness.engine.upgrade({
+    method: "GET",
+    path: "/worker",
+    query: { workspaceId: workspace },
+    headers: { "sec-websocket-protocol": `session.${token}, v1` },
+    body: "",
+  });
+  assert.ok(upgrade.ok);
+  harness.sockets.set("w", upgrade.attachment);
+  harness.engine.opened("w", upgrade.attachment);
+  harness.advance(600_000, { hibernating: true });
+  assert.equal(poolWorkers(harness, workspace)[0].deactivatedAt, null);
+  harness.advance(1, { hibernating: true });
+  assert.equal(poolWorkers(harness, workspace)[0].error, "no_targets");
+  assert.ok(harness.closes.some((c) => c.conn === "w" && c.reason === "session_invalid"));
+  assert.equal(calls(harness, "launch").length, 0, "backing off");
+  harness.advance(5_000, { hibernating: true });
+  assert.equal(calls(harness, "launch").length, 1);
 });

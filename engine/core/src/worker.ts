@@ -11,6 +11,7 @@ import {
   waitFor as catalogWaitFor,
 } from "./catalog.ts";
 import { updateCheckpoints } from "./checkpoints.ts";
+import { declared as targetsDeclared } from "./fleet.ts";
 import { closeInput, openInput, recordInputDependency, submitInput } from "./inputs.ts";
 import {
   abort,
@@ -141,13 +142,15 @@ export function workerMessage(state: State, session: Session, message: WorkerMes
         ),
       );
       session.concurrency = (params[1] as number) ?? 0;
+      targetsDeclared(state, session);
       state.sql.run(
-        "UPDATE sessions SET targets = ?, concurrency = ? WHERE id = ?",
+        "UPDATE sessions SET targets = ?, concurrency = ?, idle_at = ? WHERE id = ?",
         JSON.stringify([...session.targets]),
         session.concurrency,
+        session.idleAt,
         session.id,
       );
-      state.touchSessions(session.workspaceId);
+      state.touchSession(session);
       return;
     }
     case "session_draining":

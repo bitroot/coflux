@@ -4,13 +4,15 @@
   "type": "module",
   "workspaces": [
     "core",
+    "data",
+    "launchers",
     "node"
   ],
   "engines": {
     "node": ">=25.7"
   },
   "scripts": {
-    "typecheck": "tsc -p core && tsc -p node",
+    "typecheck": "tsc -p core && tsc -p data && tsc -p launchers && tsc -p node",
     "test": "npm run test --workspaces --if-present",
     "server": "tsx node/src/main.ts",
     "bench": "tsx bench/bench.ts"

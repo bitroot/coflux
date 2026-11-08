@@ -1,0 +1,7 @@
+{
+  // No ambient types, as for the engine: the data plane is to run on more than
+  // one host, so it can't depend on any of them.
+  "extends": "../tsconfig.base.json",
+  "compilerOptions": { "types": [], "lib": ["ES2023"] },
+  "include": ["src"]
+}

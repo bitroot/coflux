@@ -65,7 +65,76 @@ export type Effect =
   // A host may wait for the puts a request started before answering it, as
   // the Node host does, so that the effect of `rotate_epoch` is immediate.
   | { type: "coldPut"; key: string; body: string }
-  | { type: "coldGet"; key: string };
+  | { type: "coldGet"; key: string }
+  // Launchers: what starts, watches and stops the workers a pool asks for.
+  // Each is asynchronous, and ends with a call back into the engine, as an
+  // operation of its own. `worker` is the worker's external id throughout, and
+  // `launcher` is the pool's launcher configuration as it is now, with the
+  // secrets it names resolved (see `Launcher`): it's for one call, and must
+  // not be logged or kept.
+  //
+  // - `launch` starts a worker that runs `coflux worker <args>` with `env`
+  //   added to its environment, then calls `engine.launched(worker, result)`.
+  //   The result's `data` is whatever the launcher needs to find the worker
+  //   again. The engine keeps it and hands it back with every poll and stop,
+  //   so it must mean the same to a host that has restarted since. If
+  //   `launched` returns false, the worker is no longer wanted, and the host
+  //   stops it itself, with the launcher it launched it with.
+  // - `poll` asks whether the worker is still there, then calls
+  //   `engine.polled(worker, result)`.
+  // - `stop` asks the launcher to stop the worker, then calls
+  //   `engine.stopped(worker, result)`. A stop that's accepted isn't a worker
+  //   that's gone: a poll is what says that.
+  //
+  // A host that learns a worker has exited without being asked may call
+  // `engine.workerExited(worker)`, to have it polled straight away.
+  //
+  // A result that never arrives is survivable, which is what makes losing
+  // memory (or the host) safe. A launch that never lands is given up on once
+  // its session's activation timeout has passed; an unanswered poll or stop
+  // is asked again.
+  | {
+      type: "launch";
+      worker: string;
+      pool: string;
+      launcher: Launcher;
+      env: { [name: string]: string };
+      args: string[];
+    }
+  | { type: "poll"; worker: string; launcher: Launcher; data: LaunchData }
+  | { type: "stop"; worker: string; launcher: Launcher; data: LaunchData };
+
+// What a launcher keeps about a worker, as JSON.
+export type LaunchData = unknown;
+
+// A pool's launcher configuration, as the API gives it back (`type`, `image`,
+// `region`...), with the values of the secrets it names: `token` for
+// `tokenSecret`, `credentials` for `credentialsSecret`, and `envSecrets`
+// merged into `env`.
+export interface Launcher {
+  type: string;
+  token?: string;
+  credentials?: { accessKeyId: string; secretAccessKey: string; sessionToken?: string };
+  [field: string]: unknown;
+}
+
+// `expiresAt` is when the worker will be ended whatever it's doing, if the
+// launcher knows (a Lambda invocation's timeout, measured from `launchedAt`).
+// A failure is a code beginning `launch_`, with what the launcher was told,
+// if anything, as `detail`. `launch_throttled` holds the pool back briefly,
+// rather than counting as a failure.
+export type LaunchResult =
+  | { ok: true; data: LaunchData; launchedAt?: number; expiresAt?: number | null }
+  | { ok: false; error: string; detail?: string | null };
+
+// A worker that has exited says why, with null for a clean exit, and the tail
+// of its output. A launcher that couldn't find out says why not.
+export type PollResult =
+  | { status: "running" }
+  | { status: "exited"; error: string | null; logs: string | null }
+  | { status: "failed"; reason: string };
+
+export type StopResult = { ok: true } | { ok: false; error: string };
 
 export interface Host {
   sql: Sql;

@@ -4,6 +4,7 @@ import { getAsset } from "./assets.ts";
 import { coversAny } from "./auth.ts";
 import { catalogGate, catalogTopic, isCatalogWait } from "./catalog.ts";
 import { archivedOutcome } from "./cold.ts";
+import { sessionWorker } from "./fleet.ts";
 import { inputValue, isInputId, readInput, workspaceInputs } from "./inputs.ts";
 import { finalResult } from "./lifecycle.ts";
 import { gatesFor } from "./limits.ts";
@@ -268,15 +269,16 @@ function sessionsValue(state: State, workspace: string): Json | undefined {
       (targets[module] ??= []).push(target);
     }
     for (const names of Object.values(targets)) names.sort();
+    const worker = sessionWorker(state, session);
     value[session.externalId] = {
       connected: session.conn !== null,
       executing: session.running.size,
       concurrency: session.concurrency,
-      poolName: null,
+      poolName: worker?.pool ?? null,
       targets,
       provides: session.provides,
       accepts: session.accepts,
-      workerState: null,
+      workerState: worker?.state ?? null,
       executions: session.executions,
     };
   }

@@ -8,6 +8,7 @@ import {
   recordCatalogWait,
   unindexCatalogWait,
 } from "./catalog.ts";
+import { idled } from "./fleet.ts";
 import { inputOutcome, isInputId, readInput, recordInputDependency, touchDependedInputs } from "./inputs.ts";
 import {
   type ExecutionRef,
@@ -507,8 +508,11 @@ export function complete(state: State, id: string, fallback: Stored): void {
     if (!session.running.delete(id)) continue;
     // Nothing left to vouch for, so no reason for the timer to go off: setting it
     // is a write, and its firing a wake.
-    if (session.running.size === 0) session.checkAt = null;
-    state.touchSessions(session.workspaceId);
+    if (session.running.size === 0) {
+      session.checkAt = null;
+      idled(state, session);
+    }
+    state.touchSession(session);
     session.ordinals.delete(id);
   }
   touch(state, key);

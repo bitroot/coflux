@@ -13,9 +13,14 @@ export type {
   Connection,
   Effect,
   Host,
+  LaunchData,
+  LaunchResult,
+  Launcher,
+  PollResult,
   Sql,
   SqlRow,
   SqlValue,
+  StopResult,
 } from "./host.ts";
 export { resolveProject } from "./routing.ts";
 export type { Resolved, RoutingConfig } from "./routing.ts";

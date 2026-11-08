@@ -5,7 +5,9 @@
   "type": "module",
   "dependencies": {
     "ws": "^8.21.0",
-    "@coflux/core": "*"
+    "@coflux/core": "*",
+    "@coflux/data": "*",
+    "@coflux/launchers": "*"
   },
   "devDependencies": {
     "@types/ws": "^8.18.2"
