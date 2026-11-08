@@ -11,9 +11,9 @@ The `--no-auth` flag disables authentication, which simplifies getting started. 
 By default, the server uses a project called "default". Use `--project` to choose a different name — a _project_ is a top-level unit of isolation with its own data, orchestration process, and set of workspaces. See [server configuration](/server_config) for more details.
 
 :::note
-The command is a wrapper around `docker run`, so you'll need to have Docker installed and running.
+The first time, the CLI downloads the server to match its version, and keeps it in your user cache directory. The server keeps its data in `./data`.
 
-Alternatively you can start the server with Docker directly:
+Alternatively you can run the server in Docker, with `coflux server --docker --no-auth`, or with Docker directly:
 
 ```bash
 docker run \

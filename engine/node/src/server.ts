@@ -340,7 +340,12 @@ export function config(env: NodeJS.ProcessEnv): ServerConfig {
     },
     // Days to keep logs and metrics for, with 0 for ever.
     data: { retentionMs: retention(env["COFLUX_DATA_RETENTION_DAYS"]) },
-    allowOrigins: list(env["COFLUX_ALLOW_ORIGINS"]) ?? [],
+    // Studio itself by default, so that it works without configuring. Set empty to
+    // allow none.
+    allowOrigins:
+      env["COFLUX_ALLOW_ORIGINS"] === undefined
+        ? ["https://studio.coflux.com"]
+        : (list(env["COFLUX_ALLOW_ORIGINS"]) ?? []),
     cliPath: env["COFLUX_CLI_PATH"] || "coflux",
   };
 }

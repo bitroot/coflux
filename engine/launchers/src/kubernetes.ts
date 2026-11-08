@@ -356,7 +356,7 @@ function resourceSpec(resources: unknown): Obj | null {
   return Object.keys(spec).length > 0 ? spec : null;
 }
 
-// Base32 (extended hex), lower case, as Elixir's names were.
+// Base32 (extended hex), lower case, as a Kubernetes name has to be.
 function generateJobName(pool: string): string {
   const ALPHABET = "0123456789abcdefghijklmnopqrstuv";
   const bytes = crypto.getRandomValues(new Uint8Array(5));

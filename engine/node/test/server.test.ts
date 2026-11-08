@@ -10,9 +10,17 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { resolveProject } from "@coflux/core";
-import { start } from "../src/server.ts";
+import { config, start } from "../src/server.ts";
 
 const TOKEN = "super-secret";
+
+test("Studio is an allowed origin unless the origins are set, even to none", () => {
+  assert.deepEqual(config({}).allowOrigins, ["https://studio.coflux.com"]);
+  assert.deepEqual(config({ COFLUX_ALLOW_ORIGINS: "http://localhost:7000" }).allowOrigins, [
+    "http://localhost:7000",
+  ]);
+  assert.deepEqual(config({ COFLUX_ALLOW_ORIGINS: "" }).allowOrigins, []);
+});
 
 test("a project id is one label of a hostname, and the configured project is enforced however it's named", () => {
   const multi = { project: null, publicHost: "%.example.com" };

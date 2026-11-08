@@ -2,6 +2,10 @@
 
 Enhancements:
 
+- The server is rewritten in TypeScript, replacing the Elixir implementation. It speaks the same worker protocol, HTTP API and topics. It's published as a single executable for Linux and macOS, which `coflux server` downloads and runs without Docker, as well as the Docker image. Data directories from earlier versions aren't read: start this version with a new one.
+- Settled runs are archived rather than rotated into epochs. Once a project's database grows past `COFLUX_ARCHIVE_THRESHOLD` (6 GB by default), its oldest settled runs move to the data directory's `archive/`, and are still served from there. Re-running a step of an archived run brings the run back.
+- Logs and metrics are kept for 30 days, or as `COFLUX_DATA_RETENTION_DAYS` says (`0` keeps them indefinitely).
+- An open topic connection is closed once its token expires or is revoked.
 - Adds a Lambda launcher (`lambda`). Each worker is a synchronous invocation of a function, which runs `coflux worker` with the arguments and environment carried in the payload. An invocation can't be stopped, so the server treats the function's timeout as the worker's expiry: it stops giving the worker work in its last 30 seconds, and caps an execution's timeout to finish before then. A function's timeout has to be at least 60 seconds, and a Lambda pool that doesn't set `maxDuration` takes it from the function.
 - Adds pool launch policies. `launchPolicy=demand` launches a worker for each waiting execution at once (less what workers already starting will take), rather than one at a time. `maxWorkers` caps a pool's workers, `maxExecutions` stops a worker after it has taken that many executions, and `maxDuration` keeps executions with a longer timeout off the pool. Lambda pools default to launching on demand, single-use workers.
 - A launch that's throttled holds its pool back for a few seconds, rather than counting as a failure towards the pool's backoff. Throttling that persists doubles the hold, up to the backoff's maximum. Launches that fail in the same pass count as one failure towards the backoff, rather than one each, so a brief error during a burst doesn't hold a pool back for minutes.
@@ -12,6 +16,12 @@ Enhancements:
 
 Changes:
 
+- Requests are checked before they're acted on: a missing or wrongly typed field is refused with `400 bad_request`, naming the field, and `register_manifests` checks each target's definition.
+- A project id is one label of a hostname: lowercase letters and digits, with `-` or `_` inside, up to 63 characters. A project is only created by a request that a new project would let in.
+- A run's topics, and `cancel_execution`, need the run to belong to the workspace named (or one it inherits from), and the token to cover the run's own workspace.
+- Request bodies are limited to 16 MiB, and a topic connection that falls more than 8 MiB behind is closed.
+- An input's schema can't use patterns that may take exponential time to match: a repeated group that itself repeats or has alternatives, or a backreference.
+- Workers started by the process launcher don't inherit the server's `COFLUX_*` environment variables, and containers started by the Docker launcher are removed once they've exited.
 - A launched worker isn't given work until its launch has been confirmed, even if it connects first.
 - Durations carry their unit in their name, and are milliseconds everywhere the API and the database speak them. `delay` is `delayMs`, `timeout` is `timeoutMs`, `maxAge` is `maxAgeMs`, `backoffMin`/`backoffMax` are `backoffMinMs`/`backoffMaxMs` — on `submit_workflow`, on `register_manifests`, and in the topics that report them. The worker protocol matches, so `max_age`, `backoff_min` and `backoff_max` gain the `_ms` the adapter already sent them with. Database columns are renamed to match; no values change.
 - The pool `idleTimeout` field, added earlier in this release and never published, is `idleTimeoutMs` on the API and is milliseconds rather than seconds. Its default is unchanged at 5 seconds. (The CLI still writes it as `idleTimeout`, taking a duration.)

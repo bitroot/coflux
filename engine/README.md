@@ -1,6 +1,6 @@
 # Coflux engine
 
-The Coflux server, in TypeScript. It replaces the Elixir server in `server/`.
+The Coflux server.
 
 - `core/`: the orchestration engine. It has no access to Node: everything it needs
   from where it runs goes through `host.ts`.
@@ -14,12 +14,12 @@ The Coflux server, in TypeScript. It replaces the Elixir server in `server/`.
 The simplest way is through the CLI, with nothing else installed:
 
 ```bash
-coflux server --native --no-auth
+coflux server --no-auth
 ```
 
 It downloads the server matching the CLI's version the first time, keeps it in the
 user cache directory, and runs it on port 7777 with its data in `./data`. Workers that
-pools launch with the process launcher run on this machine. Without `--native` the CLI
+pools launch with the process launcher run on this machine. With `--docker` the CLI
 runs the server in Docker instead.
 
 A development build of the CLI has no released server to match, so build one and
@@ -39,20 +39,17 @@ COFLUX_REQUIRE_AUTH=false npm --prefix engine run server
 ```
 
 It listens on port 7777, serves one project called `default`, and keeps its data in
-`./data`. Then follow the getting started guide from "Defining workflows":
-`coflux worker --dev` and `coflux submit` work against it as they do against the
-Elixir server.
+`./data`. Then follow the getting started guide from "Defining workflows".
 
 Or with Docker, from the repository root:
 
 ```bash
-docker build -f engine/Dockerfile -t coflux-engine .
-docker run -p 7777:7777 -v "$(pwd)/data:/data" -e COFLUX_REQUIRE_AUTH=false coflux-engine
+docker build -t coflux .
+docker run -p 7777:7777 -v "$(pwd)/data:/data" -e COFLUX_REQUIRE_AUTH=false coflux
 ```
 
-The image is a drop-in for the Elixir one, so `coflux server --image <image id>` also
-works. Pass the `sha256:` id from `docker image inspect`, because the CLI only skips
-pulling for those.
+`coflux server --image <image id>` runs a local image too. Pass the `sha256:` id from
+`docker image inspect`, because the CLI only skips pulling for those.
 
 ## Settings
 
@@ -81,9 +78,12 @@ All optional.
 npm --prefix engine run typecheck
 npm --prefix engine test
 
-# The e2e suite, against this server
+# The e2e suite, which runs the server from source
 go build -C cli -o coflux ./cmd/coflux
-COFLUX_SERVER_COMMAND="engine/node_modules/.bin/tsx engine/node/src/main.ts" \
+COFLUX_BIN=cli/coflux pytest tests -n auto --timeout=120
+
+# Or against a built executable
+COFLUX_SERVER_COMMAND=engine/dist/coflux-server \
   COFLUX_BIN=cli/coflux pytest tests -n auto --timeout=120
 ```
 

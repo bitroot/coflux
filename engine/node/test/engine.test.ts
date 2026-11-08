@@ -2222,7 +2222,7 @@ test("search finds registered workflows and targets that have run, best first", 
   // Matching more of a word ranks higher: all of "train" against part of "churn".
   assert.equal(searchFor(harness, workspace, "train")[0].name, "train_churn_model");
   // A whole word matches the module and both its workflows equally. Ties keep the
-  // order Elixir gives them: a module's targets, then the module.
+  // order they're found in: a module's targets, then the module.
   assert.deepEqual(
     searchFor(harness, workspace, "examples").map((m) => [m.type, m.score]),
     [["workflow", 1], ["workflow", 1], ["module", 1]],

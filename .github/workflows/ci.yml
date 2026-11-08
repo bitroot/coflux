@@ -7,7 +7,7 @@ on:
       - release/*
     paths:
       - VERSION
-      - server/**
+      - engine/**
       - cli/**
       - adapters/python/**
       - tests/**
@@ -16,7 +16,7 @@ on:
   pull_request:
     paths:
       - VERSION
-      - server/**
+      - engine/**
       - cli/**
       - adapters/python/**
       - tests/**
@@ -32,15 +32,24 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Set up Erlang/Elixir
-        uses: erlef/setup-beam@v1
+      - name: Set up Node
+        uses: actions/setup-node@v4
         with:
-          otp-version: "27"
-          elixir-version: "1.18"
+          node-version: "26"
+          cache: npm
+          cache-dependency-path: engine/package-lock.json
 
-      - name: Check Elixir formatting
-        working-directory: server
-        run: mix format --check-formatted
+      - name: Install server dependencies
+        working-directory: engine
+        run: npm ci --no-audit --no-fund
+
+      - name: Type-check server
+        working-directory: engine
+        run: npm run typecheck
+
+      - name: Run server tests
+        working-directory: engine
+        run: npm test
 
       - name: Set up Go
         uses: actions/setup-go@v5
@@ -92,7 +101,7 @@ jobs:
           print(f"Versions consistent: {version} / {adapter_version}")
 
       - name: Lint changelogs
-        run: python3 scripts/lint-changelog.py server/CHANGELOG.md cli/CHANGELOG.md adapters/python/CHANGELOG.md
+        run: python3 scripts/lint-changelog.py engine/CHANGELOG.md cli/CHANGELOG.md adapters/python/CHANGELOG.md
 
   build-cli:
     runs-on: ubuntu-latest
@@ -194,24 +203,16 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Set up Erlang/Elixir
-        uses: erlef/setup-beam@v1
+      - name: Set up Node
+        uses: actions/setup-node@v4
         with:
-          otp-version: "27"
-          elixir-version: "1.18"
+          node-version: "26"
+          cache: npm
+          cache-dependency-path: engine/package-lock.json
 
-      - name: Cache Mix dependencies
-        uses: actions/cache@v4
-        with:
-          path: |
-            server/deps
-            server/_build
-          key: mix-${{ runner.os }}-${{ hashFiles('server/mix.lock') }}
-          restore-keys: mix-${{ runner.os }}-
-
-      - name: Compile server
-        working-directory: server
-        run: mix deps.get && mix compile
+      - name: Install server dependencies
+        working-directory: engine
+        run: npm ci --no-audit --no-fund
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -228,9 +229,38 @@ jobs:
         run: chmod +x cli/coflux-linux-amd64
 
       - name: Install test dependencies
-        run: pip install pytest pytest-xdist PyJWT cryptography
+        run: pip install pytest pytest-xdist pytest-timeout PyJWT cryptography
 
+      # The longer timeout is for the pool tests, some of which wait out a 30s stop
+      # grace period or a 60s function timeout.
       - name: Run E2E tests
         env:
           COFLUX_BIN: cli/coflux-linux-amd64
-        run: pytest tests/ -n auto
+        run: pytest tests/ -n auto --timeout=120
+
+  build-server-binary:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "26"
+          cache: npm
+          cache-dependency-path: engine/package-lock.json
+
+      - name: Build
+        working-directory: engine
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build:binary
+
+      - name: Check it starts
+        run: |
+          PORT=7777 COFLUX_REQUIRE_AUTH=false COFLUX_DATA_DIR="$RUNNER_TEMP/data" engine/dist/coflux-server &
+          for _ in $(seq 50); do
+            curl -s -o /dev/null http://localhost:7777/api/discover && exit 0
+            sleep 0.2
+          done
+          exit 1

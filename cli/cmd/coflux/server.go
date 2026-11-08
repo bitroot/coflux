@@ -19,21 +19,20 @@ import (
 var serverCmd = &cobra.Command{
 	Use:   "server",
 	Short: "Start a local Coflux server",
-	Long: `Start a local Coflux server, using Docker or, with --native, without it.
+	Long: `Start a local Coflux server.
 
-This is useful for running the server in a development environment. By default it's a
-wrapper around Docker, which must be installed and running. With --native, the server
-runs as a process of its own instead: it's downloaded the first time, to match this
-version of the CLI, and then kept. Workers launched by the process launcher run on this
-machine.
+This is useful for running the server in a development environment. The server runs as
+a process of its own: it's downloaded the first time, to match this version of the CLI,
+and then kept. Workers launched by the process launcher run on this machine. With
+--docker (or --image), it runs in Docker instead, which must be installed and running.
 
 Server options can be set via flags, the [server] section in coflux.toml, or
 COFLUX_SERVER_* environment variables.
 
 Examples:
   coflux server
-  coflux server --native --no-auth
   coflux server --no-auth --project myproject
+  coflux server --docker --no-auth
   coflux server --super-token mytoken --public-host %.localhost:7777`,
 	RunE: runServer,
 }
@@ -47,9 +46,9 @@ var (
 func init() {
 	serverCmd.Flags().IntP("port", "p", 0, "Port to run server on (default 7777)")
 	serverCmd.Flags().StringP("data-dir", "d", "", "Directory to store data (default ./data)")
-	serverCmd.Flags().String("image", "", "Docker image to run")
-	serverCmd.Flags().Bool("native", false, "Run the server without Docker")
-	serverCmd.Flags().String("binary", "", "Server executable to run, without Docker (implies --native)")
+	serverCmd.Flags().Bool("docker", false, "Run the server in Docker")
+	serverCmd.Flags().String("image", "", "Docker image to run (implies --docker)")
+	serverCmd.Flags().String("binary", "", "Server executable to run, instead of the one downloaded")
 	serverCmd.Flags().String("project", "", "Restrict server to a single project")
 	serverCmd.Flags().String("public-host", "", "Public-facing host (use % prefix for subdomain routing)")
 	serverCmd.Flags().BoolVar(&serverNoAuth, "no-auth", false, "Disable authentication")
@@ -65,7 +64,7 @@ func init() {
 	serverCmd.Flags().MarkHidden("allow-origin")
 
 	serverCmd.MarkFlagsMutuallyExclusive("super-token", "super-token-hash")
-	serverCmd.MarkFlagsMutuallyExclusive("image", "native")
+	serverCmd.MarkFlagsMutuallyExclusive("docker", "binary")
 	serverCmd.MarkFlagsMutuallyExclusive("image", "binary")
 
 	// Bind flags to viper under the server.* namespace
@@ -74,8 +73,8 @@ func init() {
 	// while CLI flags use singular forms (e.g., --team).
 	viper.BindPFlag("server.port", serverCmd.Flags().Lookup("port"))
 	viper.BindPFlag("server.data_dir", serverCmd.Flags().Lookup("data-dir"))
+	viper.BindPFlag("server.docker", serverCmd.Flags().Lookup("docker"))
 	viper.BindPFlag("server.image", serverCmd.Flags().Lookup("image"))
-	viper.BindPFlag("server.native", serverCmd.Flags().Lookup("native"))
 	viper.BindPFlag("server.binary", serverCmd.Flags().Lookup("binary"))
 	viper.BindPFlag("server.project", serverCmd.Flags().Lookup("project"))
 	viper.BindPFlag("server.public_host", serverCmd.Flags().Lookup("public-host"))
@@ -109,13 +108,12 @@ func runServer(cmd *cobra.Command, args []string) error {
 	}
 
 	image := viper.GetString("server.image")
+	docker := viper.GetBool("server.docker") || image != ""
 	if image == "" {
 		image = getDefaultImage()
 	}
 
-	// Resolve data directory to absolute path
 	// Found first, so that nothing's created if it can't be.
-	native := viper.GetBool("server.native")
 	binary := viper.GetString("server.binary")
 	if binary != "" {
 		// It's run from the data directory, so a relative path would be resolved
@@ -125,7 +123,7 @@ func runServer(cmd *cobra.Command, args []string) error {
 			return fmt.Errorf("failed to resolve %s: %w", binary, err)
 		}
 		binary = abs
-	} else if native {
+	} else if !docker {
 		var err error
 		if binary, err = serverBinary(version.Version); err != nil {
 			return err

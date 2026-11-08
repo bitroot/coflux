@@ -1,4 +1,4 @@
-"""Managed Elixir server for integration tests."""
+"""Managed server for integration tests."""
 
 import hashlib
 import os
@@ -10,7 +10,7 @@ import urllib.request
 import uuid
 
 _REPO_DIR = os.path.join(os.path.dirname(__file__), "..", "..")
-_SERVER_DIR = os.path.join(_REPO_DIR, "server")
+_ENGINE_DIR = os.path.join(_REPO_DIR, "engine")
 
 
 def _find_free_port():
@@ -51,8 +51,8 @@ SUPER_TOKEN = "test-super-token"
 class ManagedServer:
     """Start/stop a Coflux server for tests.
 
-    Runs the Elixir server directly when the source is available,
-    or via Docker when COFLUX_IMAGE is set (e.g. in CI).
+    Runs the server from source (``npm --prefix engine install`` first),
+    or via Docker when COFLUX_IMAGE is set.
     Auth is disabled so tests don't need tokens for normal operations.
     A super token is configured for management endpoints (rotate, etc.).
 
@@ -94,11 +94,12 @@ class ManagedServer:
             "COFLUX_CLI_PATH": cli_path,
             **self._extra_env,
         }
-        # COFLUX_SERVER_COMMAND runs the suite against another implementation.
+        # COFLUX_SERVER_COMMAND runs the suite against another build or host of
+        # the server, from the repository root.
         command = os.environ.get("COFLUX_SERVER_COMMAND")
         self._proc = subprocess.Popen(
-            command.split() if command else ["elixir", "-S", "mix", "run", "--no-halt"],
-            cwd=_REPO_DIR if command else _SERVER_DIR,
+            command.split() if command else ["node", "--import", "tsx", "node/src/main.ts"],
+            cwd=_REPO_DIR if command else _ENGINE_DIR,
             env=env,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,

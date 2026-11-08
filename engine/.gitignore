@@ -1,3 +1,7 @@
 node_modules/
 dist/
-data/
+# What the server keeps in ./data when run from here, alongside the data package.
+/data/blobs/
+/data/projects/
+/data/tmp/
+/data/workers/

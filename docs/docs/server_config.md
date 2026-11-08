@@ -4,7 +4,7 @@ sidebar_label: Server
 
 # Server configuration
 
-The Coflux server is distributed as a Docker image and can be started using the CLI or directly with Docker.
+The Coflux server is distributed as a single executable, for Linux and macOS, and as a Docker image. It can be started using the CLI or directly with Docker.
 
 ## Starting the server
 
@@ -12,7 +12,7 @@ The Coflux server is distributed as a Docker image and can be started using the 
 coflux server
 ```
 
-This is a convenience wrapper around `docker run`. Docker must be installed and running.
+The first time, the CLI downloads the server matching its version, and keeps it in the user cache directory. Workers launched by the `process` launcher run on the same machine. Use `--docker` to run the server in Docker instead.
 
 ### Options
 
@@ -27,7 +27,9 @@ This is a convenience wrapper around `docker run`. Docker must be installed and 
 | `--secret` | _(none)_ | Server secret, for signing service tokens and encrypting secrets |
 | `--team` | _(none)_ | Team IDs allowed for Studio auth (repeatable) |
 | `--launcher` | _(none)_ | Allowed launcher types (repeatable: `docker`, `process`, `kubernetes`, `ecs`, `lambda`) |
-| `--image` | _(auto)_ | Docker image to use |
+| `--docker` | `false` | Run the server in Docker |
+| `--image` | _(auto)_ | Docker image to use (implies `--docker`) |
+| `--binary` | _(downloaded)_ | Server executable to run |
 
 ## Projects
 
@@ -61,7 +63,8 @@ The server is configured via environment variables. When using `coflux server`, 
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `COFLUX_PROJECT` | _(none)_ | Restrict to a single project (the CLI defaults to `default`) |
+| `PORT` | `7777` | Port to listen on |
+| `COFLUX_PROJECT` | `default` | Restrict to a single project (none when `COFLUX_PUBLIC_HOST` starts with `%`) |
 | `COFLUX_PUBLIC_HOST` | `localhost:PORT` | Public host (use `%` prefix for subdomain routing) |
 | `COFLUX_REQUIRE_AUTH` | `true` | Whether authentication is required |
 | `COFLUX_SUPER_TOKEN_HASH` | _(none)_ | SHA-256 hex hash of the super token |
@@ -72,7 +75,11 @@ The server is configured via environment variables. When using `coflux server`, 
 | `COFLUX_ALLOW_ORIGINS` | `https://studio.coflux.com` | Comma-separated CORS origins |
 | `COFLUX_LAUNCHER_TYPES` | _(none)_ | Allowed launcher types (e.g., `docker,process,kubernetes,ecs,lambda`) |
 | `COFLUX_CLI_PATH` | `coflux` | CLI binary path for process launcher |
+| `COFLUX_DATA_RETENTION_DAYS` | `30` | How long logs and metrics are kept (`0` keeps them indefinitely) |
+| `COFLUX_ARCHIVE_THRESHOLD` | 6 GB | Database size, in bytes, beyond which settled runs are archived |
 
 ## Data storage
 
-The server stores data in the configured data directory. Each project gets its own set of SQLite databases. Orchestration, logs and metrics data is managed in rotating epochs, which allows the server to manage data growth without losing access to historical runs. An admin database holds service tokens and secrets, and isn't rotated.
+The server stores data in the configured data directory. Each project has a directory under `projects/`, holding an SQLite database for orchestration (including service tokens and secrets) and another for logs and metrics. Blobs are stored under `blobs/`, shared between projects.
+
+To keep a project's database from growing without bound, once it passes `COFLUX_ARCHIVE_THRESHOLD`, its oldest settled runs are moved into the project's `archive/` directory. Archived runs are still served from there, and a run is brought back if one of its steps is re-run.

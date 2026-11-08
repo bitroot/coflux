@@ -86,7 +86,7 @@ func serverBinary(cliVersion string) (string, error) {
 	if cliVersion == "dev" || cliVersion == "" {
 		return "", fmt.Errorf("this is a development build of the CLI, so there's no released " +
 			"server to match it: build one with `npm --prefix engine run build:binary` and pass " +
-			"--binary engine/dist/coflux-server, or leave out --native to use Docker")
+			"--binary engine/dist/coflux-server, or pass --docker to use Docker")
 	}
 	base, path, err := serverSource(cliVersion)
 	if err != nil {

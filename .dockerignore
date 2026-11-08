@@ -2,9 +2,10 @@
 clients/
 docs/
 examples/
-server/.elixir_ls/
-server/_build/
-server/data/
-server/deps/
 engine/node_modules/
 engine/*/node_modules/
+engine/data/blobs/
+engine/data/projects/
+engine/data/tmp/
+engine/data/workers/
+engine/dist/
