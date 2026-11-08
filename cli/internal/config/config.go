@@ -28,6 +28,8 @@ type ServerConfig struct {
 	Port           int      `mapstructure:"port"`
 	DataDir        string   `mapstructure:"data_dir"`
 	Image          string   `mapstructure:"image"`
+	Native         bool     `mapstructure:"native"`
+	Binary         string   `mapstructure:"binary"`
 	Project        string   `mapstructure:"project"`
 	PublicHost     string   `mapstructure:"public_host"`
 	Auth           *bool    `mapstructure:"auth"`

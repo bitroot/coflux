@@ -28,6 +28,7 @@ import { abandon, admit, expireWaiter, index, queuedFrom, release } from "./life
 import { hold } from "./limits.ts";
 import { track, trackDeferrable } from "./reuse.ts";
 import { migrations } from "./schema.ts";
+import { search } from "./search.ts";
 import { LIVENESS_TIMEOUT_MS, assign, sessionFor, writeSeen } from "./scheduler.ts";
 import { migrate } from "./sql/migrate.ts";
 import { type EngineConfig, type Session, State, type Tags } from "./state.ts";
@@ -769,6 +770,15 @@ export class Engine {
         api_version: state.config.apiVersion,
         access: { workspaces: access.workspaces },
       });
+    }
+    if (name === "search" && request.method === "GET") {
+      const workspace = state.sql.get<{ id: number; name: string }>(
+        "SELECT id, name FROM workspaces WHERE external_id = ? AND state != 2",
+        request.query["workspaceId"] ?? "",
+      );
+      if (!workspace) return failure(404, "not_found");
+      if (!coversAny(access.workspaces, workspace.name)) return failure(403, "forbidden");
+      return json(200, { matches: search(state, workspace.id, request.query["query"] ?? "") });
     }
     if (request.method !== "POST" || name === undefined) return failure(404, "not_found");
     const body = JSON.parse(request.body || "{}") as Record<string, never>;
