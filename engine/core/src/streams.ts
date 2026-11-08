@@ -430,21 +430,35 @@ function ensureProducer(state: State, stream: string): Producer | null {
   if (cached !== undefined) return cached;
   const at = locate(state, stream);
   const row = at && streamRow(state, at);
-  let producer: Producer | null = null;
-  if (at && row && row.closed_at === null) {
-    const [attempt, buffer, , base] = registrations(row).at(-1)!;
-    if (buffer !== null) {
-      producer = {
-        execution: `${at.run}:${at.step}:${attempt}`,
-        idx: at.idx,
-        buffer,
-        granted: headOf(state, at) + 1,
-        base,
-      };
-    }
-  }
+  // Only an open stream is remembered, as closing it is what forgets it.
+  if (!at || !row || row.closed_at !== null) return null;
+  const [attempt, buffer, , base] = registrations(row).at(-1)!;
+  const producer: Producer | null =
+    buffer === null
+      ? null
+      : {
+          execution: `${at.run}:${at.step}:${attempt}`,
+          idx: at.idx,
+          buffer,
+          granted: headOf(state, at) + 1,
+          base,
+        };
   state.producers.set(stream, producer);
   return producer;
+}
+
+// What a producer was owed while its worker was away, as commands to a worker
+// that isn't connected are dropped: credit, which counts only what was sent,
+// and whether its idle timer is paused.
+export function producerResumed(state: State, key: Key): void {
+  const execution = `${key.run}:${key.step}:${key.attempt}`;
+  for (const row of stepStreams(state, key)) {
+    if (row.closed_at !== null || registrations(row).at(-1)![0] !== key.attempt) continue;
+    const stream = streamId(key.run, key.step, row.idx);
+    refreshDemand(state, stream);
+    const paused = waitCount(state, stream) > 0;
+    commandTo(state, execution, "stream_timer_pause", [execution, row.idx, paused]);
+  }
 }
 
 // How far a subscriber has got. With nothing outstanding it's the cursor,

@@ -112,8 +112,9 @@ export class DataService {
       });
       return json(200, { logs: entries.map(logJson), cursor });
     }
+    const through = newest(this.sql, "messages");
     const frames = pages((after) => {
-      const page = queryLogs(this.sql, { ...filter, after, limit: PAGE });
+      const page = queryLogs(this.sql, { ...filter, after, limit: PAGE, through });
       return { entries: page.entries.map(logJson), cursor: page.cursor };
     });
     return { type: "stream", headers: STREAM_HEADERS, frames, subscription: { feed: "logs", ...filter } };
@@ -140,8 +141,9 @@ export class DataService {
       });
       return json(200, { metrics: entries.map(metricJson), cursor });
     }
+    const through = newest(this.sql, "metrics");
     const frames = pages((after) => {
-      const page = queryMetrics(this.sql, { ...filter, run, after, limit: PAGE });
+      const page = queryMetrics(this.sql, { ...filter, run, after, limit: PAGE, through });
       return { entries: page.entries.map(metricJson), cursor: page.cursor };
     });
     return {
@@ -155,17 +157,22 @@ export class DataService {
 
 const isError = (value: unknown[]): value is [string, string] => typeof value[0] === "string";
 
+// The newest row there is, which a stream's history stops at: anything after
+// it reaches the stream through its subscription instead.
+const newest = (sql: Sql, table: "messages" | "metrics") =>
+  sql.get<{ id: number | null }>(`SELECT MAX(id) AS id FROM ${table}`)?.id ?? 0;
+
 // A stream starts with everything there is, a frame per page, and always at
-// least one frame, which is how a client knows it's caught up.
-function pages(
+// least one frame, which is how a client knows it's caught up. Each page is
+// read as it's asked for, so a run's whole history is never held at once.
+function* pages(
   page: (after: string | undefined) => { entries: Json[]; cursor: string | null },
-): string[] {
-  const frames: string[] = [];
+): Generator<string> {
   let after: string | undefined;
-  for (;;) {
+  for (let first = true; ; first = false) {
     const { entries, cursor } = page(after);
-    if (entries.length > 0 || frames.length === 0) frames.push(frame(entries));
-    if (entries.length < PAGE || cursor === null) return frames;
+    if (entries.length > 0 || first) yield frame(entries);
+    if (entries.length < PAGE || cursor === null) return;
     after = cursor;
   }
 }

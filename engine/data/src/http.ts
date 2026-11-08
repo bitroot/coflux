@@ -43,11 +43,14 @@ export interface MetricSubscription {
 export type Subscription = LogSubscription | MetricSubscription;
 
 // A server-sent event stream: the frames to send straight away, then whatever
-// the subscription delivers. The host holds the connection.
+// the subscription delivers. The host holds the connection. The frames are read
+// a page at a time as they're iterated, so that a host can send each before the
+// next is read, and they stop at what was stored when the reply was made: the
+// host subscribes then, and holds what's delivered until they're sent.
 export interface Stream {
   type: "stream";
   headers: { [name: string]: string };
-  frames: string[];
+  frames: Iterable<string>;
   subscription: Subscription;
 }
 

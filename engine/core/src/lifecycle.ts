@@ -29,6 +29,7 @@ import {
   endStreams,
   isStreamWait,
   parseWait,
+  producerResumed,
   producing,
   recordStreamDependency,
   waitAdded,
@@ -504,6 +505,9 @@ export function complete(state: State, id: string, fallback: Stored): void {
   )!;
   const { type } = JSON.parse(row.result) as { type: string };
   finish(state, key, COMPLETION_KINDS[type] ?? type);
+  // Nothing will answer them now, and a suspense timing out would start an
+  // attempt the step doesn't need.
+  releaseFrom(state, id);
   for (const session of state.sessions.values()) {
     if (!session.running.delete(id)) continue;
     // Nothing left to vouch for, so no reason for the timer to go off: setting it
@@ -750,6 +754,14 @@ export function suspend(
 ): void {
   const key = executionKey(state, id);
   if (!key) return;
+  // One that's already ended, cancelled say, has nothing left to resume.
+  const row = state.sql.get<{ result: string | null }>(
+    "SELECT result FROM executions WHERE run_id = ? AND step = ? AND attempt = ?",
+    key.runId,
+    key.step,
+    key.attempt,
+  );
+  if (row?.result !== null) return abort(state, id);
   const attempt = successor(state, key, executeAfter, dependencies, anyOf);
   for (const dependency of dependencies) {
     recordWaitDependency(state, { ...key, attempt }, dependency);
@@ -902,6 +914,24 @@ export function abort(state: State, id: string): void {
   releaseFrom(state, id);
   for (const session of state.sessions.values()) {
     if (session.running.has(id) && session.conn) state.command(session.conn, "abort", [id]);
+  }
+}
+
+// A worker that's reconnected missed whatever it was told while it was away,
+// so that's worked out again from what's stored: to stop what's finished, and
+// what the streams it's producing are owed.
+export function redeliver(state: State, session: Session): void {
+  for (const id of session.running.keys()) {
+    const key = executionKey(state, id);
+    if (!key) continue;
+    const row = state.sql.get<{ completed_at: number | null }>(
+      "SELECT completed_at FROM executions WHERE run_id = ? AND step = ? AND attempt = ?",
+      key.runId,
+      key.step,
+      key.attempt,
+    );
+    if (row?.completed_at != null) state.command(session.conn!, "abort", [id]);
+    else producerResumed(state, key);
   }
 }
 

@@ -1,6 +1,6 @@
 import { randomBytes, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, readdirSync } from "node:fs";
-import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { type FileHandle, mkdir, open, readFile, rename, rm } from "node:fs/promises";
 import {
   createServer,
   type IncomingMessage,
@@ -26,12 +26,95 @@ import { FsBlobStore, ProjectData, blobs } from "./data.ts";
 import { Launchers } from "./launchers/index.ts";
 import { NodeSql } from "./sql.ts";
 
-const COLD_KEY = /^[A-Za-z0-9_-]+$/;
+const COLD_KEY = /^[A-Za-z0-9_-]{1,100}$/;
+
+// Cold storage on the filesystem: a file per run, replaced whole by a rename.
+// Each is named by its key in hex, as keys differ by case and a filesystem may
+// not.
+export class FsColdStore {
+  // The newest put of each key, which the next put of it waits behind.
+  private readonly latest = new Map<string, { done: Promise<unknown> }>();
+
+  constructor(private readonly dir: string) {}
+
+  private path(key: string): string {
+    return join(this.dir, Buffer.from(key).toString("hex"));
+  }
+
+  // Whether it was stored, or null if the key was put again meanwhile, in which
+  // case that put is the one with the answer. Puts of a key land in the order
+  // they're made: an older one landing late would replace a bundle that its
+  // run's rows were deleted on the strength of.
+  put(key: string, body: string): Promise<boolean | null> {
+    const previous = this.latest.get(key)?.done;
+    const turn = { done: Promise.resolve() as Promise<unknown> };
+    this.latest.set(key, turn);
+    const put = (async () => {
+      await previous;
+      if (this.latest.get(key) !== turn) return null;
+      const ok = await this.write(key, body);
+      return this.latest.get(key) === turn ? ok : null;
+    })();
+    turn.done = put;
+    void put.then(() => {
+      if (this.latest.get(key) === turn) this.latest.delete(key);
+    });
+    return put;
+  }
+
+  // Synced before it's renamed into place, and the rename synced after, as the
+  // run's rows are deleted once this says it's stored.
+  private async write(key: string, body: string): Promise<boolean> {
+    if (!COLD_KEY.test(key)) return false;
+    const temporary = join(this.dir, `tmp-${randomUUID()}`);
+    try {
+      await mkdir(this.dir, { recursive: true });
+      await withFile(temporary, "w", async (file) => {
+        await file.writeFile(body);
+        await file.sync();
+      });
+      await rename(temporary, this.path(key));
+      await withFile(this.dir, "r", (dir) => dir.sync());
+      return true;
+    } catch (error) {
+      console.error(error);
+      await rm(temporary, { force: true });
+      return false;
+    }
+  }
+
+  async get(key: string): Promise<string | null> {
+    if (!COLD_KEY.test(key)) return null;
+    try {
+      return await readFile(this.path(key), "utf8");
+    } catch {
+      return null;
+    }
+  }
+}
+
+async function withFile(path: string, flags: string, fn: (file: FileHandle) => Promise<void>) {
+  const file = await open(path, flags);
+  try {
+    await fn(file);
+  } finally {
+    await file.close();
+  }
+}
 
 interface Socket {
   ws: WebSocket;
   attachment: unknown;
 }
+
+// How much a connection may have waiting to be sent before it's closed. A topic
+// client gets everything again when it resubscribes, so it's cut off sooner
+// than a worker, which is sent far less, and has its session to reconnect to.
+const TOPICS_SEND_LIMIT = 8 * 1024 * 1024;
+const WORKER_SEND_LIMIT = 64 * 1024 * 1024;
+
+const sendLimit = (attachment: unknown) =>
+  (attachment as { kind?: string } | null)?.kind === "topics" ? TOPICS_SEND_LIMIT : WORKER_SEND_LIMIT;
 
 // One project: an engine, its database and the sockets connected to it.
 class Project {
@@ -41,7 +124,7 @@ class Project {
   // Cold storage writes under way, which a response waits for.
   readonly puts = new Set<Promise<void>>();
   private readonly dir: string;
-  private readonly archive: string;
+  private readonly archive: FsColdStore;
   private timer: NodeJS.Timeout | null = null;
   private dataStore: ProjectData | null = null;
 
@@ -53,7 +136,7 @@ class Project {
   ) {
     this.dir = dirname(path);
     mkdirSync(this.dir, { recursive: true });
-    this.archive = join(this.dir, "archive");
+    this.archive = new FsColdStore(join(this.dir, "archive"));
     this.sql = new NodeSql(path);
     const project = this;
     this.engine = new Engine(
@@ -76,9 +159,15 @@ class Project {
   private dispatch(effects: Effect[]): void {
     for (const effect of effects) {
       switch (effect.type) {
-        case "send":
-          this.sockets.get(effect.conn)?.ws.send(effect.frame);
+        case "send": {
+          const socket = this.sockets.get(effect.conn);
+          if (!socket) break;
+          // One that isn't reading would otherwise have everything it's sent
+          // held for it. Closing it is what it would see of a restart.
+          if (socket.ws.bufferedAmount > sendLimit(socket.attachment)) socket.ws.terminate();
+          else socket.ws.send(effect.frame);
           break;
+        }
         case "close":
           this.sockets.get(effect.conn)?.ws.close(effect.code, effect.reason);
           break;
@@ -92,7 +181,7 @@ class Project {
           this.timer = null;
           if (effect.at !== null) {
             const delay = Math.max(0, effect.at - Date.now());
-            this.timer = setTimeout(() => this.engine.wake(), delay);
+            this.timer = setTimeout(() => this.callback(() => this.engine.wake()), delay);
           }
           break;
         case "coldPut": {
@@ -168,22 +257,9 @@ class Project {
     this.callback(() => this.engine.stopped(effect.worker, result));
   }
 
-  // A file per run, replaced whole by a rename.
   private async coldPut(key: string, body: string): Promise<void> {
-    let ok = COLD_KEY.test(key);
-    if (ok) {
-      const temporary = join(this.archive, `tmp-${randomUUID()}`);
-      try {
-        await mkdir(this.archive, { recursive: true });
-        await writeFile(temporary, body);
-        await rename(temporary, join(this.archive, key));
-      } catch (error) {
-        console.error(error);
-        ok = false;
-        await rm(temporary, { force: true });
-      }
-    }
-    this.callback(() => this.engine.coldStored(key, ok));
+    const ok = await this.archive.put(key, body);
+    if (ok !== null) this.callback(() => this.engine.coldStored(key, ok));
   }
 
   // A callback that fails is the engine's problem, not the request's that
@@ -197,14 +273,7 @@ class Project {
   }
 
   async coldGet(key: string): Promise<void> {
-    let body: string | null = null;
-    if (COLD_KEY.test(key)) {
-      try {
-        body = await readFile(join(this.archive, key), "utf8");
-      } catch {
-        body = null;
-      }
-    }
+    const body = await this.archive.get(key);
     this.callback(() => this.engine.coldLoaded(key, body));
   }
 
@@ -246,17 +315,16 @@ export function config(env: NodeJS.ProcessEnv): ServerConfig {
       : readFileSync(new URL("../../../VERSION", import.meta.url), "utf8").trim();
   const minor = /^0\.(\d+)/.exec(version)?.[1];
   const major = /^(\d+)\./.exec(version)?.[1];
+  // With nothing to say which project a request is for, there's one, as
+  // `coflux server` sets up. Otherwise every request would be refused.
+  const project =
+    env["COFLUX_PROJECT"] ?? (env["COFLUX_PUBLIC_HOST"]?.startsWith("%") ? null : "default");
+  // Rather than refusing every request.
+  if (project !== null && !validProject(project)) throw new Error("invalid COFLUX_PROJECT");
   return {
     port: Number(env["PORT"] ?? 7777),
     dataDir: env["COFLUX_DATA_DIR"] ?? "data",
-    routing: {
-      // With nothing to say which project a request is for, there's one, as
-      // `coflux server` sets up. Otherwise every request would be refused.
-      project:
-        env["COFLUX_PROJECT"] ??
-        (env["COFLUX_PUBLIC_HOST"]?.startsWith("%") ? null : "default"),
-      publicHost: env["COFLUX_PUBLIC_HOST"] ?? null,
-    },
+    routing: { project, publicHost: env["COFLUX_PUBLIC_HOST"] ?? null },
     engine: {
       version,
       apiVersion: minor !== undefined ? `0.${minor}` : (major ?? version),
@@ -297,9 +365,11 @@ function list(value: string | undefined): string[] | undefined {
   return items.length > 0 ? items : undefined;
 }
 
+type Fetcher = Pick<Project, "engine" | "coldGet">;
+
 // Whatever the engine needs fetched before it can answer, such as Studio's keys
 // or archived runs. What one round fetches can show what the next needs.
-async function prefetch(project: Project, request: HttpRequest): Promise<void> {
+async function prefetch(project: Fetcher, request: HttpRequest): Promise<void> {
   const { engine } = project;
   for (let round = 0; round < 3; round++) {
     const needs = engine.prefetch(request);
@@ -308,7 +378,7 @@ async function prefetch(project: Project, request: HttpRequest): Promise<void> {
   }
 }
 
-async function fetchNeed(project: Project, need: Need): Promise<void> {
+async function fetchNeed(project: Fetcher, need: Need): Promise<void> {
   if (need.type === "cold") return project.coldGet(need.key);
   const { engine } = project;
   try {
@@ -328,19 +398,52 @@ export function start(config: ServerConfig): Promise<{ server: Server; stop(): v
     join(config.dataDir, "workers"),
   );
 
+  const engineConfig = (id: string): EngineConfig => ({
+    ...config.engine,
+    project: id,
+    serverHost: serverHost(config, id),
+  });
+
   function project(id: string): Project {
     let found = projects.get(id);
     if (!found) {
       const path = join(config.dataDir, "projects", id, "engine.sqlite");
-      found = new Project(
-        path,
-        { ...config.engine, project: id, serverHost: serverHost(config, id) },
-        config.data,
-        launchers,
-      );
+      found = new Project(path, engineConfig(id), config.data, launchers);
       projects.set(id, found);
     }
     return found;
+  }
+
+  // A project, if it's there already or the request may bring it into being.
+  // Making one costs a directory and a database, so it isn't done for a
+  // request that a project with nothing in it yet wouldn't let in: asked of an
+  // engine in memory, as only a super token, Studio's tokens, or no auth at
+  // all, can reach a project before it has tokens of its own. A worker can't
+  // have a session with it either.
+  async function reach(id: string, request: IncomingMessage, upgrade: boolean): Promise<Project | null> {
+    const found = projects.get(id);
+    if (found) return found;
+    const sql = new NodeSql(":memory:");
+    try {
+      const engine = new Engine(
+        {
+          sql,
+          now: () => Date.now(),
+          random: (bytes) => randomBytes(bytes),
+          connections: () => [],
+          dispatch: () => {},
+        },
+        engineConfig(id),
+      );
+      const probe = toRequest(request, "");
+      await prefetch({ engine, coldGet: async () => {} }, probe);
+      const admitted = upgrade
+        ? probe.path !== "/worker" && engine.upgrade(probe).ok
+        : engine.authorizedForData(bearer(request), request.headers.host);
+      return admitted ? project(id) : null;
+    } finally {
+      sql.close();
+    }
   }
 
   // Every project there already is, so that workers launched before a restart
@@ -348,7 +451,7 @@ export function start(config: ServerConfig): Promise<{ server: Server; stop(): v
   const projectsDir = join(config.dataDir, "projects");
   if (existsSync(projectsDir)) {
     for (const id of readdirSync(projectsDir)) {
-      if (existsSync(join(projectsDir, id, "engine.sqlite"))) project(id);
+      if (validProject(id) && existsSync(join(projectsDir, id, "engine.sqlite"))) project(id);
     }
   }
 
@@ -412,10 +515,14 @@ export function start(config: ServerConfig): Promise<{ server: Server; stop(): v
         return;
       }
       const url = new URL(request.url ?? "/", "http://localhost");
-      const target = project(resolved.project);
+      const target = await reach(resolved.project, request, false);
+      if (!target) {
+        unauthorized(response);
+        return;
+      }
       const { engine } = target;
       // The data plane: authorized by the engine, and stored outside it.
-      const token = /^Bearer (.+)$/.exec(request.headers.authorization ?? "")?.[1]?.trim() ?? null;
+      const token = bearer(request);
       if (url.pathname.startsWith("/blobs/")) {
         await prefetch(target, toRequest(request, ""));
         if (!engine.authorizedForData(token, request.headers.host)) {
@@ -425,9 +532,15 @@ export function start(config: ServerConfig): Promise<{ server: Server; stop(): v
         await blobs(blobStore, url.pathname.slice("/blobs/".length), request, response);
         return;
       }
-      const chunks: Buffer[] = [];
-      for await (const chunk of request) chunks.push(chunk as Buffer);
-      const engineRequest = toRequest(request, Buffer.concat(chunks).toString());
+      const body = await readBody(request);
+      if (body === null) {
+        // Left unread, so the connection can't be used again.
+        response
+          .writeHead(413, { "content-type": "application/json", connection: "close" })
+          .end(JSON.stringify({ error: "too_large" }));
+        return;
+      }
+      const engineRequest = toRequest(request, body);
       await prefetch(target, engineRequest);
       if (url.pathname === "/logs" || url.pathname === "/metrics") {
         const grant = engine.dataGrant(token, request.headers.host);
@@ -438,13 +551,16 @@ export function start(config: ServerConfig): Promise<{ server: Server; stop(): v
         target.data.handle(url.pathname === "/logs" ? "logs" : "metrics", engineRequest, grant, response);
         return;
       }
+      const before = new Set(target.puts);
       const reply = engine.http(engineRequest);
       // The engine authorizes rotating logs, and what it means now is
       // applying retention straight away.
       if (url.pathname === "/api/rotate_logs" && reply.status === 204) target.data.service.retain(true);
       // Whatever the request put in cold storage is there before it's answered,
       // so that a client sees the effect of, say, `rotate_epoch` straight away.
-      await Promise.all(target.puts);
+      // Not for long, though: a put that hangs only leaves its run hot.
+      const started = [...target.puts].filter((put) => !before.has(put));
+      await within(Promise.all(started), PUT_WAIT_MS);
       response.writeHead(reply.status, reply.headers).end(reply.body);
     })().catch((error: unknown) => {
       console.error(error);
@@ -463,7 +579,11 @@ export function start(config: ServerConfig): Promise<{ server: Server; stop(): v
       socket.end(`HTTP/1.1 ${resolved.status} Error\r\nconnection: close\r\n\r\n`);
       return;
   }
-  const target = project(resolved.project);
+  const target = await reach(resolved.project, request, true);
+  if (!target) {
+    socket.end("HTTP/1.1 401 Unauthorized\r\nconnection: close\r\n\r\n");
+    return;
+  }
   await prefetch(target, toRequest(request, ""));
   const upgrade = target.engine.upgrade(toRequest(request, ""));
   if (!upgrade.ok) {
@@ -487,7 +607,11 @@ export function start(config: ServerConfig): Promise<{ server: Server; stop(): v
     });
     ws.on("close", () => {
       target.sockets.delete(id);
-      target.engine.closed(id);
+      try {
+        target.engine.closed(id);
+      } catch (error) {
+        console.error(error);
+      }
     });
     target.engine.opened(id, upgrade.attachment);
   });
@@ -512,6 +636,51 @@ export function start(config: ServerConfig): Promise<{ server: Server; stop(): v
       });
     });
   });
+}
+
+// A project id as routing accepts one, which is what makes it safe to keep as a
+// directory name.
+const validProject = (id: string) =>
+  resolveProject({ project: id, publicHost: null }, undefined, undefined).ok;
+
+const bearer = (request: IncomingMessage) =>
+  /^Bearer (.+)$/.exec(request.headers.authorization ?? "")?.[1]?.trim() ?? null;
+
+// What a request may send, which is far more than any API request or batch of
+// logs needs. Blobs are streamed to the store, and don't count.
+const MAX_BODY_BYTES = 16 * 1024 * 1024;
+
+// The body, or null if it's over the limit, in which case it's left unread.
+function readBody(request: IncomingMessage): Promise<string | null> {
+  if (Number(request.headers["content-length"] ?? 0) > MAX_BODY_BYTES) {
+    return Promise.resolve(null);
+  }
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let size = 0;
+    const data = (chunk: Buffer) => {
+      size += chunk.length;
+      if (size > MAX_BODY_BYTES) {
+        request.off("data", data);
+        request.pause();
+        resolve(null);
+      } else {
+        chunks.push(chunk);
+      }
+    };
+    request.on("data", data);
+    request.on("end", () => resolve(Buffer.concat(chunks).toString()));
+    request.on("error", reject);
+  });
+}
+
+// How long a response waits for the cold storage puts its request started.
+const PUT_WAIT_MS = 10_000;
+
+async function within(promise: Promise<unknown>, ms: number): Promise<void> {
+  let timer: NodeJS.Timeout | undefined;
+  const timeout = new Promise<void>((resolve) => (timer = setTimeout(resolve, ms)));
+  await Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
 }
 
 // An allowed origin, or a pattern with a `*` standing for at least one

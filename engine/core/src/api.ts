@@ -10,6 +10,22 @@ import {
   validPath,
   versions,
 } from "./catalog.ts";
+import {
+  type Check,
+  array,
+  boolean,
+  cache,
+  checkFields,
+  concurrency,
+  defer,
+  indexes,
+  integer,
+  manifests,
+  retries,
+  streams,
+  string,
+  tags,
+} from "./fields.ts";
 import { sha256 } from "./hash.ts";
 import { IDEMPOTENCY_WINDOW_MS, startForced } from "./cold.ts";
 import { changeWorker, openSession } from "./fleet.ts";
@@ -77,6 +93,7 @@ const BLOB_KEY = /^[0-9a-f]{64}$/;
 
 const badRequest = (details: unknown) => failure(400, "bad_request", details);
 
+// The manifests have been checked, as every body is, against `FIELDS`.
 function registerManifests(state: State, body: Body): HttpResponse {
   const workspace = workspaceId(state, body["workspaceId"]);
   if (workspace === undefined) return failure(404, "not_found");
@@ -246,7 +263,8 @@ function parseAssetEntries(
   if (!Array.isArray(value) || value.length === 0 || value.length > MAX_ASSET_ENTRIES) {
     return { error: "invalid" };
   }
-  const entries: AssetEntries = {};
+  // A path can be anything, `__proto__` included, so they're collected in a map.
+  const entries = new Map<string, AssetEntries[string]>();
   for (const [index, entry] of value.entries()) {
     const { path, blobKey, size, metadata } = (entry ?? {}) as Stored;
     const valid =
@@ -257,10 +275,10 @@ function parseAssetEntries(
       (size as number) >= 0 &&
       (metadata == null || (typeof metadata === "object" && !Array.isArray(metadata)));
     if (!valid) return { error: { [index]: "invalid" } };
-    if (path in entries) return { error: "duplicate_path" };
-    entries[path] = [blobKey, size as number, metadata ?? {}];
+    if (entries.has(path)) return { error: "duplicate_path" };
+    entries.set(path, [blobKey, size as number, metadata ?? {}]);
   }
-  return { entries };
+  return { entries: Object.fromEntries(entries) };
 }
 
 function createAsset(state: State, body: Body): HttpResponse {
@@ -346,10 +364,23 @@ function publishToCatalog(state: State, body: Body): HttpResponse {
   return json(200, { version, created });
 }
 
-function cancelExecution(state: State, body: Body): HttpResponse {
+// An execution can be cancelled from a workspace that sees it, which is its own or
+// one that inherits from it, and by a grant that covers its own.
+function cancelExecution(state: State, body: Body, access: Access): HttpResponse {
   const workspace = workspaceId(state, body["workspaceId"]);
   const id = body["executionId"] as string;
-  if (workspace === undefined || !executionKey(state, id)) return failure(404, "not_found");
+  const key = workspace === undefined ? undefined : executionKey(state, id);
+  const owner =
+    key &&
+    state.sql.get<{ id: number; name: string }>(
+      `SELECT w.id, w.name FROM executions e JOIN workspaces w ON w.id = e.workspace_id
+       WHERE e.run_id = ? AND e.step = ? AND e.attempt = ?`,
+      key.runId,
+      key.step,
+      key.attempt,
+    );
+  if (!owner || !state.chain(workspace!).includes(owner.id)) return failure(404, "not_found");
+  if (!coversAny(access.workspaces, owner.name)) return failure(403, "forbidden");
   cancel(state, id, workspace);
   return json(200, {});
 }
@@ -413,9 +444,11 @@ function workspaceFor(
   state: State,
   body: Body,
 ): { id: number; name: string } | undefined {
+  const id = body["workspaceId"];
+  if (typeof id !== "string") return undefined;
   return state.sql.get<{ id: number; name: string }>(
     "SELECT id, name FROM workspaces WHERE external_id = ? AND state != 2",
-    (body["workspaceId"] as string) ?? "",
+    id,
   );
 }
 
@@ -544,6 +577,50 @@ const POOLS = new Set([
 ]);
 const INPUTS = new Set(["get_input", "respond_input", "dismiss_input"]);
 
+const WORKSPACE = { workspaceId: string() };
+const WORKER = { ...WORKSPACE, workerId: string() };
+
+// What each operation has to be sent, and may be, as far as their shapes go.
+// What's only checked against what's there, like names and paths, is left to the
+// operation.
+const FIELDS: { [operation: string]: [{ [field: string]: Check }, { [field: string]: Check }?] } = {
+  create_workspace: [{}, { baseId: string() }],
+  update_workspace: [WORKSPACE, { baseId: string() }],
+  pause_workspace: [WORKSPACE],
+  resume_workspace: [WORKSPACE],
+  archive_workspace: [WORKSPACE],
+  register_manifests: [{ ...WORKSPACE, manifests }],
+  archive_module: [{ ...WORKSPACE, moduleName: string() }],
+  create_asset: [WORKSPACE],
+  create_session: [WORKSPACE, { provides: tags, accepts: tags }],
+  stop_worker: [WORKER],
+  resume_worker: [WORKER],
+  submit_workflow: [
+    { ...WORKSPACE, module: string(), target: string(), arguments: array },
+    {
+      waitFor: indexes(),
+      cache,
+      defer,
+      delayMs: integer,
+      retries,
+      recurrent: boolean,
+      timeoutMs: integer,
+      requires: tags,
+      memo: indexes(true),
+      streams,
+      concurrency,
+      idempotencyKey: string(),
+      catalog: string(),
+    },
+  ],
+  rerun_step: [{ ...WORKSPACE, stepId: string() }, { catalog: string() }],
+  get_catalog: [WORKSPACE],
+  get_catalog_versions: [WORKSPACE],
+  publish_catalog: [WORKSPACE],
+  cancel_execution: [{ ...WORKSPACE, executionId: string() }],
+  ...Object.fromEntries([...POOLS].map((name) => [name, [WORKSPACE]])),
+};
+
 // Everything that names a workspace, by id or by an input of it, needs a grant
 // that covers it.
 export function operation(
@@ -554,6 +631,13 @@ export function operation(
   ifMatch: string | null = null,
 ): HttpResponse {
   if (ADMIN.has(name)) return adminOperation(state, name, body, access);
+  const [required, optional] = FIELDS[name] ?? [{}];
+  const errors = checkFields(body, required, optional);
+  if (errors) {
+    const flat = {};
+    for (const [field, error] of Object.entries(errors)) flatten(field, error, flat);
+    return badRequest(flat);
+  }
   const covered = (workspaceName: string) => coversAny(access.workspaces, workspaceName);
   if (name !== "update_workspace" && "workspaceId" in body) {
     const workspace = workspaceFor(state, body);
@@ -623,7 +707,7 @@ export function operation(
     case "publish_catalog":
       return publishToCatalog(state, body);
     case "cancel_execution":
-      return cancelExecution(state, body);
+      return cancelExecution(state, body, access);
     case "get_input":
       return getInput(state, body);
     case "respond_input":

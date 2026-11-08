@@ -23,6 +23,8 @@ export interface Access {
   type: "super" | "none" | "service" | "studio" | "session";
   workspaces: string[];
   principal: Principal | null;
+  // When the token stops working, in milliseconds, for a socket opened with it.
+  expiresAt?: number | null;
 }
 
 export const FULL_ACCESS: Access = { type: "none", workspaces: ["*"], principal: null };
@@ -105,8 +107,12 @@ function serviceAccess(state: State, token: string): Access | null {
   if (!match || !state.config.secret) return null;
   const [, random, signature] = match as unknown as [string, string, string];
   if (!equalBytes(utf8(signToken(state, random)), utf8(signature))) return null;
-  const row = state.sql.get<{ external_id: string; workspaces: string | null }>(
-    `SELECT external_id, workspaces FROM tokens
+  const row = state.sql.get<{
+    external_id: string;
+    workspaces: string | null;
+    expires_at: number | null;
+  }>(
+    `SELECT external_id, workspaces, expires_at FROM tokens
      WHERE token_hash = ? AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > ?)`,
     sha256(random),
     Math.floor(state.now() / 1000),
@@ -116,6 +122,7 @@ function serviceAccess(state: State, token: string): Access | null {
     type: "service",
     workspaces: normalise(row.workspaces ? (JSON.parse(row.workspaces) as Json) : null),
     principal: { type: "token", externalId: row.external_id },
+    expiresAt: row.expires_at === null ? null : row.expires_at * 1000,
   };
 }
 
@@ -262,6 +269,7 @@ function studioAccess(state: State, token: string, host: string | undefined): Ac
     type: "studio",
     workspaces: normalise(claims["workspaces"]),
     principal: { type: "user", externalId: claims["sub"] },
+    expiresAt: typeof claims["exp"] === "number" ? claims["exp"] * 1000 : null,
   };
 }
 

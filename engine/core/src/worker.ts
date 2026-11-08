@@ -154,7 +154,9 @@ export function workerMessage(state: State, session: Session, message: WorkerMes
       return;
     }
     case "session_draining":
+      if (session.draining) return;
       session.draining = true;
+      state.sql.run("UPDATE sessions SET draining_at = ? WHERE id = ?", state.now(), session.id);
       return;
     case "started":
       return;
@@ -162,6 +164,7 @@ export function workerMessage(state: State, session: Session, message: WorkerMes
       const reported = params[0] as Record<string, number>;
       for (const id of Object.keys(reported)) {
         if (session.running.has(id)) session.running.set(id, true);
+        else if (finishedOn(state, session, id)) state.command(conn, "abort", [id]);
       }
       for (const [id, seen] of [...session.running]) {
         if (seen && !(id in reported)) complete(state, id, { type: "abandoned" });
@@ -365,6 +368,21 @@ function catalogGet(state: State, session: Session, message: WorkerMessage): voi
   );
   if (found === "invisible") return fail("invisible");
   state.send(session.conn!, [2, message.id!, found as Json]);
+}
+
+// One the worker's still running that's finished, though nothing here says so:
+// memory only keeps what's unfinished, so one that was cancelled while the
+// worker had it can be forgotten. It's told again to stop.
+function finishedOn(state: State, session: Session, id: string): boolean {
+  const key = executionKey(state, id);
+  if (!key) return false;
+  const row = state.sql.get<{ session_id: number | null; completed_at: number | null }>(
+    "SELECT session_id, completed_at FROM executions WHERE run_id = ? AND step = ? AND attempt = ?",
+    key.runId,
+    key.step,
+    key.attempt,
+  );
+  return row?.session_id === session.id && row.completed_at !== null;
 }
 
 function ownedByRow(state: State, session: Session, id: string): boolean {

@@ -19,6 +19,7 @@ import { tokensTopic } from "./tokens.ts";
 import type { Json, TopicSource } from "./topics.ts";
 import type { Stored } from "./values.ts";
 import { normaliseRetries } from "./worker.ts";
+import { runWorkspace } from "./workspaces.ts";
 
 // Whether a grant reaches a workspace, by its external id. One that doesn't exist
 // is left for the topic to say so.
@@ -103,10 +104,27 @@ export function route(
   const runs = /^workspaces\/([^/]+)\/runs\/([^/]+)(?:\/(steps)|\/executions\/([^/]+)(?:\/groups\/([^/]+))?)?$/.exec(path);
   if (!runs) return null;
   const [, workspace, run, steps, execution, group] = runs as unknown as (string | undefined)[];
+  const visible = runVisible(state, scopes, workspace!, run!);
+  if (visible !== true) return visible;
   if (steps) return stepsSource(state, workspace!, run!);
   if (group !== undefined) return groupSource(state, workspace!, run!, execution!, group);
   if (execution !== undefined) return executionSource(state, workspace!, run!, execution);
   return runSource(state, workspace!, run!);
+}
+
+// A run is seen from the workspace it belongs to, or one that inherits from it,
+// as a re-run in a derived workspace sees its base's run. The grant has to cover
+// the run's workspace as well as the one it's seen from.
+function runVisible(
+  state: State,
+  scopes: string[],
+  workspace: string,
+  run: string,
+): true | null | "forbidden" {
+  const from = liveWorkspace(state, workspace);
+  const owner = runWorkspace(state, run);
+  if (from === undefined || !owner || !state.chain(from).includes(owner.id)) return null;
+  return coversAny(scopes, owner.name) ? true : "forbidden";
 }
 
 // Every unfinished execution in the workspace, and what's holding back any that
@@ -183,10 +201,13 @@ function queueValue(state: State, workspace: string): Json | undefined {
 function assetValue(state: State, id: string): Json | undefined {
   const asset = getAsset(state, id);
   if (!asset) return undefined;
-  const entries: { [path: string]: Json } = {};
-  for (const [path, [blobKey, size, metadata]] of Object.entries(asset.entries)) {
-    entries[path] = { blobKey, size, metadata };
-  }
+  // Built from entries, since a path can be `__proto__`.
+  const entries = Object.fromEntries(
+    Object.entries(asset.entries).map(([path, [blobKey, size, metadata]]) => [
+      path,
+      { blobKey, size, metadata },
+    ]),
+  );
   return { name: asset.name, entries };
 }
 

@@ -15,14 +15,17 @@ import (
 )
 
 // A release as the server would be published: gzipped, with a checksum file.
-func serveRelease(t *testing.T, content []byte, checksum func(gz []byte) string) {
+// It returns how many requests it's had.
+func serveRelease(t *testing.T, content []byte, checksum func(gz []byte) string) *int {
 	t.Helper()
+	requests := 0
 	var gz bytes.Buffer
 	w := gzip.NewWriter(&gz)
 	w.Write(content)
 	w.Close()
 	name := fmt.Sprintf("/coflux-server-%s-%s.gz", runtime.GOOS, runtime.GOARCH)
 	server := httptest.NewServer(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		requests++
 		switch r.URL.Path {
 		case name:
 			rw.Write(gz.Bytes())
@@ -34,6 +37,10 @@ func serveRelease(t *testing.T, content []byte, checksum func(gz []byte) string)
 	}))
 	t.Cleanup(server.Close)
 	t.Setenv("COFLUX_SERVER_DOWNLOAD_URL", server.URL)
+	return &requests
+}
+
+func useCache(t *testing.T) {
 	t.Setenv("XDG_CACHE_HOME", t.TempDir())
 	t.Setenv("HOME", t.TempDir())
 }
@@ -44,7 +51,8 @@ func sha256Hex(data []byte) string {
 }
 
 func TestServerBinaryDownloadsAndCaches(t *testing.T) {
-	serveRelease(t, []byte("#!/bin/sh\n"), sha256Hex)
+	useCache(t)
+	requests := serveRelease(t, []byte("#!/bin/sh\n"), sha256Hex)
 
 	path, err := serverBinary("1.2.3")
 	if err != nil {
@@ -59,14 +67,36 @@ func TestServerBinaryDownloadsAndCaches(t *testing.T) {
 	}
 
 	// The second time it's already there, so nothing is fetched.
-	t.Setenv("COFLUX_SERVER_DOWNLOAD_URL", "http://127.0.0.1:1")
+	fetched := *requests
 	again, err := serverBinary("1.2.3")
-	if err != nil || again != path {
-		t.Fatalf("got %q, %v", again, err)
+	if err != nil || again != path || *requests != fetched {
+		t.Fatalf("got %q, %v, after %d requests", again, err, *requests-fetched)
+	}
+}
+
+func TestServerBinaryFromElsewhereIsKeptApart(t *testing.T) {
+	useCache(t)
+	serveRelease(t, []byte("first"), sha256Hex)
+	first, err := serverBinary("1.2.3")
+	if err != nil {
+		t.Fatal(err)
+	}
+	serveRelease(t, []byte("second"), sha256Hex)
+	second, err := serverBinary("1.2.3")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if content, _ := os.ReadFile(second); string(content) != "second" || first == second {
+		t.Fatalf("reused %q for another source", content)
+	}
+	cache, _ := os.UserCacheDir()
+	if _, err := os.Stat(filepath.Join(cache, "coflux", "server", "1.2.3")); err == nil {
+		t.Error("put where the release would be")
 	}
 }
 
 func TestServerBinaryRefusesABadChecksum(t *testing.T) {
+	useCache(t)
 	serveRelease(t, []byte("#!/bin/sh\n"), func([]byte) string {
 		return sha256Hex([]byte("something else"))
 	})
@@ -74,8 +104,8 @@ func TestServerBinaryRefusesABadChecksum(t *testing.T) {
 	if _, err := serverBinary("1.2.3"); err == nil {
 		t.Fatal("expected a checksum mismatch")
 	}
-	cache, _ := os.UserCacheDir()
-	entries, _ := os.ReadDir(filepath.Join(cache, "coflux", "server", "1.2.3"))
+	_, path, _ := serverSource("1.2.3")
+	entries, _ := os.ReadDir(filepath.Dir(path))
 	if len(entries) != 0 {
 		t.Errorf("left behind: %v", entries)
 	}

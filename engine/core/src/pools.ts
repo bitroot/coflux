@@ -590,7 +590,7 @@ export function replacePools(
     };
   }
   for (const row of rows) {
-    if (row.name in pools) continue;
+    if (Object.hasOwn(pools, row.name)) continue;
     state.sql.run("DELETE FROM pools WHERE workspace_id = ? AND name = ?", workspace.id, row.name);
     touchPool(state, workspace.id, row.name);
   }

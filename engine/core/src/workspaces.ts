@@ -29,11 +29,24 @@ export function loadWorkspaces(state: State): void {
 
 // Archived workspaces don't exist as far as anything asking by id is concerned.
 export function liveWorkspaceId(state: State, external: Json | undefined): number | undefined {
+  if (typeof external !== "string") return undefined;
   return state.sql.get<{ id: number }>(
     "SELECT id FROM workspaces WHERE external_id = ? AND state != ?",
-    (external as string) ?? "",
+    external,
     WORKSPACE_ARCHIVED,
   )?.id;
+}
+
+// The workspace a run was started in, which is what it belongs to.
+export function runWorkspace(
+  state: State,
+  run: string,
+): { id: number; name: string } | undefined {
+  return state.sql.get<{ id: number; name: string }>(
+    `SELECT w.id, w.name FROM runs r JOIN workspaces w ON w.id = r.workspace_id
+     WHERE r.external_id = ?`,
+    run,
+  );
 }
 
 function checkName(state: State, name: Json | undefined, errors: Errors): void {

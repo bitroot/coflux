@@ -69,6 +69,22 @@ export class FsBlobStore implements BlobStore<Readable> {
   }
 }
 
+// How much a stream may have waiting to be sent before it's dropped.
+const STREAM_BUFFER_BYTES = 8 * 1024 * 1024;
+
+// Once a response can take more, or has closed.
+function drained(response: ServerResponse): Promise<void> {
+  return new Promise((resolve) => {
+    const done = () => {
+      response.off("drain", done);
+      response.off("close", done);
+      resolve();
+    };
+    response.on("drain", done);
+    response.on("close", done);
+  });
+}
+
 // A project's logs and metrics, and the responses streaming them.
 export class ProjectData {
   readonly hub = new Hub();
@@ -88,12 +104,39 @@ export class ProjectData {
       return;
     }
     response.writeHead(200, reply.headers);
-    for (const frame of reply.frames) response.write(frame);
-    const unsubscribe = this.hub.subscribe(reply.subscription, (frame) => response.write(frame));
+    // What arrives while the history is being sent waits behind it. Subscribed
+    // straight away, as the history stops at what was there when it was asked
+    // for.
+    let held: string[] | null = [];
+    let heldBytes = 0;
+    const unsubscribe = this.hub.subscribe(reply.subscription, (frame) => {
+      // A client that can't keep up isn't kept waiting on for ever.
+      if (heldBytes + response.writableLength > STREAM_BUFFER_BYTES) {
+        response.destroy();
+      } else if (held) {
+        held.push(frame);
+        heldBytes += frame.length;
+      } else {
+        response.write(frame);
+      }
+    });
     this.streams.add(response);
     response.on("close", () => {
       unsubscribe();
       this.streams.delete(response);
+    });
+    void (async () => {
+      // A page at a time, each read once the last has gone.
+      for (const frame of reply.frames) {
+        if (response.destroyed) return;
+        if (!response.write(frame)) await drained(response);
+      }
+      for (const frame of held) response.write(frame);
+      held = null;
+      heldBytes = 0;
+    })().catch((error: unknown) => {
+      console.error(error);
+      response.destroy();
     });
   }
 

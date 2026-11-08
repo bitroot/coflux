@@ -103,6 +103,12 @@ function demux(data: Buffer): string {
   return Buffer.concat(parts).toString("utf8");
 }
 
+// Best effort: one that's left over is only clutter. Forced, as a launch that
+// failed partway may have left it running.
+async function remove(target: Target, container: string): Promise<void> {
+  await docker(target, "DELETE", `/containers/${container}?force=true`).catch(() => null);
+}
+
 const CREATE_ERRORS: { [status: number]: string } = {
   400: "launch_bad_parameter",
   404: "launch_image_not_found",
@@ -119,6 +125,7 @@ export class DockerLauncher implements WorkerLauncher {
     const dockerHost = typeof launcher["dockerHost"] === "string" ? launcher["dockerHost"] : null;
     const target = parseDockerHost(dockerHost);
     if (!target) return { ok: false, error: "launch_bad_parameter", detail: `invalid dockerHost: ${dockerHost}` };
+    let container: string | null = null;
     try {
       const created = await docker(target, "POST", "/containers/create", {
         Image: launcher["image"],
@@ -129,14 +136,17 @@ export class DockerLauncher implements WorkerLauncher {
       if (created.status !== 201) {
         return { ok: false, error: CREATE_ERRORS[created.status] ?? `launch_status:${created.status}` };
       }
-      const container = json(created)["Id"] as string;
+      container = json(created)["Id"] as string;
       const started = await docker(target, "POST", `/containers/${container}/start`);
       if (started.status !== 204) {
+        await remove(target, container);
         return { ok: false, error: START_ERRORS[started.status] ?? `launch_status:${started.status}` };
       }
       const data: ContainerData = { container, dockerHost };
       return { ok: true, data };
     } catch {
+      // Nothing will look for it again, so it would only be left behind.
+      if (container !== null) await remove(target, container);
       return { ok: false, error: "launch_request_failed" };
     }
   }
@@ -157,7 +167,10 @@ export class DockerLauncher implements WorkerLauncher {
           : state["ExitCode"] !== 0
             ? `exit_code:${state["ExitCode"]}`
             : null;
-      return { status: "exited", error, logs: error ? await this.logs(target, container) : null };
+      const logs = error ? await this.logs(target, container) : null;
+      // Its logs are all that was wanted from it.
+      await remove(target, container);
+      return { status: "exited", error, logs };
     } catch {
       return { status: "failed", reason: "request_failed" };
     }
@@ -187,7 +200,7 @@ export class DockerLauncher implements WorkerLauncher {
       if (stopped.status !== 204 && stopped.status !== 304) {
         return { ok: false, error: `unexpected_status:${stopped.status}` };
       }
-      await docker(target, "DELETE", `/containers/${container}`).catch(() => null);
+      await remove(target, container);
       return { ok: true };
     } catch {
       return { ok: false, error: "request_failed" };

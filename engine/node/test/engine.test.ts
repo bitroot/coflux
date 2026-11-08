@@ -156,6 +156,21 @@ class Harness {
     return sessionId;
   }
 
+  // A worker connecting again to the session it had, on a new socket.
+  reconnect(conn: string, workspace: string, sessionId: string): void {
+    const token = Buffer.from(sessionId).toString("base64url");
+    const upgrade = this.engine.upgrade({
+      method: "GET",
+      path: "/worker",
+      query: { workspaceId: workspace },
+      headers: { "sec-websocket-protocol": `session.${token}, v1` },
+      body: "",
+    });
+    assert.ok(upgrade.ok);
+    this.sockets.set(conn, upgrade.attachment);
+    this.engine.opened(conn, upgrade.attachment);
+  }
+
   message(conn: string, request: string, params: unknown[]): void {
     this.engine.message(conn, JSON.stringify({ request, params }));
   }
@@ -455,15 +470,12 @@ test("a failed operation sends nothing and leaves nothing behind", () => {
   const { harness, workspace } = setup();
   harness.worker("a", workspace);
   const before = harness.sent.length;
-  assert.throws(() =>
-    harness.post("submit_workflow", {
-      workspaceId: workspace,
-      module: "test",
-      target: "ok",
-      arguments: [],
-      cache: { params: "not a list" },
-    }),
+  // Failing part way through, once the run is written.
+  harness.sql.run(
+    "CREATE TRIGGER fail BEFORE INSERT ON steps BEGIN SELECT RAISE(ABORT, 'failed'); END",
   );
+  assert.throws(() => harness.submit(workspace));
+  harness.sql.run("DROP TRIGGER fail");
   assert.equal(harness.sent.length, before);
   const { count } = harness.sql.get<{ count: number }>("SELECT count(*) AS count FROM runs")!;
   assert.equal(count, 0);
@@ -2505,7 +2517,12 @@ test("search finds registered workflows and targets that have run, best first", 
   const { harness, workspace } = setup();
   harness.post("register_manifests", {
     workspaceId: workspace,
-    manifests: { "examples.catalog": { train_churn_model: {}, churn_report: {} } },
+    manifests: {
+      "examples.catalog": {
+        train_churn_model: { parameters: [], waitFor: [], delayMs: 0 },
+        churn_report: { parameters: [], waitFor: [], delayMs: 0 },
+      },
+    },
   });
 
   const churn = searchFor(harness, workspace, "churn");
@@ -2537,4 +2554,503 @@ test("a search result carries its target's latest execution", () => {
   harness.post("rerun_step", { workspaceId: workspace, stepId: `${runId}:1` });
   match = searchFor(harness, workspace, "ok")[0];
   assert.equal(match.run.attempt, 2);
+});
+
+// What an execution leaves behind when it ends
+
+const attempts = (harness: Harness, execution: string) => {
+  const [run, step] = execution.split(":");
+  return harness.sql.get<{ count: number }>(
+    `SELECT count(*) AS count FROM executions e JOIN runs r ON r.id = e.run_id
+     WHERE r.external_id = ? AND e.step = ?`,
+    run!,
+    Number(step),
+  )!.count;
+};
+
+test("a call parked by an execution goes when it ends, and its suspense can't start another attempt", () => {
+  const { harness, workspace } = setup();
+  const { parent, child } = harness.family(workspace);
+  harness.call("a", 2, "select", [[handle(child)], parent, 5_000, true, false]);
+  harness.message("a", "notify_terminated", [[parent]]);
+  const { count } = harness.sql.get<{ count: number }>(
+    "SELECT count(*) AS count FROM parked_calls",
+  )!;
+  assert.equal(count, 0);
+  harness.advance(5_000, { hibernating: true });
+  assert.equal(attempts(harness, parent), 1);
+});
+
+test("a suspend from an execution that's already finished starts nothing", () => {
+  const { harness, workspace } = setup();
+  harness.worker("a", workspace);
+  const { executionId } = harness.submit(workspace);
+  harness.post("cancel_execution", { workspaceId: workspace, executionId });
+  harness.message("a", "suspend", [executionId, null]);
+  assert.equal(attempts(harness, executionId), 1);
+});
+
+// Commands to a worker that isn't connected
+
+test("a cancel made while its worker is away is delivered when it reconnects", () => {
+  const { harness, workspace } = setup();
+  const sessionId = harness.worker("a", workspace);
+  const { executionId } = harness.submit(workspace);
+  harness.disconnect("a");
+  harness.post("cancel_execution", { workspaceId: workspace, executionId });
+  harness.reconnect("b", workspace, sessionId);
+  assert.deepEqual(
+    sentTo(harness, "b", "abort").map((s) => s.frame[1].params),
+    [[executionId]],
+  );
+
+  // Memory keeps only what's unfinished, so after losing it the worker isn't
+  // told it has the execution at all, which it takes as being told to stop.
+  harness.disconnect("b");
+  harness.restart();
+  harness.reconnect("c", workspace, sessionId);
+  assert.deepEqual(harness.sent.at(-1)!.frame, [0, sessionId.split(".")[0], []]);
+});
+
+test("a finished execution a worker still reports is aborted, though memory was lost", () => {
+  const { harness, workspace } = setup();
+  harness.worker("a", workspace);
+  const { executionId } = harness.submit(workspace);
+  harness.post("cancel_execution", { workspaceId: workspace, executionId });
+  assert.equal(sentTo(harness, "a", "abort").length, 1);
+
+  harness.restart();
+  harness.message("a", "record_heartbeats", [{ [executionId]: 2 }]);
+  assert.deepEqual(
+    sentTo(harness, "a", "abort").map((s) => s.frame[1].params),
+    [[executionId], [executionId]],
+  );
+});
+
+test("a producer's credit and timer pause held back while it was away are sent when it reconnects", () => {
+  const { harness, workspace } = setup();
+  const sessionId = harness.worker("a", workspace, ["producer"]);
+  harness.worker("b", workspace, ["consumer"]);
+  const producer = harness.submit(workspace, "producer").executionId as string;
+  const consumer = harness.submit(workspace, "consumer").executionId as string;
+  harness.call("a", 1, "stream_register", [producer, 0, 0]);
+  const stream = harness.reply("a", 1)[2].id as string;
+  harness.disconnect("a");
+  harness.message("b", "stream_subscribe", [1, consumer, stream, 0, null, 16]);
+  harness.message("b", "suspend", [consumer, null, { stream_id: stream, sequence: 0 }]);
+  assert.deepEqual(commands(harness, "stream_demand"), []);
+
+  harness.reconnect("c", workspace, sessionId);
+  const params = (command: string) => sentTo(harness, "c", command).map((s) => s.frame[1].params);
+  assert.deepEqual(params("stream_demand"), [[producer, 0, 1]]);
+  assert.deepEqual(params("stream_timer_pause").at(-1), [producer, 0, true]);
+});
+
+// Running work after losing memory
+
+test("after losing memory, a heartbeat that leaves out an execution abandons it, unless it's only just been sent", () => {
+  const { harness, workspace } = setup();
+  harness.worker("a", workspace);
+  const old = harness.submit(workspace);
+  harness.message("a", "record_heartbeats", [{ [old.executionId]: 1 }]);
+  harness.now += 15_000;
+  const fresh = harness.submit(workspace);
+  harness.restart();
+  harness.message("a", "record_heartbeats", [{}]);
+  assert.equal(harness.run(workspace, old.runId).result.type, "abandoned");
+  assert.equal(harness.run(workspace, fresh.runId).result, null, "the worker may not have it yet");
+});
+
+// Pools
+
+test("a deleted pool's worker is still polled and stopped through the launcher it was launched with", () => {
+  const { harness, workspace } = fleet();
+  harness.submit(workspace);
+  const [launch] = calls(harness, "launch");
+  harness.engine.launched(launch.worker, { ok: true, data: { pid: 1 } });
+  calls(harness, "poll");
+  harness.post("update_pool", { workspaceId: workspace, poolName: "p", pool: null });
+  harness.restart();
+  harness.advance(0);
+  const polls = calls(harness, "poll");
+  assert.equal(polls.length, 1);
+  assert.equal(polls[0].launcher.directory, "/tmp");
+  harness.advance(600_000, { hibernating: true });
+  const worker = harness.sql.get<{ error: string | null }>("SELECT error FROM workers")!;
+  assert.equal(worker.error, null);
+  const stops = calls(harness, "stop");
+  assert.ok(stops.length > 0, "a worker that never connected is stopped");
+  assert.equal(stops[0].launcher.directory, "/tmp");
+});
+
+// Timers
+
+test("a wake that fails still sets the timer again", () => {
+  const { harness, workspace } = setup();
+  harness.worker("a", workspace);
+  harness.submit(workspace);
+  harness.disconnect("a");
+  const deadline = harness.wakeAt!;
+  const run = harness.sql.run.bind(harness.sql);
+  harness.sql.run = (sql, ...params) => {
+    if (sql.includes("expired_at = ?")) throw new Error("disk full");
+    return run(sql, ...params);
+  };
+  harness.now = deadline;
+  harness.wakeAt = null;
+  assert.throws(() => harness.engine.wake(), /disk full/);
+  // Held back, rather than set for a time that's already due, and longer each time.
+  assert.equal(harness.wakeAt, deadline + 1000);
+  harness.now = deadline + 1000;
+  assert.throws(() => harness.engine.wake(), /disk full/);
+  assert.equal(harness.wakeAt, deadline + 3000);
+
+  harness.sql.run = run;
+  harness.now = deadline + 3000;
+  harness.engine.wake();
+  assert.equal(
+    harness.sql.get<{ n: number }>("SELECT COUNT(*) AS n FROM sessions WHERE expired_at IS NULL")!.n,
+    0,
+  );
+});
+
+// Draining
+
+test("a draining worker is given nothing more, after losing memory or reconnecting", () => {
+  const { harness, workspace } = setup();
+  const sessionId = harness.worker("a", workspace);
+  harness.message("a", "session_draining", []);
+  harness.restart();
+  harness.submit(workspace);
+  assert.deepEqual(harness.executes("a"), []);
+  harness.disconnect("a");
+  harness.reconnect("b", workspace, sessionId);
+  harness.submit(workspace);
+  assert.deepEqual(harness.executes("b"), []);
+});
+
+// Streams
+
+test("a closed stream's producer isn't remembered", () => {
+  const { harness, workspace } = setup();
+  const { producer, consumer, stream } = streaming(harness, workspace);
+  harness.message("a", "stream_close", [producer, 0, null]);
+  harness.message("a", "stream_subscribe", [1, consumer, stream, 0, null, 16]);
+  harness.message("a", "stream_ack", [consumer, 1, 0, -1]);
+  const producers = (harness.engine as any).state.producers as Map<string, unknown>;
+  assert.equal(producers.has(stream), false);
+});
+
+// Requests that are malformed, or reach past what they're allowed
+
+// A request's status and body, for a body given as it's sent.
+function request(harness: Harness, name: string, body: string) {
+  const reply = harness.http({ method: "POST", path: `/api/${name}`, query: {}, headers: {}, body });
+  return { status: reply.status, body: reply.body ? JSON.parse(reply.body) : null };
+}
+
+const WORKFLOW = { parameters: [], waitFor: [], delayMs: 0 };
+
+test("a manifest is checked before it's kept, and a topic that fails doesn't fail the operation", () => {
+  const { harness, workspace } = setup();
+  const register = (manifests: unknown) =>
+    request(harness, "register_manifests", JSON.stringify({ workspaceId: workspace, manifests }));
+  for (const manifests of [
+    undefined,
+    null,
+    [],
+    { test: null },
+    { test: { ok: null } },
+    { test: { ok: { ...WORKFLOW, parameters: "x" } } },
+    { test: { ok: { ...WORKFLOW, parameters: [{}] } } },
+    { test: { ok: { ...WORKFLOW, delayMs: "5" } } },
+    { test: { ok: { ...WORKFLOW, waitFor: ["a"] } } },
+    { test: { ok: { ...WORKFLOW, cache: { params: "x" } } } },
+    { test: { ok: { ...WORKFLOW, requires: { gpu: [{}] } } } },
+    { "not a module": { ok: WORKFLOW } },
+    { test: { "not-a-target": WORKFLOW } },
+  ]) {
+    assert.equal(register(manifests).status, 400, JSON.stringify(manifests));
+  }
+  assert.equal(register({ test: { ok: WORKFLOW } }).status, 204);
+
+  // One that's somehow unreadable is contained to the topics that show it.
+  harness.worker("a", workspace);
+  const modules = harness.subscribe("t", 1, `workspaces/${workspace}/modules`);
+  assert.ok(modules().test);
+  harness.sql.run("UPDATE manifests SET targets = 'null'");
+  const { executionId } = harness.submit(workspace);
+  assert.ok(executionId);
+  assert.deepEqual(harness.executes("a"), [executionId]);
+  assert.ok(harness.sent.some((s) => s.conn === "t" && s.frame[0] === 0 && s.frame[1] === 1));
+  harness.finish("a", executionId);
+  assert.ok(harness.submit(workspace).executionId);
+});
+
+test("a run's topics are only reached through its workspace, or one that inherits from it", () => {
+  const { harness, post, staging, production } = secured();
+  const dev = post("create_workspace", { name: "dev", baseId: production }).id as string;
+  const { runId, executionId } = post("submit_workflow", {
+    workspaceId: production,
+    module: "test",
+    target: "ok",
+    arguments: [],
+  });
+  const paths = (workspace: string) => [
+    `workspaces/${workspace}/runs/${runId}`,
+    `workspaces/${workspace}/runs/${runId}/steps`,
+    `workspaces/${workspace}/runs/${runId}/executions/${executionId}`,
+    `workspaces/${workspace}/runs/${runId}/executions/${executionId}/groups/1`,
+  ];
+  const get = (token: string, path: string) => as(harness, token, "GET", `/topics/${path}`).status;
+  for (const path of paths(dev).slice(0, 3)) assert.equal(get("super-token", path), 200, path);
+  for (const path of paths(staging)) assert.equal(get("super-token", path), 404, path);
+
+  // A grant has to cover where the run is, as well as where it's seen from.
+  const { token: forStaging } = post("create_token", { workspaces: ["staging"] });
+  const { token: forDev } = post("create_token", { workspaces: ["dev"] });
+  for (const path of paths(staging)) assert.equal(get(forStaging, path), 404, path);
+  for (const path of paths(dev)) assert.equal(get(forDev, path), 403, path);
+
+  topicSocket(harness, "t", forDev);
+  harness.engine.message("t", JSON.stringify([2, 1, paths(dev)[0]]));
+  assert.deepEqual(harness.sent.filter((s) => s.conn === "t").map((s) => s.frame), [
+    [0, 1, "forbidden"],
+  ]);
+});
+
+test("an execution is only cancelled through a workspace that can see it, by a grant that covers it", () => {
+  const { harness, post, staging, production } = secured();
+  const dev = post("create_workspace", { name: "dev", baseId: production }).id as string;
+  const { executionId } = post("submit_workflow", {
+    workspaceId: production,
+    module: "test",
+    target: "ok",
+    arguments: [],
+  });
+  const cancel = (token: string, workspaceId: string) =>
+    as(harness, token, "POST", "/api/cancel_execution", { workspaceId, executionId }).status;
+  const queued = () =>
+    Object.keys(as(harness, "super-token", "GET", `/topics/workspaces/${production}/queue`).body);
+  const { token: forDev } = post("create_token", { workspaces: ["dev"] });
+  assert.equal(cancel("super-token", staging), 404);
+  assert.equal(cancel(forDev, dev), 403);
+  assert.deepEqual(queued(), [executionId]);
+  assert.equal(cancel("super-token", dev), 200);
+  assert.deepEqual(queued(), []);
+});
+
+test("a request that's malformed is refused as such, not failed", () => {
+  const { harness, workspace } = setup();
+  harness.worker("a", workspace);
+  const { stepId, executionId } = harness.submit(workspace);
+  const status = (name: string, body: unknown) =>
+    request(harness, name, typeof body === "string" ? body : JSON.stringify(body)).status;
+  const run = { workspaceId: workspace, module: "test", target: "ok", arguments: [] };
+  const cases: [string, unknown][] = [
+    ["submit_workflow", "{"],
+    ["submit_workflow", "null"],
+    ["submit_workflow", "[]"],
+    ["submit_workflow", { ...run, arguments: undefined }],
+    ["submit_workflow", { ...run, arguments: {} }],
+    ["submit_workflow", { ...run, workspaceId: [workspace] }],
+    ["submit_workflow", { ...run, module: 1 }],
+    ["submit_workflow", { ...run, retries: 3 }],
+    ["submit_workflow", { ...run, requires: [] }],
+    ["submit_workflow", { ...run, memo: "x" }],
+    ["submit_workflow", { ...run, idempotencyKey: 1 }],
+    ["rerun_step", { workspaceId: workspace }],
+    ["rerun_step", { workspaceId: workspace, stepId: 1 }],
+    ["cancel_execution", { workspaceId: workspace, executionId: [executionId] }],
+    ["cancel_execution", { workspaceId: workspace }],
+    ["register_manifests", { workspaceId: workspace }],
+    ["archive_module", { workspaceId: workspace }],
+    ["create_session", { workspaceId: { id: workspace } }],
+    ["stop_worker", { workspaceId: workspace, workerId: 1 }],
+    ["pause_workspace", { workspaceId: 1 }],
+    ["get_catalog", { workspaceId: [] }],
+    ["create_workspace", { name: "x", baseId: [workspace] }],
+  ];
+  for (const [name, body] of cases) {
+    assert.equal(status(name, body), 400, `${name} ${JSON.stringify(body)}`);
+  }
+  // Nor is a topic socket's frame.
+  harness.subscribe("t", 1, "workspaces");
+  for (const frame of ["{", "null", "[2, null, null]", '[2, 2, {"a": 1}]']) {
+    harness.engine.message("t", frame);
+  }
+  // Nothing was lost along the way.
+  assert.deepEqual(harness.closes, []);
+  assert.equal(harness.post("rerun_step", { workspaceId: workspace, stepId }).attempt, 2);
+});
+
+test("a delay, timeout or dependency that isn't a number is refused", () => {
+  const { harness, workspace } = setup();
+  harness.worker("a", workspace);
+  const submit = (options: object) =>
+    request(
+      harness,
+      "submit_workflow",
+      JSON.stringify({ workspaceId: workspace, module: "test", target: "ok", arguments: [], ...options }),
+    );
+  for (const options of [
+    { delayMs: "5" },
+    { delayMs: 1.5 },
+    { timeoutMs: "x" },
+    { waitFor: "x" },
+    { waitFor: ["0"] },
+  ]) {
+    assert.equal(submit(options).status, 400, JSON.stringify(options));
+  }
+  const { count } = harness.sql.get<{ count: number }>("SELECT count(*) AS count FROM runs")!;
+  assert.equal(count, 0);
+  const { body } = submit({ delayMs: 5, timeoutMs: 1000, waitFor: [] });
+  harness.advance(5);
+  assert.deepEqual(harness.executes("a"), [body.executionId]);
+});
+
+test("a schema that would recurse forever, or can't be compiled, or backtracks badly, is refused", () => {
+  const { harness, workspace } = setup();
+  harness.worker("a", workspace);
+  const root = harness.submit(workspace).executionId as string;
+  const ask = (id: number, schema: unknown, initial: unknown = null) => {
+    harness.call("a", id, "submit_input", [
+      root, "?", {}, JSON.stringify(schema), null, null, null, initial, null,
+    ]);
+    return harness.sent.find((s) => s.conn === "a" && s.frame[1] === id && s.frame[0] !== 1)!
+      .frame;
+  };
+  assert.equal(ask(1, { $ref: "#" }, {})[0], 3);
+  assert.equal(ask(2, { anyOf: [{ $ref: "#" }, { $ref: "#/anyOf/0" }] }, 1)[0], 3);
+  assert.equal(ask(3, { patternProperties: { "(": {} } })[0], 3);
+  assert.equal(ask(4, { type: "string", pattern: "^(a+)+$" })[0], 3);
+  assert.equal(ask(5, { patternProperties: { "^(a|aa)*$": {} } })[0], 3);
+  assert.equal(ask(6, { type: "string", pattern: "(.)\\1" })[0], 3);
+  // Nested deeply through references, it runs out of budget rather than stack.
+  const n = { type: "array", items: { anyOf: [{ $ref: "#/$defs/n" }, { $ref: "#/$defs/n" }] } };
+  let value: unknown = "x";
+  for (let i = 0; i < 40; i++) value = [value];
+  assert.equal(ask(7, { $defs: { n }, $ref: "#/$defs/n" }, value)[0], 3);
+  assert.deepEqual(harness.closes, []);
+  assert.equal(ask(8, { type: "string", pattern: "^[a-z]+(-[a-z]+)?$" })[0], 2);
+});
+
+test("a schema's keywords and an answer's keys are their own, not the prototype's", () => {
+  const { harness, workspace } = setup();
+  harness.worker("a", workspace);
+  const root = harness.submit(workspace).executionId as string;
+  const ask = (id: number, schema: unknown) => {
+    harness.call("a", id, "submit_input", [
+      root, "?", {}, JSON.stringify(schema), null, null, null, null, null,
+    ]);
+    return harness.reply("a", id)[2] as string;
+  };
+  const respond = (inputId: string, value: unknown) =>
+    harness.post("respond_input", { inputId, value }).error;
+  const closed = ask(1, { type: "object", additionalProperties: false });
+  assert.equal(respond(closed, { constructor: 1 }), "validation_failed");
+  assert.equal(respond(ask(2, { type: "object", required: ["toString"] }), {}), "validation_failed");
+  assert.equal(respond(ask(3, { enum: [{ a: 1 }] }), { constructor: 1 }), "validation_failed");
+});
+
+test("an asset's paths can be named like anything", () => {
+  const { harness, workspace } = setup();
+  const key = "a".repeat(64);
+  const entries = ["constructor", "__proto__", "toString"].map((path) => ({
+    path,
+    blobKey: key,
+    size: 1,
+  }));
+  const { assetId, totalCount } = harness.post("create_asset", { workspaceId: workspace, entries });
+  assert.equal(totalCount, 3);
+  assert.deepEqual(Object.keys(harness.get(`asset/${assetId}`).entries).sort(), [
+    "__proto__",
+    "constructor",
+    "toString",
+  ]);
+  const twice = harness.post("create_asset", {
+    workspaceId: workspace,
+    entries: [entries[0], entries[0]],
+  });
+  assert.deepEqual(twice.details, { entries: "duplicate_path" });
+});
+
+function topicSocket(harness: Harness, conn: string, token: string) {
+  const upgrade = harness.engine.upgrade({
+    method: "GET",
+    path: "/topics",
+    query: {},
+    headers: {
+      "sec-websocket-protocol": `bearer.${Buffer.from(token).toString("base64url")}, v1`,
+      host: "p1.localhost:7777",
+    },
+    body: "",
+  });
+  assert.ok(upgrade.ok);
+  harness.sockets.set(conn, upgrade.attachment);
+  harness.engine.opened(conn, upgrade.attachment);
+}
+
+test("a topic socket is closed when its token is revoked, across losing memory", () => {
+  const { harness, post, staging } = secured();
+  const { token, externalId } = post("create_token", { workspaces: ["staging"] });
+  const { token: other } = post("create_token", { workspaces: ["staging"] });
+  topicSocket(harness, "t", token);
+  topicSocket(harness, "u", other);
+  harness.engine.message("t", JSON.stringify([2, 1, `workspaces/${staging}/queue`]));
+  const attachment = harness.sockets.get("t");
+  harness.restart();
+  assert.equal(as(harness, "super-token", "POST", "/api/revoke_token", { externalId }).status, 204);
+  assert.deepEqual(harness.closes.map((c) => c.conn), ["t"]);
+  // One that's somehow still open can't subscribe.
+  harness.sockets.set("t", attachment);
+  harness.restart();
+  harness.engine.message("t", JSON.stringify([2, 2, `workspaces/${staging}/queue`]));
+  assert.deepEqual(harness.closes.map((c) => c.conn), ["t", "t"]);
+  assert.ok(!harness.sent.some((s) => s.conn === "t" && s.frame[1] === 2));
+});
+
+test("a topic socket opened with Studio's token is closed once the token expires", async () => {
+  const { jwks, mint } = await studio();
+  const harness = new Harness(true, {
+    ...SECURE,
+    studioUrl: "https://studio.test",
+    studioTeams: ["team-1"],
+  });
+  harness.engine.fetched("https://studio.test/.well-known/jwks.json", 200, jwks);
+  const post = (name: string, body: unknown) =>
+    as(harness, "super-token", "POST", `/api/${name}`, body).body;
+  const staging = post("create_workspace", { name: "staging" }).id as string;
+  topicSocket(harness, "t", mint({ workspaces: ["staging"], exp: 1_010 }));
+  harness.engine.message("t", JSON.stringify([2, 1, `workspaces/${staging}/queue`]));
+  const run = { workspaceId: staging, module: "test", target: "ok", arguments: [] };
+  post("submit_workflow", run);
+  const updates = () => harness.sent.filter((s) => s.conn === "t" && s.frame[0] === 3).length;
+  assert.equal(updates(), 1);
+  harness.restart();
+  harness.now = 1_010_001;
+  post("submit_workflow", run);
+  assert.equal(updates(), 1);
+  assert.deepEqual(harness.closes.map((c) => c.conn), ["t"]);
+});
+
+test("a Studio token's claims are read as UTF-8", async () => {
+  const { jwks, mint } = await studio();
+  const harness = new Harness(true, {
+    ...SECURE,
+    studioUrl: "https://studio.test",
+    studioTeams: ["team-1"],
+  });
+  harness.engine.fetched("https://studio.test/.well-known/jwks.json", 200, jwks);
+  const staging = as(harness, "super-token", "POST", "/api/create_workspace", { name: "staging" })
+    .body.id;
+  const token = mint({ sub: "jöe-☃", workspaces: ["staging"] });
+  const { runId } = as(harness, token, "POST", "/api/submit_workflow", {
+    workspaceId: staging,
+    module: "test",
+    target: "ok",
+    arguments: [],
+  }).body;
+  const topic = as(harness, token, "GET", `/topics/workspaces/${staging}/runs/${runId}`).body;
+  assert.deepEqual(topic.createdBy, { type: "user", externalId: "jöe-☃" });
 });

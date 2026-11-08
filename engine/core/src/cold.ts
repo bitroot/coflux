@@ -50,6 +50,16 @@ const PASS_SCAN = 200;
 const PASS_RUNS = 50;
 const PASS_BYTES = 8 * 1024 * 1024;
 
+// The most a run's bundle may be, by the size of its JSON. A bigger run stays
+// hot: building, putting and reading back its bundle each hold all of it in
+// memory, and the project does nothing else meanwhile. It's read a page at a
+// time, so finding one too big costs no more than this.
+const MAX_BUNDLE_BYTES = 8 * 1024 * 1024;
+const BUNDLE_PAGE = 100;
+// What `archiving` holds for a run found too big, so that later walks pass over
+// it rather than reading it again. A digest is never this.
+const OVERSIZE = "oversize";
+
 // How much of fetched bundles is kept, by the size of their JSON, which they
 // take several times over once parsed.
 const CACHE_BYTES = 16 * 1024 * 1024;
@@ -159,19 +169,36 @@ export function loadedBundle(state: State, run: string, archived: string): Bundl
 
 // Building
 
-function bundleOf(state: State, runId: number, run: string): string {
+// The bundle, or null if it would be over the limit. What's read is counted as
+// it goes, roughly, so that a run far over it is given up on early.
+function bundleOf(state: State, runId: number, run: string): string | null {
   const tables: { [name: string]: Table } = {};
+  let bytes = 0;
   for (const { name, order } of TABLES) {
-    const rows = state.sql.all<SqlRow>(
-      `SELECT * FROM ${name} WHERE run_id = ? ORDER BY ${order}`,
-      runId,
-    );
-    if (rows.length === 0) continue;
-    const columns = Object.keys(rows[0]!).filter((column) => column !== "run_id");
-    tables[name] = { columns, rows: rows.map((row) => columns.map((column) => row[column]!)) };
+    let table: Table | undefined;
+    for (let offset = 0; ; offset += BUNDLE_PAGE) {
+      const rows = state.sql.all<SqlRow>(
+        `SELECT * FROM ${name} WHERE run_id = ? ORDER BY ${order} LIMIT ? OFFSET ?`,
+        runId,
+        BUNDLE_PAGE,
+        offset,
+      );
+      if (rows.length > 0 && !table) {
+        table = { columns: Object.keys(rows[0]!).filter((column) => column !== "run_id"), rows: [] };
+      }
+      for (const row of rows) {
+        const values = table!.columns.map((column) => row[column]!);
+        for (const value of values) bytes += typeof value === "string" ? value.length : 8;
+        if (bytes > MAX_BUNDLE_BYTES) return null;
+        table!.rows.push(values);
+      }
+      if (rows.length < BUNDLE_PAGE) break;
+    }
+    if (table) tables[name] = table;
   }
   const data: BundleData = { version: 1, run, tables };
-  return JSON.stringify(data);
+  const body = JSON.stringify(data);
+  return body.length > MAX_BUNDLE_BYTES ? null : body;
 }
 
 // The runs that something live names, from memory: parked calls and stream
@@ -210,13 +237,18 @@ function settled(state: State, runId: number, run: string, live: Set<string>): b
   );
 }
 
-// Step one: put the bundle, and note what was put.
-function begin(state: State, runId: number, run: string): number {
+// Step one: put the bundle, and note what was put. Or, for a run too big, note
+// that instead. What it cost, and whether anything was put.
+function begin(state: State, runId: number, run: string): { bytes: number; put: boolean } {
   const body = bundleOf(state, runId, run);
+  if (body === null) {
+    state.sql.run("UPDATE runs SET archiving = ? WHERE id = ?", OVERSIZE, runId);
+    return { bytes: MAX_BUNDLE_BYTES, put: false };
+  }
   state.sql.run("UPDATE runs SET archiving = ? WHERE id = ?", sha256(body), runId);
   state.putting.add(run);
   state.effects.push({ type: "coldPut", key: run, body });
-  return body.length;
+  return { bytes: body.length, put: true };
 }
 
 // Step two: the put has been confirmed, or has failed.
@@ -228,9 +260,10 @@ export function stored(state: State, run: string, ok: boolean): void {
     run,
   );
   if (!row || row.archiving === null) return;
+  const body = ok ? bundleOf(state, row.id, run) : null;
   const unchanged =
-    ok &&
-    sha256(bundleOf(state, row.id, run)) === row.archiving &&
+    body !== null &&
+    sha256(body) === row.archiving &&
     settled(state, row.id, run, liveRuns(state));
   if (!unchanged) {
     sql.run("UPDATE runs SET archiving = NULL WHERE id = ?", row.id);
@@ -252,6 +285,12 @@ export function stored(state: State, run: string, ok: boolean): void {
 }
 
 // Choosing
+
+// Not archived, being put, or found too big already.
+const candidate = (
+  state: State,
+  row: { external_id: string; archived: string | null; archiving: string | null },
+) => row.archived === null && row.archiving !== OVERSIZE && !state.putting.has(row.external_id);
 
 function readCursor(state: State): number {
   return (
@@ -276,8 +315,9 @@ export function archivePass(state: State): { archived: number; wrapped: boolean 
     external_id: string;
     created_at: number;
     archived: string | null;
+    archiving: string | null;
   }>(
-    "SELECT id, external_id, created_at, archived FROM runs WHERE id > ? ORDER BY id LIMIT ?",
+    "SELECT id, external_id, created_at, archived, archiving FROM runs WHERE id > ? ORDER BY id LIMIT ?",
     from,
     PASS_SCAN,
   );
@@ -288,10 +328,11 @@ export function archivePass(state: State): { archived: number; wrapped: boolean 
       break;
     }
     cursor = row.id;
-    if (row.archived !== null || state.putting.has(row.external_id)) continue;
+    if (!candidate(state, row)) continue;
     if (!settled(state, row.id, row.external_id, live)) continue;
-    bytes += begin(state, row.id, row.external_id);
-    archived++;
+    const begun = begin(state, row.id, row.external_id);
+    bytes += begun.bytes;
+    if (begun.put) archived++;
     if (archived >= PASS_RUNS || bytes >= PASS_BYTES) {
       wrapped = false;
       break;
@@ -351,8 +392,13 @@ export function forcedPass(state: State): void {
     return;
   }
   const live = liveRuns(state);
-  const rows = state.sql.all<{ id: number; external_id: string; archived: string | null }>(
-    "SELECT id, external_id, archived FROM runs WHERE id > ? AND id <= ? ORDER BY id LIMIT ?",
+  const rows = state.sql.all<{
+    id: number;
+    external_id: string;
+    archived: string | null;
+    archiving: string | null;
+  }>(
+    "SELECT id, external_id, archived, archiving FROM runs WHERE id > ? AND id <= ? ORDER BY id LIMIT ?",
     forced.cursor,
     forced.until,
     PASS_SCAN,
@@ -362,10 +408,11 @@ export function forcedPass(state: State): void {
   let bytes = 0;
   for (const row of rows) {
     cursor = row.id;
-    if (row.archived !== null || state.putting.has(row.external_id)) continue;
+    if (!candidate(state, row)) continue;
     if (!settled(state, row.id, row.external_id, live)) continue;
-    bytes += begin(state, row.id, row.external_id);
-    archived++;
+    const begun = begin(state, row.id, row.external_id);
+    bytes += begun.bytes;
+    if (begun.put) archived++;
     if (archived >= PASS_RUNS || bytes >= PASS_BYTES) break;
   }
   const done = cursor >= forced.until || rows.length === 0;

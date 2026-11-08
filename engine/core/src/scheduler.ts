@@ -165,3 +165,7 @@ export function writeSeen(state: State, session: Session, at: number): void {
 // 5s while it has work. A socket can't be relied on to report this: one whose
 // client vanishes without closing stays open, and nothing tells the server.
 export const LIVENESS_TIMEOUT_MS = 30_000;
+
+// Long enough for an execution sent to a worker to have reached it, and so to
+// be in any heartbeat it sends after that.
+export const REPORT_GRACE_MS = 10_000;

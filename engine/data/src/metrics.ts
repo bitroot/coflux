@@ -23,6 +23,8 @@ export interface MetricQuery {
   keys: readonly string[] | null;
   after: string | undefined;
   limit: number;
+  // The newest point to include, by id, for a stream's history.
+  through?: number | null;
 }
 
 const isString = (value: Json | undefined): value is string => typeof value === "string";
@@ -100,6 +102,10 @@ export function queryMetrics(
   if (after) {
     conditions.push("(at, id) > (?, ?)");
     params.push(after.position, after.id);
+  }
+  if (query.through != null) {
+    conditions.push("id <= ?");
+    params.push(query.through);
   }
   const rows = sql.all<{
     id: number;

@@ -78,8 +78,8 @@ const message = (template: string, o: Record<string, unknown> = {}) => ({
   ...o,
 });
 
-const frames = (texts: string[]) =>
-  texts.map((text) => {
+const frames = (texts: Iterable<string>) =>
+  [...texts].map((text) => {
     assert.match(text, /^data: .*\n\n$/s);
     return JSON.parse(text.slice("data: ".length));
   });
@@ -233,7 +233,7 @@ test("an empty stream still starts with a frame, and a long one with every page"
   const data = new Data();
   const empty = data.request("logs", "GET", { run: "R1" }, undefined, ALL, true);
   assert.equal(empty.type, "stream");
-  assert.deepEqual(empty.frames, ["data: []\n\n"]);
+  assert.deepEqual([...empty.frames], ["data: []\n\n"]);
 
   data.log(Array.from({ length: 2500 }, (_, i) => message(`m${i}`, { timestamp: i })));
   const full = data.request("logs", "GET", { run: "R1" }, undefined, ALL, true);
@@ -242,6 +242,28 @@ test("an empty stream still starts with a frame, and a long one with every page"
   assert.deepEqual(pages.map((p) => p.length), [1000, 1000, 500]);
   assert.equal(pages[2]!.at(-1).template, "m2499");
   assert.equal(data.logs({ run: "R1" }).body.logs.length, 1000, "JSON is a page");
+});
+
+test("a stream's history is read a page at a time, up to what was stored when it was asked for", () => {
+  const data = new Data();
+  data.log(Array.from({ length: 1500 }, (_, i) => message(`m${i}`, { timestamp: i })));
+  const reply = data.request("logs", "GET", { run: "R1" }, undefined, ALL, true);
+  assert.equal(reply.type, "stream");
+  const iterator = reply.frames[Symbol.iterator]();
+  assert.equal(frames([iterator.next().value!])[0].length, 1000);
+  // Arriving meanwhile, which the subscription delivers instead.
+  data.log([message("late", { timestamp: 2000 })]);
+  const rest = [];
+  for (let next = iterator.next(); !next.done; next = iterator.next()) rest.push(next.value);
+  assert.deepEqual(frames(rest).map((p) => p.length), [500]);
+
+  // Nothing past the first page has been read before it's asked for.
+  const lazy = data.request("logs", "GET", { run: "R1" }, undefined, ALL, true);
+  assert.equal(lazy.type, "stream");
+  const pages = lazy.frames[Symbol.iterator]();
+  pages.next();
+  data.sql.run("DELETE FROM messages WHERE timestamp >= 1000");
+  assert.equal(pages.next().done, true);
 });
 
 test("metrics are stored and read by run or execution, by key, and live", () => {

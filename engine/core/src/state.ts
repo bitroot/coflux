@@ -104,6 +104,8 @@ export interface Worker {
   state: WorkerState;
   // SQL. Null until the launch has landed.
   data: unknown;
+  // SQL: the pool's launcher config when it was launched.
+  launcher: { [key: string]: Json } | null;
   expiresAt: number | null;
   // SQL: when it was asked to stop over its connection, and whether its
   // launcher has accepted a stop.

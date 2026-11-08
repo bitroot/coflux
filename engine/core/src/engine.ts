@@ -12,6 +12,7 @@ import {
   runInPath,
   stored,
 } from "./cold.ts";
+import { isObject } from "./fields.ts";
 import { decodeBase64Url, sha256 } from "./hash.ts";
 import {
   activated,
@@ -24,16 +25,30 @@ import {
   workerExited,
 } from "./fleet.ts";
 import type { Attachment, ConnId, Host, LaunchResult, PollResult, StopResult } from "./host.ts";
-import { abandon, admit, expireWaiter, index, queuedFrom, release } from "./lifecycle.ts";
+import {
+  abandon,
+  admit,
+  expireWaiter,
+  index,
+  queuedFrom,
+  redeliver,
+  release,
+} from "./lifecycle.ts";
 import { hold } from "./limits.ts";
 import { track, trackDeferrable } from "./reuse.ts";
 import { migrations } from "./schema.ts";
 import { search } from "./search.ts";
-import { LIVENESS_TIMEOUT_MS, assign, sessionFor, writeSeen } from "./scheduler.ts";
+import {
+  LIVENESS_TIMEOUT_MS,
+  REPORT_GRACE_MS,
+  assign,
+  sessionFor,
+  writeSeen,
+} from "./scheduler.ts";
 import { migrate } from "./sql/migrate.ts";
 import { type EngineConfig, type Session, State, type Tags } from "./state.ts";
 import { loadStreams } from "./streams.ts";
-import { Topics } from "./topics.ts";
+import { type Json, Topics } from "./topics.ts";
 import { route } from "./views.ts";
 import { type WorkerMessage, namedRuns, workerMessage } from "./worker.ts";
 import { loadWorkspaces } from "./workspaces.ts";
@@ -50,6 +65,11 @@ export type Upgrade =
 
 export class Engine {
   private readonly state: State;
+  // A wake that fails holds the timer back, longer each time, so one that keeps
+  // failing doesn't spin. Memory only: losing it just means retrying sooner.
+  private waking = false;
+  private wakeFailures = 0;
+  private retryAt = 0;
 
   constructor(host: Host, config: EngineConfig) {
     migrate(host.sql, migrations);
@@ -58,6 +78,8 @@ export class Engine {
     state.topics = new Topics(
       (path, scopes) => route(state, path, scopes),
       (effect) => state.effects.push(effect),
+      () => state.now(),
+      (token) => tokenRevoked(state, token),
     );
     this.load();
     this.reschedule();
@@ -118,11 +140,12 @@ export class Engine {
       seen_at: number | null;
       executions: number;
       idle_at: number | null;
+      draining_at: number | null;
       created_at: number;
     }>(
       `SELECT id, external_id, secret_hash, workspace_id, provides, accepts, targets, concurrency,
          activation_timeout_ms, reconnection_timeout_ms, activated_at,
-         disconnected_at, seen_at, executions, idle_at, created_at
+         disconnected_at, seen_at, executions, idle_at, draining_at, created_at
        FROM sessions WHERE expired_at IS NULL`,
     )) {
       state.addSession({
@@ -134,7 +157,7 @@ export class Engine {
         accepts: JSON.parse(row.accepts) as Tags,
         targets: new Set<string>(row.targets ? JSON.parse(row.targets) : []),
         concurrency: row.concurrency,
-        draining: false,
+        draining: row.draining_at !== null,
         conn: null,
         running: new Map(),
         executions: row.executions,
@@ -163,7 +186,13 @@ export class Engine {
       const a = attachment as
         | { kind: "worker"; session: number; held?: boolean }
         | { kind: "worker-pending" }
-        | { kind: "topics"; subscriptions: Record<string, string>; workspaces?: string[] };
+        | {
+            kind: "topics";
+            subscriptions: Record<string, string>;
+            workspaces?: string[];
+            expiresAt?: number | null;
+            token?: string | null;
+          };
       if (a.kind === "worker") {
         const session = state.sessions.get(a.session);
         if (!session) {
@@ -180,7 +209,8 @@ export class Engine {
         session.expiresAt = null;
         state.workers.set(id, session.id);
       } else if (a.kind === "topics") {
-        state.topics.restore(id, a.subscriptions, a.workspaces);
+        const { workspaces = ["*"], expiresAt, token } = a;
+        state.topics.restore(id, a.subscriptions, { scopes: workspaces, expiresAt, token });
       }
     }
 
@@ -191,6 +221,7 @@ export class Engine {
       workspace_id: number;
       execute_after: number | null;
       session_id: number | null;
+      assigned_at: number | null;
       ordinal: number | null;
       created_at: number;
       gated: number;
@@ -203,8 +234,8 @@ export class Engine {
       options: string;
     }>(
       `SELECT e.run_id, e.step, e.attempt, e.workspace_id, e.execute_after, e.session_id,
-         e.ordinal, e.created_at, r.external_id, s.module, s.target, s.type, s.parent_step,
-         s.arguments, s.options,
+         e.assigned_at, e.ordinal, e.created_at, r.external_id, s.module, s.target, s.type,
+         s.parent_step, s.arguments, s.options,
          EXISTS (
            SELECT 1 FROM execution_waits w
            WHERE w.run_id = e.run_id AND w.step = e.step AND w.attempt = e.attempt
@@ -228,7 +259,10 @@ export class Engine {
       if (row.session_id !== null) {
         const session = state.sessions.get(row.session_id);
         if (session) {
-          session.running.set(id, false);
+          // As though reported: the worker heartbeats while it has anything,
+          // so the next heartbeat that leaves this out means it's gone. One
+          // only just sent may not have reached the worker yet.
+          session.running.set(id, (row.assigned_at ?? 0) <= now - REPORT_GRACE_MS);
           session.ordinals.set(id, row.ordinal ?? 0);
           session.executions = Math.max(session.executions, row.ordinal ?? 0);
         }
@@ -304,6 +338,15 @@ export class Engine {
     } catch (error) {
       state.effects.length = before;
       this.load();
+      if (this.waking) {
+        this.wakeFailures++;
+        const delay = WAKE_RETRY_MIN_MS * 2 ** (this.wakeFailures - 1);
+        this.retryAt = state.now() + Math.min(delay, WAKE_RETRY_MAX_MS);
+      }
+      // What was rebuilt still needs its timer, which a wake has spent, and
+      // whatever loading had to say, connections it closed say.
+      this.reschedule();
+      this.flushEffects();
       throw error;
     }
   }
@@ -328,7 +371,7 @@ export class Engine {
     if (typeof state.sizeCheckAt === "number") at = Math.min(at, state.sizeCheckAt);
     if (state.forcedAt !== null) at = Math.min(at, state.forcedAt);
     at = Math.min(at, fleetDeadline(state));
-    const next = at === Infinity ? null : at;
+    const next = at === Infinity ? null : Math.max(at, this.retryAt);
     // Setting the timer can cost a write, so only say when it's changed. One
     // that's fired needs no clearing.
     if (next !== state.wakeAt && !(next === null && state.wakeAt === undefined)) {
@@ -341,6 +384,17 @@ export class Engine {
     // The timer that called this is spent, so it's set again even for the same
     // time: a timer can fire a little early, and find nothing due yet.
     this.state.wakeAt = undefined;
+    this.waking = true;
+    try {
+      this.wakeOp();
+      this.wakeFailures = 0;
+      this.retryAt = 0;
+    } finally {
+      this.waking = false;
+    }
+  }
+
+  private wakeOp(): void {
     this.op(() => {
       const { state } = this;
       const now = state.now();
@@ -450,7 +504,13 @@ export class Engine {
       return {
         ok: true,
         protocol: bearer ? "v1" : null,
-        attachment: { kind: "topics", subscriptions: {}, workspaces: access.workspaces },
+        attachment: {
+          kind: "topics",
+          subscriptions: {},
+          workspaces: access.workspaces,
+          expiresAt: access.expiresAt ?? null,
+          token: access.type === "service" ? access.principal!.externalId : null,
+        },
       };
     }
     return { ok: false, response: failure(404, "not_found") };
@@ -462,8 +522,12 @@ export class Engine {
       token: string | null;
       workspace: string | null;
       workspaces?: string[];
+      expiresAt?: number | null;
     };
-    if (a.kind === "topics") this.state.topics.grant(conn, a.workspaces ?? ["*"]);
+    if (a.kind === "topics") {
+      const { workspaces = ["*"], expiresAt, token } = a;
+      this.state.topics.grant(conn, { scopes: workspaces, expiresAt, token });
+    }
     if (a.kind !== "worker-pending") return;
     this.op(() => this.resume(conn, a.token, a.workspace));
   }
@@ -500,7 +564,6 @@ export class Engine {
     );
     session.conn = conn;
     session.expiresAt = null;
-    session.draining = false;
     session.lastSeenAt = now;
     session.seenWrittenAt = now;
     if (session.running.size > 0) session.checkAt = now + LIVENESS_TIMEOUT_MS;
@@ -513,6 +576,7 @@ export class Engine {
       attachment: { kind: "worker", session: session.id },
     });
     state.send(conn, [0, session.externalId, [...session.running.keys()]]);
+    redeliver(state, session);
   }
 
   message(conn: ConnId, text: string): void {
@@ -781,10 +845,13 @@ export class Engine {
       return json(200, { matches: search(state, workspace.id, request.query["query"] ?? "") });
     }
     if (request.method !== "POST" || name === undefined) return failure(404, "not_found");
-    const body = JSON.parse(request.body || "{}") as Record<string, never>;
+    const body = parseBody(request.body);
+    if (body === null) return failure(400, "bad_request", "invalid_json");
     const ifMatch = request.headers["if-match"]?.trim().replace(/^"|"$/g, "") ?? null;
     const runs = requestRuns(request);
     if (this.unavailable(runs)) return failure(503, "unavailable");
+    // Nothing to roll back if one of these fails, so nothing to rebuild.
+    if (READ_ONLY.has(name)) return operation(state, name, body, access, ifMatch);
     return this.op(() => {
       // Reading an input reads its bundle. Anything else that names an
       // archived run may change it, so the run comes back first.
@@ -799,6 +866,30 @@ export class Engine {
       }
     });
   }
+}
+
+const WAKE_RETRY_MIN_MS = 1000;
+const WAKE_RETRY_MAX_MS = 60_000;
+
+const READ_ONLY = new Set(["get_input", "get_catalog", "get_catalog_versions", "get_pools"]);
+
+// A request's body is a JSON object, or it's malformed.
+function parseBody(text: string): Record<string, never> | null {
+  try {
+    const body = JSON.parse(text || "{}") as unknown;
+    return isObject(body as Json) ? (body as Record<string, never>) : null;
+  } catch {
+    return null;
+  }
+}
+
+// Revoking a token closes its connections, so this is for one that's somehow
+// still open: one restored with a token revoked in the meantime.
+function tokenRevoked(state: State, token: string): boolean {
+  return !state.sql.get(
+    "SELECT 1 AS found FROM tokens WHERE external_id = ? AND revoked_at IS NULL",
+    token,
+  );
 }
 
 // The fields of API requests that name something in a run.
@@ -830,8 +921,13 @@ function requestRuns(request: HttpRequest): string[] {
 
 // The run a topic subscription is for, if it's for one.
 function subscribedRun(text: string): string[] {
-  const frame = JSON.parse(text) as unknown[];
-  if (frame[0] !== 2) return [];
+  let frame: unknown;
+  try {
+    frame = JSON.parse(text);
+  } catch {
+    return [];
+  }
+  if (!Array.isArray(frame) || frame[0] !== 2) return [];
   const path = Array.isArray(frame[2]) ? frame[2].join("/") : String(frame[2]);
   const run = runInPath(path);
   return run === null ? [] : [run];

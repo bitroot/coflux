@@ -33,14 +33,16 @@ export function utf8(text: string): Uint8Array {
   return new Uint8Array(bytes);
 }
 
+// Malformed input, which can come from outside, decodes to replacement
+// characters rather than throwing.
 export function fromUtf8(bytes: Uint8Array): string {
   let text = "";
   for (let i = 0; i < bytes.length; ) {
     const b = bytes[i]!;
     const extra = b < 0x80 ? 0 : b < 0xe0 ? 1 : b < 0xf0 ? 2 : 3;
     let c = extra === 0 ? b : b & (0x3f >> extra);
-    for (let j = 1; j <= extra; j++) c = (c << 6) | (bytes[i + j]! & 0x3f);
-    text += String.fromCodePoint(c);
+    for (let j = 1; j <= extra; j++) c = (c << 6) | ((bytes[i + j] ?? 0) & 0x3f);
+    text += c > 0x10ffff || (c >= 0xd800 && c <= 0xdfff) ? "\ufffd" : String.fromCodePoint(c);
     i += extra + 1;
   }
   return text;
@@ -111,9 +113,11 @@ export function sha256Bytes(input: Uint8Array): Uint8Array {
 
 const BASE64URL = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
+// As text, which is UTF-8. `base64UrlBytes` is for what isn't text, like a
+// signature.
 export function decodeBase64Url(text: string): string | null {
   const bytes = base64UrlBytes(text);
-  return bytes && String.fromCharCode(...bytes);
+  return bytes && fromUtf8(bytes);
 }
 
 export function base64UrlBytes(text: string): Uint8Array | null {

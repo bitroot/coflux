@@ -14,11 +14,25 @@ import (
 	"runtime"
 	"strings"
 	"syscall"
+	"time"
 )
 
 // The server, built into a single executable, is published with each release as
 // coflux-server-<os>-<arch>.gz, with a .sha256 of that file alongside it.
 const serverReleaseURL = "https://github.com/bitroot/coflux/releases/download/v%s"
+
+// A stalled connection fails rather than hanging. The server is tens of
+// megabytes, so its whole download is allowed far longer than a response takes
+// to start.
+var (
+	downloadTransport = func() *http.Transport {
+		transport := http.DefaultTransport.(*http.Transport).Clone()
+		transport.ResponseHeaderTimeout = 30 * time.Second
+		return transport
+	}()
+	downloadClient = &http.Client{Transport: downloadTransport, Timeout: 15 * time.Minute}
+	checksumClient = &http.Client{Transport: downloadTransport, Timeout: time.Minute}
+)
 
 // runNative runs the server as a process of its own, rather than in Docker.
 // `settings` are its COFLUX_* variables, as for the Docker image.
@@ -74,22 +88,17 @@ func serverBinary(cliVersion string) (string, error) {
 			"server to match it: build one with `npm --prefix engine run build:binary` and pass " +
 			"--binary engine/dist/coflux-server, or leave out --native to use Docker")
 	}
-	cache, err := os.UserCacheDir()
+	base, path, err := serverSource(cliVersion)
 	if err != nil {
-		return "", fmt.Errorf("failed to find a cache directory: %w", err)
+		return "", err
 	}
-	dir := filepath.Join(cache, "coflux", "server", cliVersion)
-	path := filepath.Join(dir, "coflux-server")
 	if _, err := os.Stat(path); err == nil {
 		return path, nil
 	}
 
-	base := os.Getenv("COFLUX_SERVER_DOWNLOAD_URL")
-	if base == "" {
-		base = fmt.Sprintf(serverReleaseURL, cliVersion)
-	}
 	name := fmt.Sprintf("coflux-server-%s-%s.gz", runtime.GOOS, runtime.GOARCH)
 	fmt.Printf("Downloading the Coflux server (%s)...\n", cliVersion)
+	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return "", fmt.Errorf("failed to create %s: %w", dir, err)
 	}
@@ -97,6 +106,25 @@ func serverBinary(cliVersion string) (string, error) {
 		return "", fmt.Errorf("failed to download the server: %w", err)
 	}
 	return path, nil
+}
+
+// serverSource returns where the server for a version is downloaded from, and
+// where it's kept once it has been. One fetched from elsewhere is kept apart,
+// so that it's never mistaken for the release, or the release for it.
+func serverSource(cliVersion string) (base string, path string, err error) {
+	cache, err := os.UserCacheDir()
+	if err != nil {
+		return "", "", fmt.Errorf("failed to find a cache directory: %w", err)
+	}
+	dir := filepath.Join(cache, "coflux", "server", cliVersion)
+	base = os.Getenv("COFLUX_SERVER_DOWNLOAD_URL")
+	if base == "" {
+		base = fmt.Sprintf(serverReleaseURL, cliVersion)
+	} else {
+		source := sha256.Sum256([]byte(base))
+		dir = filepath.Join(cache, "coflux", "server", "custom", hex.EncodeToString(source[:8]), cliVersion)
+	}
+	return base, filepath.Join(dir, "coflux-server"), nil
 }
 
 // download fetches a gzipped executable and its checksum, and only puts it in
@@ -107,7 +135,7 @@ func download(url string, path string) error {
 		return err
 	}
 
-	response, err := http.Get(url)
+	response, err := downloadClient.Get(url)
 	if err != nil {
 		return err
 	}
@@ -148,7 +176,7 @@ func download(url string, path string) error {
 }
 
 func fetchChecksum(url string) (string, error) {
-	response, err := http.Get(url)
+	response, err := checksumClient.Get(url)
 	if err != nil {
 		return "", err
 	}

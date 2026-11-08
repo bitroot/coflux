@@ -71,6 +71,7 @@ export function revokeToken(
   if (!access.workspaces.includes("*") && !own) return "forbidden";
   state.sql.run("UPDATE tokens SET revoked_at = ? WHERE id = ?", seconds(state), row.id);
   state.topics.touch("tokens", externalId);
+  state.topics.revoke(externalId);
   return "ok";
 }
 

@@ -17,6 +17,7 @@ import {
   KubernetesLauncher,
   LambdaLauncher,
   sign,
+  truncateBytes,
 } from "@coflux/launchers";
 import { DockerLauncher } from "../src/launchers/docker.ts";
 import { ProcessLauncher } from "../src/launchers/process.ts";
@@ -301,6 +302,7 @@ test("a Docker worker is a container made and started on the socket, and read ba
   const dir = mkdtempSync(join(tmpdir(), "coflux-docker-"));
   const socketPath = join(dir, "docker.sock");
   const requests: { method: string; url: string; body: string }[] = [];
+  let startStatus = 204;
   // Frames of a multiplexed log: stream, padding, size, then the bytes.
   const frame = (text: string) => {
     const payload = Buffer.from(text);
@@ -316,7 +318,7 @@ test("a Docker worker is a container made and started on the socket, and read ba
       requests.push({ method: request.method!, url: request.url!, body });
       const url = request.url!;
       if (url.endsWith("/containers/create")) response.writeHead(201).end('{"Id": "c1"}');
-      else if (url.endsWith("/start")) response.writeHead(204).end();
+      else if (url.endsWith("/start")) response.writeHead(startStatus).end();
       else if (url.endsWith("/json")) {
         response.writeHead(200).end(JSON.stringify({ State: { Running: false, OOMKilled: false, ExitCode: 2 } }));
       } else if (url.includes("/logs")) {
@@ -342,7 +344,32 @@ test("a Docker worker is a container made and started on the socket, and read ba
       error: "exit_code:2",
       logs: "starting\nbad adapter\n",
     });
+    // Removed once it's gone, after its logs are read.
+    const calls = requests.map((r) => `${r.method} ${r.url.replace(/[?].*/, "")}`);
+    assert.deepEqual(calls.slice(2), [
+      "GET /v1.47/containers/c1/json",
+      "GET /v1.47/containers/c1/logs",
+      "DELETE /v1.47/containers/c1",
+    ]);
+
+    // One that won't start is removed, rather than left behind.
+    requests.length = 0;
+    startStatus = 500;
+    const failed = await docker.launch({ worker: "w", pool: "p", launcher, env: {}, args: [] });
+    assert.equal(failed.ok, false);
+    assert.deepEqual(requests.map((r) => r.method).slice(-1), ["DELETE"]);
   } finally {
     server.close();
+  }
+});
+
+test("output cut inside a character is kept, from the next whole one", () => {
+  // "é" is two bytes, so a cut at every other offset lands inside one.
+  const text = `first\n${"é".repeat(10)}`;
+  for (let max = 5; max < 20; max++) {
+    const tail = truncateBytes(text, max);
+    assert.ok(tail !== null, `cut at ${max}`);
+    assert.ok(new TextEncoder().encode(tail).length <= max);
+    assert.ok(text.endsWith(tail));
   }
 });

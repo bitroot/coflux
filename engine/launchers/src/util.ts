@@ -11,8 +11,11 @@ const encoder = new TextEncoder();
 export function truncateBytes(text: string, maxBytes: number): string | null {
   const bytes = encoder.encode(text);
   if (bytes.length <= maxBytes) return text;
+  // A cut inside a character leaves its continuation bytes (10xxxxxx) first.
+  let start = bytes.length - maxBytes;
+  while (start < bytes.length && (bytes[start]! & 0xc0) === 0x80) start++;
   try {
-    const tail = new TextDecoder("utf-8", { fatal: true }).decode(bytes.slice(-maxBytes));
+    const tail = new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(start));
     return tail.replace(/^[^\n]*\n/, "");
   } catch {
     return null;

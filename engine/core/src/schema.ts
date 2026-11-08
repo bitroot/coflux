@@ -426,4 +426,14 @@ export const migrations: readonly string[] = [
   -- Written when one of those changes, which is rarely.
   ALTER TABLE pools ADD COLUMN launches TEXT;
   `,
+  `
+  -- When a session said it's draining, after which it's given nothing more:
+  -- it says so once, and has to be held to it after losing memory.
+  ALTER TABLE sessions ADD COLUMN draining_at INTEGER;
+
+  -- The launcher a worker was launched with, as the pool defined it then, with
+  -- its secrets still by name. It's polled and stopped through that, whatever
+  -- has become of the pool since.
+  ALTER TABLE workers ADD COLUMN launcher TEXT;
+  `,
 ];

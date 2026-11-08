@@ -134,6 +134,9 @@ type executionState struct {
 
 	// Set when the executor process has exited but notify_terminated hasn't been delivered yet
 	pendingTerminated bool
+	// Set once notify_terminated has been queued, after which heartbeats
+	// leave it out, as they can't overtake it
+	terminationQueued bool
 }
 
 // New creates a new worker
@@ -956,6 +959,11 @@ func (w *Worker) sendHeartbeat(ctx context.Context) {
 	w.mu.RLock()
 	statuses := make(map[string]int)
 	for id, state := range w.executions {
+		// Kept only to re-send its termination on reconnect, not running: the
+		// server would take it for one still running, and tell it to stop.
+		if state.terminationQueued {
+			continue
+		}
 		// Convert status string to integer (matching Python's ExecutionStatus enum)
 		var statusInt int
 		switch state.status {
@@ -2262,6 +2270,9 @@ func (w *Worker) trySendTerminated(executionID string) {
 		w.logger.Warn("failed to send terminated, will retry on reconnect", "execution_id", executionID, "error", err)
 		return
 	}
+	w.mu.Lock()
+	state.terminationQueued = true
+	w.mu.Unlock()
 }
 
 // NotifyTerminated is called by the pool after an execution's process has exited.
@@ -2325,13 +2336,24 @@ func (w *Worker) handleSession(executionIDs []string) {
 		known[id] = struct{}{}
 	}
 
+	// One the server doesn't list has finished as far as it's concerned —
+	// cancelled while we were away, say, with the abort lost — so anything
+	// still running it is stopped. Aborting one that's already exited is a
+	// no-op.
+	var stale []string
 	w.mu.Lock()
 	for id := range w.executions {
 		if _, ok := known[id]; !ok {
 			delete(w.executions, id)
+			stale = append(stale, id)
 		}
 	}
 	w.mu.Unlock()
+	if w.pool != nil {
+		for _, id := range stale {
+			_ = w.pool.Abort(id)
+		}
+	}
 
 	// Flush any buffered results and terminations
 	w.flushPending()

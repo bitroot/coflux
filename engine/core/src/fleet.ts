@@ -398,6 +398,7 @@ interface WorkerRow {
   session_id: number | null;
   state: number;
   data: string | null;
+  launcher: string | null;
   expires_at: number | null;
   signalled_at: number | null;
   stop_requested_at: number | null;
@@ -416,7 +417,7 @@ export function loadFleet(state: State): void {
     cache(state, row);
   }
   for (const row of state.sql.all<WorkerRow>(
-    `SELECT id, external_id, workspace_id, pool, session_id, state, data, expires_at,
+    `SELECT id, external_id, workspace_id, pool, session_id, state, data, launcher, expires_at,
        signalled_at, stop_requested_at, created_at
      FROM workers WHERE deactivated_at IS NULL`,
   )) {
@@ -431,6 +432,7 @@ export function loadFleet(state: State): void {
       sessionId: session ? session.id : null,
       state: STATES[row.state] ?? "active",
       data: row.data === null ? null : JSON.parse(row.data),
+      launcher: row.launcher === null ? null : (JSON.parse(row.launcher) as Obj),
       expiresAt: row.expires_at,
       signalledAt: row.signalled_at,
       stopRequested: row.stop_requested_at !== null,
@@ -576,13 +578,15 @@ function launch(state: State, pool: Pool): void {
   const accepts = (pool.definition["accepts"] ?? {}) as Tags;
   const { session, token } = openSession(state, pool.workspaceId, provides, accepts);
   const externalId = uuid(state);
+  const launcher = launcherOf(pool);
   const { id } = state.sql.get<{ id: number }>(
-    `INSERT INTO workers (external_id, workspace_id, pool, session_id, created_at)
-     VALUES (?, ?, ?, ?, ?) RETURNING id`,
+    `INSERT INTO workers (external_id, workspace_id, pool, session_id, launcher, created_at)
+     VALUES (?, ?, ?, ?, ?, ?) RETURNING id`,
     externalId,
     pool.workspaceId,
     pool.name,
     session.id,
+    launcher && JSON.stringify(launcher),
     now,
   )!;
   const worker: Worker = {
@@ -594,6 +598,7 @@ function launch(state: State, pool: Pool): void {
     sessionId: session.id,
     state: "active",
     data: null,
+    launcher,
     expiresAt: null,
     signalledAt: null,
     stopRequested: false,
@@ -608,7 +613,7 @@ function launch(state: State, pool: Pool): void {
   state.fleet.set(id, worker);
   state.workerIds.set(externalId, id);
   state.touchWorkers(pool.workspaceId, pool.name);
-  const resolved = resolveLauncher(state, pool.workspaceId, launcherOf(pool));
+  const resolved = resolveLauncher(state, pool.workspaceId, launcher);
   if ("error" in resolved) {
     land(state, worker, { ok: false, error: resolved.error, detail: resolved.detail || null });
     return;
@@ -795,7 +800,7 @@ function sweep(state: State, worker: Worker, now: number): void {
 
 function poll(state: State, worker: Worker, now: number): void {
   worker.lastPollAt = now;
-  const resolved = resolveLauncher(state, worker.workspaceId, poolLauncher(state, worker));
+  const resolved = resolveLauncher(state, worker.workspaceId, workerLauncher(state, worker));
   if ("error" in resolved) return pollFailed(state, worker);
   worker.pollingSince = now;
   state.effects.push({
@@ -806,7 +811,10 @@ function poll(state: State, worker: Worker, now: number): void {
   });
 }
 
-const poolLauncher = (state: State, worker: Worker) => {
+// What it was launched with. One launched before that was kept has only the
+// pool's, while it lasts.
+const workerLauncher = (state: State, worker: Worker) => {
+  if (worker.launcher) return worker.launcher;
   const pool = poolOf(state, worker);
   return pool ? launcherOf(pool) : null;
 };
@@ -878,7 +886,7 @@ function stopThroughLauncher(state: State, worker: Worker, now: number): void {
     worker.id,
   );
   state.touchWorkers(worker.workspaceId, worker.pool);
-  const resolved = resolveLauncher(state, worker.workspaceId, poolLauncher(state, worker));
+  const resolved = resolveLauncher(state, worker.workspaceId, workerLauncher(state, worker));
   if ("error" in resolved) return stopFailed(state, worker, resolved.reason);
   worker.stopping = true;
   worker.stopRetryAt = null;
