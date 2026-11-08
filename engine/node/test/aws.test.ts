@@ -1,0 +1,245 @@
+// AWS credentials: from a pool, from the server's surroundings, and through a
+// role the pool names.
+
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import {
+  Aws,
+  AwsFailure,
+  type AwsEnvironment,
+  type HttpClient,
+  type HttpRequest,
+  type Launcher,
+} from "@coflux/launchers";
+import { awsSurroundings } from "../src/launchers/aws.ts";
+
+const STATIC = { accessKeyId: "AKIASTATIC", secretAccessKey: "static-secret" };
+const ROLE_ARN = "arn:aws:iam::123456789012:role/coflux-launcher";
+
+// An HTTP client that answers every request the same way, keeping what it was
+// asked.
+function stub(status: number, body: string | (() => never)) {
+  const requests: HttpRequest[] = [];
+  const http: HttpClient = async (request) => {
+    requests.push(request);
+    if (typeof body === "function") body();
+    return { status, headers: {}, body: body as string };
+  };
+  return { http, requests };
+}
+
+const refuse: HttpClient = async () => assert.fail("no request was expected");
+
+const credentialsXml = (inSeconds: number) =>
+  `<AssumeRoleResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><AssumeRoleResult>` +
+  `<Credentials><AccessKeyId>ASIAASSUMED</AccessKeyId><SecretAccessKey>assumed-secret</SecretAccessKey>` +
+  `<SessionToken>assumed-token</SessionToken>` +
+  `<Expiration>${new Date(Date.now() + inSeconds * 1000).toISOString()}</Expiration></Credentials>` +
+  `</AssumeRoleResult></AssumeRoleResponse>`;
+
+const params = (request: HttpRequest) => Object.fromEntries(new URLSearchParams(request.body));
+
+const pool = (fields: { [key: string]: unknown } = {}): Launcher =>
+  ({ type: "ecs", region: "eu-west-1", credentials: STATIC, ...fields }) as Launcher;
+
+const credentialsOf = async (aws: Aws, launcher: Launcher) =>
+  (await aws.connect(launcher, () => "https://ecs.example.com")).credentials;
+
+async function failureOf(promise: Promise<unknown>) {
+  try {
+    await promise;
+  } catch (error) {
+    if (error instanceof AwsFailure) return error.error;
+    throw error;
+  }
+  assert.fail("expected a failure");
+}
+
+test("static credentials are used as they are when there's no role to assume", async () => {
+  assert.deepEqual(await credentialsOf(new Aws(refuse), pool()), STATIC);
+});
+
+test("a role is assumed through STS, signed with the credentials found, and what it issues used", async () => {
+  const { http, requests } = stub(200, credentialsXml(3600));
+  const credentials = await credentialsOf(
+    new Aws(http),
+    pool({
+      credentials: { ...STATIC, sessionToken: "static-token" },
+      roleArn: ROLE_ARN,
+      roleExternalId: "team-42",
+    }),
+  );
+  assert.equal(credentials.accessKeyId, "ASIAASSUMED");
+  assert.equal(credentials.secretAccessKey, "assumed-secret");
+  assert.equal(credentials.sessionToken, "assumed-token");
+  const [request] = requests;
+  assert.equal(request!.url, "https://sts.eu-west-1.amazonaws.com/");
+  assert.deepEqual(params(request!), {
+    Version: "2011-06-15",
+    Action: "AssumeRole",
+    RoleArn: ROLE_ARN,
+    RoleSessionName: "coflux",
+    ExternalId: "team-42",
+  });
+  const authorization = request!.headers!["authorization"]!;
+  assert.match(authorization, /^AWS4-HMAC-SHA256 Credential=AKIASTATIC\//);
+  assert.match(authorization, /\/eu-west-1\/sts\/aws4_request/);
+  assert.equal(request!.headers!["x-amz-security-token"], "static-token");
+});
+
+test("a role is assumed without an external ID when the pool names none", async () => {
+  const { http, requests } = stub(200, credentialsXml(3600));
+  await credentialsOf(new Aws(http), pool({ roleArn: ROLE_ARN }));
+  assert.equal("ExternalId" in params(requests[0]!), false);
+});
+
+test("STS refusing a role is reported with its own code and message", async () => {
+  const body =
+    `<ErrorResponse><Error><Type>Sender</Type><Code>AccessDenied</Code>` +
+    `<Message>User &quot;AKIASTATIC&quot; is not authorized to perform: sts:AssumeRole</Message>` +
+    `</Error></ErrorResponse>`;
+  const { http } = stub(403, body);
+  assert.deepEqual(await failureOf(credentialsOf(new Aws(http), pool({ roleArn: ROLE_ARN }))), {
+    kind: "assume_role",
+    code: "AccessDenied",
+    message: 'User "AKIASTATIC" is not authorized to perform: sts:AssumeRole',
+  });
+});
+
+test("STS being unreachable, or answering with something else, is reported", async () => {
+  const cases: [ReturnType<typeof stub>, string][] = [
+    [stub(0, () => assert.fail("refused")), "request_failed"],
+    [stub(200, "<html>not sts</html>"), "unexpected_response"],
+    [stub(503, ""), "status_503"],
+  ];
+  for (const [{ http }, code] of cases) {
+    assert.deepEqual(await failureOf(credentialsOf(new Aws(http), pool({ roleArn: ROLE_ARN }))), {
+      kind: "assume_role",
+      code,
+      message: null,
+    });
+  }
+});
+
+test("a role needs credentials to assume it with", async () => {
+  const aws = new Aws(refuse, { surroundings: async () => null });
+  assert.deepEqual(await failureOf(credentialsOf(aws, pool({ credentials: undefined, roleArn: ROLE_ARN }))), {
+    kind: "credentials_missing",
+  });
+});
+
+test("credentials from STS are replaced when they're about to expire", async () => {
+  const { http, requests } = stub(200, credentialsXml(60));
+  const aws = new Aws(http);
+  await credentialsOf(aws, pool({ roleArn: ROLE_ARN }));
+  await credentialsOf(aws, pool({ roleArn: ROLE_ARN }));
+  assert.equal(requests.length, 2);
+});
+
+test("the role, its external ID and what it's assumed with each key a cached entry", async () => {
+  const { http, requests } = stub(200, credentialsXml(3600));
+  const aws = new Aws(http);
+  const role = pool({ roleArn: ROLE_ARN });
+  const withExternalId = pool({ roleArn: ROLE_ARN, roleExternalId: "x" });
+  await credentialsOf(aws, role);
+  await credentialsOf(aws, withExternalId);
+  await credentialsOf(aws, pool({ roleArn: "arn:aws:iam::123456789012:role/another" }));
+  await credentialsOf(aws, pool({ roleArn: ROLE_ARN, credentials: { ...STATIC, accessKeyId: "AKIAOTHER" } }));
+  assert.equal(requests.length, 4);
+  await credentialsOf(aws, role);
+  await credentialsOf(aws, withExternalId);
+  assert.equal(requests.length, 4);
+});
+
+test("a refusal from STS isn't cached", async () => {
+  let status = 500;
+  const http: HttpClient = async () => ({ status, headers: {}, body: status === 200 ? credentialsXml(3600) : "" });
+  const aws = new Aws(http);
+  assert.deepEqual(await failureOf(credentialsOf(aws, pool({ roleArn: ROLE_ARN }))), {
+    kind: "assume_role",
+    code: "status_500",
+    message: null,
+  });
+  status = 200;
+  assert.equal((await credentialsOf(aws, pool({ roleArn: ROLE_ARN }))).accessKeyId, "ASIAASSUMED");
+});
+
+// A server whose surroundings are a web identity token, as on EKS.
+function webIdentity(http: HttpClient, env: { [name: string]: string } = {}) {
+  const dir = mkdtempSync(join(tmpdir(), "coflux-aws-"));
+  const tokenFile = join(dir, "token");
+  writeFileSync(tokenFile, "eyJ.web.identity\n");
+  let aws: Aws;
+  const environment: AwsEnvironment = {
+    surroundings: awsSurroundings(http, () => aws, {
+      AWS_WEB_IDENTITY_TOKEN_FILE: tokenFile,
+      AWS_ROLE_ARN: ROLE_ARN,
+      AWS_EC2_METADATA_DISABLED: "true",
+      ...env,
+    }),
+  };
+  aws = new Aws(http, environment);
+  return { aws, tokenFile };
+}
+
+const fromSurroundings = (fields: { [key: string]: unknown } = {}) => pool({ credentials: undefined, ...fields });
+
+test("a web identity in the surroundings is exchanged with STS, unsigned", async () => {
+  const { http, requests } = stub(200, credentialsXml(3600));
+  const { aws } = webIdentity(http);
+  const credentials = await credentialsOf(aws, fromSurroundings());
+  assert.equal(credentials.accessKeyId, "ASIAASSUMED");
+  assert.equal(credentials.sessionToken, "assumed-token");
+  assert.deepEqual(params(requests[0]!), {
+    Version: "2011-06-15",
+    Action: "AssumeRoleWithWebIdentity",
+    RoleArn: ROLE_ARN,
+    RoleSessionName: "coflux",
+    WebIdentityToken: "eyJ.web.identity",
+  });
+  assert.equal(requests[0]!.headers!["authorization"], undefined);
+});
+
+test("a web identity is named by AWS_ROLE_SESSION_NAME, and uses the server's own region without the pool's", async () => {
+  const { http, requests } = stub(200, credentialsXml(3600));
+  const { aws } = webIdentity(http, { AWS_ROLE_SESSION_NAME: "coflux-server", AWS_REGION: "us-east-2" });
+  await credentialsOf(aws, fromSurroundings({ region: "" }));
+  assert.equal(requests[0]!.url, "https://sts.us-east-2.amazonaws.com/");
+  assert.equal(params(requests[0]!)["RoleSessionName"], "coflux-server");
+});
+
+test("a web identity is then what a pool's role is assumed with", async () => {
+  const { http, requests } = stub(200, credentialsXml(3600));
+  const { aws } = webIdentity(http);
+  await credentialsOf(aws, fromSurroundings({ roleArn: "arn:aws:iam::210987654321:role/other-account" }));
+  const [first, second] = requests;
+  assert.equal(params(first!)["Action"], "AssumeRoleWithWebIdentity");
+  assert.equal(params(second!)["Action"], "AssumeRole");
+  assert.equal(params(second!)["RoleArn"], "arn:aws:iam::210987654321:role/other-account");
+  assert.match(second!.headers!["authorization"]!, /Credential=ASIAASSUMED\//);
+});
+
+test("a web identity token that can't be read is an error rather than something to look past", async () => {
+  const { aws, tokenFile } = webIdentity(refuse);
+  rmSync(tokenFile);
+  const failure = await failureOf(credentialsOf(aws, fromSurroundings()));
+  assert.equal(failure.kind, "assume_role");
+  assert.equal(failure.kind === "assume_role" && failure.code, "token_unreadable");
+  assert.ok(failure.kind === "assume_role" && failure.message?.includes(tokenFile));
+});
+
+test("a web identity gives way to static credentials on the pool", async () => {
+  const { aws } = webIdentity(refuse);
+  assert.deepEqual(await credentialsOf(aws, pool()), STATIC);
+});
+
+test("a web identity's credentials are cached too", async () => {
+  const { http, requests } = stub(200, credentialsXml(3600));
+  const { aws } = webIdentity(http);
+  const first = await credentialsOf(aws, fromSurroundings());
+  assert.deepEqual(await credentialsOf(aws, fromSurroundings()), first);
+  assert.equal(requests.length, 1);
+});

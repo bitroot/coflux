@@ -61,6 +61,7 @@ export function route(
   const workflow = /^workspaces\/([^/]+)\/workflows\/(.+)\/([^/]+)$/.exec(path);
   if (workflow) {
     const [, workspace, module, target] = workflow as unknown as string[];
+    if (!workflowKnown(state, workspace!, module!, target!)) return null;
     return {
       root: [],
       group: QUEUE_GROUP,
@@ -390,9 +391,28 @@ function workflowConfiguration(definition: Stored): Json {
   };
 }
 
+// Whether a workflow is registered or has run, without which it isn't found.
+function workflowKnown(state: State, workspace: string, module: string, target: string): boolean {
+  const id = liveWorkspace(state, workspace);
+  if (id === undefined) return false;
+  const row = state.sql.get<{ targets: string }>(
+    "SELECT targets FROM manifests WHERE workspace_id = ? AND module = ?",
+    id,
+    module,
+  );
+  if (row && Object.hasOwn(JSON.parse(row.targets) as object, target)) return true;
+  return !!state.sql.get(
+    "SELECT 1 AS found FROM runs WHERE workspace_id = ? AND module = ? AND target = ? LIMIT 1",
+    id,
+    module,
+    target,
+  );
+}
+
 // The workflow as its module's manifest has it now, and its most recent runs.
 // A definition that's been dropped from the manifest is gone, as a fresh look
-// would find it.
+// would find it. One that's watched as it stops being registered, having never
+// run, is left empty rather than as it was.
 function workflowValue(
   state: State,
   workspace: string,
@@ -421,7 +441,6 @@ function workflowValue(
     target,
     MAX_WORKFLOW_RUNS,
   );
-  if (!definition && recent.length === 0) return undefined;
   const active = activeRuns(state, id, { module, target }).get(`${module}\0${target}`);
   const runs: { [id: string]: Json } = {};
   for (const run of recent) {

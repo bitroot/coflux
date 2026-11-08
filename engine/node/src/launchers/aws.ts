@@ -5,7 +5,7 @@
 // that isn't configured is passed over; one that is and fails is an error.
 
 import { readFile } from "node:fs/promises";
-import { type Aws, type Credentials, type HttpClient } from "@coflux/launchers";
+import { type Aws, AwsFailure, type Credentials, type HttpClient } from "@coflux/launchers";
 
 const CONTAINER_HOST = "http://169.254.170.2";
 const INSTANCE_METADATA = "http://169.254.169.254";
@@ -91,7 +91,14 @@ export function awsSurroundings(
       // Read on every refresh, since whoever projects it there rotates it.
       return aws().assumeRoleWithWebIdentity(
         roleArn,
-        () => readFile(tokenFile, "utf8"),
+        () =>
+          readFile(tokenFile, "utf8").catch((error: NodeJS.ErrnoException) => {
+            throw new AwsFailure({
+              kind: "assume_role",
+              code: "token_unreadable",
+              message: `${tokenFile}: ${error.code ?? error.message}`,
+            });
+          }),
         env["AWS_ROLE_SESSION_NAME"] || null,
         region || env["AWS_REGION"] || env["AWS_DEFAULT_REGION"] || null,
       );
