@@ -19,7 +19,7 @@ func TestCloseWaitsForAFlushInFlight(t *testing.T) {
 	}))
 	defer server.Close()
 
-	store := NewHTTPStore(server.URL, "", "", 100, 10*time.Millisecond, nil)
+	store := NewHTTPStore(server.URL, "", 100, 10*time.Millisecond, nil)
 	if err := store.Log(Entry{RunID: "R", ExecutionID: "R:1:1", WorkspaceID: "W", Message: "hello"}); err != nil {
 		t.Fatal(err)
 	}

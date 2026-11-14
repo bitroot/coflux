@@ -37,7 +37,7 @@ var (
 // runNative runs the server as a process of its own, rather than in Docker.
 // `settings` are its COFLUX_* variables, as for the Docker image.
 func runNative(binary string, port int, dataDir string, settings []string) error {
-	// Settings meant for the CLI, such as COFLUX_PROJECT, mustn't reach the server
+	// Settings meant for the CLI, such as COFLUX_TOKEN, mustn't reach the server
 	// from this process's environment: only those it's given here.
 	env := []string{}
 	for _, entry := range os.Environ() {

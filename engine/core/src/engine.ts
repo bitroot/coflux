@@ -803,6 +803,19 @@ export class Engine {
 
   http(request: HttpRequest): HttpResponse {
     const { state } = this;
+    // Someone who opens the server in a browser wants their project, which is
+    // in Studio. Studio finds it from the host, which names one project.
+    // Clients never ask for the root.
+    const { studioUrl } = state.config;
+    if (
+      studioUrl &&
+      request.method === "GET" &&
+      request.path === "/" &&
+      (request.headers["accept"] ?? "").includes("text/html")
+    ) {
+      const host = encodeURIComponent(request.headers["host"] ?? "");
+      return { status: 302, headers: { location: `${studioUrl}/open?host=${host}` } };
+    }
     const version = this.checkVersion(request.headers["x-api-version"]);
     if (version) return version;
     const data = request.path === "/logs" || request.path === "/metrics";

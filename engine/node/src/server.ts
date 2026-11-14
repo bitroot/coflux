@@ -20,6 +20,7 @@ import {
   corsHeaders,
   resolveProject,
   type RoutingConfig,
+  validProject,
 } from "@coflux/core";
 import type { DataConfig } from "@coflux/data";
 import { type WebSocket, WebSocketServer } from "ws";
@@ -462,13 +463,7 @@ export function start(config: ServerConfig): Promise<{ server: Server; stop(): v
   }
 
   function resolve(request: IncomingMessage) {
-    const header = request.headers["x-project"];
-    const url = new URL(request.url ?? "/", "http://localhost");
-    return resolveProject(
-      config.routing,
-      request.headers.host,
-      (Array.isArray(header) ? header[0] : header) ?? url.searchParams.get("project") ?? undefined,
-    );
+    return resolveProject(config.routing, request.headers.host);
   }
 
   function toRequest(request: IncomingMessage, body: string): HttpRequest {
@@ -631,11 +626,6 @@ export function start(config: ServerConfig): Promise<{ server: Server; stop(): v
     });
   });
 }
-
-// A project id as routing accepts one, which is what makes it safe to keep as a
-// directory name.
-const validProject = (id: string) =>
-  resolveProject({ project: id, publicHost: null }, undefined, undefined).ok;
 
 const bearer = (request: IncomingMessage) =>
   /^Bearer (.+)$/.exec(request.headers.authorization ?? "")?.[1]?.trim() ?? null;

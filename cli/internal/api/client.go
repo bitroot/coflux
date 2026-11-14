@@ -93,12 +93,11 @@ func apiError(statusCode int, body []byte) error {
 type Client struct {
 	baseURL string
 	token   string
-	project string
 	client  *http.Client
 }
 
 // NewClient creates a new API client
-func NewClient(host string, secure bool, token string, project string) *Client {
+func NewClient(host string, secure bool, token string) *Client {
 	scheme := "http"
 	if secure {
 		scheme = "https"
@@ -106,7 +105,6 @@ func NewClient(host string, secure bool, token string, project string) *Client {
 	return &Client{
 		baseURL: fmt.Sprintf("%s://%s", scheme, host),
 		token:   token,
-		project: project,
 		client:  &http.Client{},
 	}
 }
@@ -636,9 +634,6 @@ func (c *Client) setCommonHeaders(req *http.Request) {
 	}
 	if c.token != "" {
 		req.Header.Set("Authorization", "Bearer "+c.token)
-	}
-	if c.project != "" {
-		req.Header.Set("X-Project", c.project)
 	}
 }
 

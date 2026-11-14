@@ -24,27 +24,20 @@ function baseDomain(publicHost: string | null): string | null {
   return publicHost.slice(2).split(":")[0]!.toLowerCase();
 }
 
-export function resolveProject(
-  config: RoutingConfig,
-  host: string | undefined,
-  header: string | undefined,
-): Resolved {
+// Only the host says which project, never a header, as a Studio token is for a
+// host: were the project named separately, one project's token would get into
+// another on the same host.
+export function resolveProject(config: RoutingConfig, host: string | undefined): Resolved {
   const hostname = (host ?? "").split(":")[0]!.toLowerCase();
   const base = baseDomain(config.publicHost);
 
-  let fromHost: string | null = null;
-  if (base === null) {
-    fromHost = config.project;
-  } else if (hostname.endsWith(`.${base}`)) {
-    fromHost = hostname.slice(0, -base.length - 1);
-  } else if (hostname !== base) {
+  let project = config.project;
+  if (base !== null && hostname.endsWith(`.${base}`)) {
+    project = hostname.slice(0, -base.length - 1);
+  } else if (base !== null && hostname !== base) {
     return { ok: false, status: 400, error: "invalid_host" };
   }
 
-  if (fromHost && header && fromHost !== header) {
-    return { ok: false, status: 403, error: "project_mismatch" };
-  }
-  const project = fromHost ?? header;
   if (!project) {
     return base === null && !config.project
       ? { ok: false, status: 500, error: "not_configured" }
@@ -66,7 +59,7 @@ export function corsHeaders(
 ): Record<string, string> {
   const headers: Record<string, string> = {
     "access-control-allow-methods": "OPTIONS, GET, POST, PUT, PATCH, DELETE",
-    "access-control-allow-headers": "content-type,authorization,x-api-version,x-project,range",
+    "access-control-allow-headers": "content-type,authorization,x-api-version,range",
     "access-control-expose-headers": "content-length,content-range,accept-ranges",
     "access-control-max-age": "86400",
   };

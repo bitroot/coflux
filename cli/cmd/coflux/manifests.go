@@ -300,7 +300,7 @@ func runManifestsInspect(cmd *cobra.Command, args []string) error {
 	}
 
 	if manifestsInspectWatch {
-		return watchTopics(cmd.Context(), getHost(), isSecure(), token, getProject(),
+		return watchTopics(cmd.Context(), getHost(), isSecure(), token,
 			[]string{"workspaces/" + workspaceID + "/manifests"},
 			func(data []map[string]any) []string {
 				if data[0] == nil {

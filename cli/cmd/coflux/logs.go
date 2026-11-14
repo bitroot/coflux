@@ -224,7 +224,7 @@ func runLogs(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
-	lc := logclient.NewClient(baseURL, token, getProject())
+	lc := logclient.NewClient(baseURL, token)
 
 	if logsFollow {
 		return runLogsFollow(cmd, lc, params, labelMap)

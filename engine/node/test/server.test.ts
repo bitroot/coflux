@@ -9,7 +9,7 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { resolveProject } from "@coflux/core";
+import { resolveProject, validProject } from "@coflux/core";
 import { config, start } from "../src/server.ts";
 
 const TOKEN = "super-secret";
@@ -22,27 +22,43 @@ test("Studio is an allowed origin unless the origins are set, even to none", () 
   assert.deepEqual(config({ COFLUX_ALLOW_ORIGINS: "" }).allowOrigins, []);
 });
 
-test("a project id is one label of a hostname, and the configured project is enforced however it's named", () => {
+test("a project is named by its host alone, as one label of a hostname, and the configured project is enforced", () => {
   const multi = { project: null, publicHost: "%.example.com" };
   const single = { project: "p1", publicHost: "%.example.com" };
-  assert.deepEqual(resolveProject(multi, "p1.example.com", undefined), { ok: true, project: "p1" });
-  assert.deepEqual(resolveProject(multi, "P1.Example.com", undefined), { ok: true, project: "p1" });
-  assert.deepEqual(resolveProject(multi, "example.com", "p-2_x"), { ok: true, project: "p-2_x" });
-  for (const id of ["../x", "a/../p1", "a/b", ".", "..", "P1", "-a", "a-", "a.b", "x".repeat(64), "a\0"]) {
-    assert.deepEqual(resolveProject(multi, "example.com", id), {
+  const pinned = { project: "p1", publicHost: null };
+  assert.deepEqual(resolveProject(multi, "p1.example.com"), { ok: true, project: "p1" });
+  assert.deepEqual(resolveProject(multi, "P1.Example.com:7777"), { ok: true, project: "p1" });
+  assert.deepEqual(resolveProject(multi, "p-2_x.example.com"), { ok: true, project: "p-2_x" });
+  assert.deepEqual(resolveProject(multi, "example.com"), {
+    ok: false,
+    status: 400,
+    error: "project_required",
+  });
+  assert.deepEqual(resolveProject(multi, "other.com"), { ok: false, status: 400, error: "invalid_host" });
+  for (const id of ["-a", "a-", "a.b", "x".repeat(64)]) {
+    assert.deepEqual(resolveProject(multi, `${id}.example.com`), {
       ok: false,
       status: 400,
       error: "invalid_project",
     }, id);
   }
-  assert.deepEqual(resolveProject(multi, "a.b.example.com", undefined).ok, false);
-  assert.deepEqual(resolveProject(single, "example.com", "p2"), {
+  assert.equal(validProject("p-2_x"), true);
+  for (const id of ["../x", "a/../p1", "a/b", ".", "..", "P1", "-a", "a-", "a.b", "x".repeat(64), "a\0", ""]) {
+    assert.equal(validProject(id), false, id);
+  }
+  assert.deepEqual(resolveProject(single, "p2.example.com"), {
     ok: false,
     status: 403,
     error: "project_mismatch",
   });
-  assert.deepEqual(resolveProject(single, "example.com", "p1"), { ok: true, project: "p1" });
-  assert.deepEqual(resolveProject(single, "p2.example.com", undefined).ok, false);
+  assert.deepEqual(resolveProject(single, "p1.example.com"), { ok: true, project: "p1" });
+  assert.deepEqual(resolveProject(single, "example.com"), { ok: true, project: "p1" });
+  assert.deepEqual(resolveProject(pinned, "anything.test"), { ok: true, project: "p1" });
+  assert.deepEqual(resolveProject({ project: null, publicHost: null }, "anything.test"), {
+    ok: false,
+    status: 500,
+    error: "not_configured",
+  });
 });
 
 async function server() {
@@ -94,9 +110,15 @@ test("a project is only made for a request that a new project would let in", asy
   try {
     const projects = join(dataDir, "projects");
     const discover = (project: string, headers: Record<string, string> = {}) =>
-      send(port, "/api/discover", { headers: { host: "localhost", "x-project": project, ...headers } });
+      send(port, "/api/discover", { headers: { host: `${project}.localhost`, ...headers } });
 
     assert.equal((await discover("../escape")).status, 400);
+    // Only the host names a project.
+    const named = await send(port, "/api/discover?project=p1", {
+      headers: { host: "localhost", "x-project": "p1", authorization: `Bearer ${TOKEN}` },
+    });
+    assert.equal(named.status, 400);
+    assert.equal(existsSync(join(projects, "p1")), false);
     assert.equal((await discover("a/../p1")).status, 400);
     assert.equal(existsSync(join(dataDir, "escape")), false);
 

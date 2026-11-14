@@ -59,8 +59,8 @@ All optional.
 |---|---|---|
 | `PORT` | `7777` | |
 | `COFLUX_DATA_DIR` | `data` | Databases, archived runs, blobs and worker output |
-| `COFLUX_PROJECT` | `default` | Serves only this project |
-| `COFLUX_PUBLIC_HOST` | | The public host. Starting it with `%.`, as in `%.localhost:7777`, serves a project per subdomain |
+| `COFLUX_PROJECT` | `default` | Serves only this project, on any host |
+| `COFLUX_PUBLIC_HOST` | | The public host. Starting it with `%.`, as in `%.localhost:7777`, serves a project per subdomain, and then there's no default project |
 | `COFLUX_REQUIRE_AUTH` | `true` | `false` turns authentication off, for local use only |
 | `COFLUX_SUPER_TOKEN_HASH` | | SHA-256 hex of a token with full access |
 | `COFLUX_SECRET` | | Signs service tokens and encrypts secrets. Neither works without it |
@@ -71,6 +71,10 @@ All optional.
 | `COFLUX_CLI_PATH` | `coflux` | The CLI the process launcher runs |
 | `COFLUX_DATA_RETENTION_DAYS` | `30` | How long logs and metrics are kept, with `0` for ever |
 | `COFLUX_ARCHIVE_THRESHOLD` | 6 GB | Database size in bytes beyond which settled runs are archived |
+
+A request's project is the one its host names: the subdomain under a `%.` public host,
+or the `COFLUX_PROJECT` the server is pinned to. Nothing else in a request picks a
+project, so a Studio sign-in, which is for a host, is for one project.
 
 ## Development
 

@@ -1,6 +1,8 @@
 // Load against a running server, over the real worker protocol. Usage:
 //   npm run bench -- <port or URL> <project> <scenario> ...
-// COFLUX_TOKEN is sent as the bearer token, for a server that requires one.
+// The project is a subdomain of the URL's host, or of localhost for a port, as a
+// server knows a project only by its host. COFLUX_TOKEN is sent as the bearer
+// token, for a server that requires one.
 //
 // Workers here do no work: they answer as soon as they're told to run something,
 // which leaves the server as the only thing being measured.
@@ -11,13 +13,21 @@ import { setTimeout as sleep } from "node:timers/promises";
 import WebSocket from "ws";
 
 const [, , portArgument, project, scenario, ...rest] = process.argv;
-const base = /^\d+$/.test(portArgument!) ? `http://127.0.0.1:${portArgument}` : portArgument!;
+const local = /^\d+$/.test(portArgument!);
+const base = local ? `http://127.0.0.1:${portArgument}` : projectUrl(portArgument!);
 const socketBase = base.replace(/^http/, "ws");
 const token = process.env["COFLUX_TOKEN"];
 const headers: Record<string, string> = {
-  "x-project": project!,
+  // Not resolving `<project>.localhost`, which not every system does.
+  ...(local ? { host: `${project}.localhost:${portArgument}` } : {}),
   ...(token ? { authorization: `Bearer ${token}` } : {}),
 };
+
+function projectUrl(publicUrl: string) {
+  const url = new URL(publicUrl);
+  url.hostname = `${project}.${url.hostname}`;
+  return url.origin;
+}
 const agent = new (base.startsWith("https") ? https : http).Agent({
   keepAlive: true,
   maxSockets: 128,

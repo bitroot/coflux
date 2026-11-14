@@ -2748,3 +2748,22 @@ test("a Studio token's claims are read as UTF-8", async () => {
   const topic = as(harness, token, "GET", `/topics/workspaces/${staging}/runs/${runId}`).body;
   assert.deepEqual(topic.createdBy, { type: "user", externalId: "jöe-☃" });
 });
+
+test("a browser at the root is sent to Studio, to find the project by its host", () => {
+  const harness = new Harness(true, { studioUrl: "https://studio.test", project: "demo" });
+  const open = (accept: string) =>
+    harness.engine.http({
+      method: "GET",
+      path: "/",
+      query: {},
+      headers: { accept, host: "coflux.example.com:7777" },
+      body: "",
+    });
+  const browser = open("text/html,application/xhtml+xml,*/*;q=0.8");
+  assert.equal(browser.status, 302);
+  assert.equal(
+    browser.headers?.["location"],
+    "https://studio.test/open?host=coflux.example.com%3A7777",
+  );
+  assert.equal(open("application/json").status, 401, "only a browser");
+});

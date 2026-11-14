@@ -43,7 +43,7 @@ By default, the server runs in single-project mode with a project called "defaul
 coflux server --project myproject
 ```
 
-All requests are routed to this project regardless of the hostname used to connect.
+All requests are routed to this project regardless of the hostname used to connect, so workers and Studio just use the server's address (e.g., `localhost:7777`).
 
 ### Multi-project mode
 
@@ -55,7 +55,7 @@ docker run \
   ghcr.io/bitroot/coflux
 ```
 
-Workers and Studio connect using the project as a subdomain (e.g., `myproject.localhost:7777`).
+Workers and Studio connect using the project as a subdomain (e.g., `myproject.localhost:7777`). The host is the only way to choose a project: for the CLI, set it with `--host` or `host` in `coflux.toml`.
 
 ## Environment variables
 

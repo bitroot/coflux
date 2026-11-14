@@ -10,8 +10,7 @@ These flags are available on all commands:
 
 | Flag | Short | Default | Description |
 |------|-------|---------|-------------|
-| `--host` | | `localhost:7777` | Server host |
-| `--project` | | | Project ID |
+| `--host` | | `localhost:7777` | Server host (on a multi-project server, the project's subdomain, e.g. `myproject.localhost:7777`) |
 | `--token` | | | Authentication token |
 | `--team` | `-t` | | Team ID (for Studio auth) |
 | `--workspace` | `-w` | `default` | Workspace name |
