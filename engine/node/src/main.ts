@@ -10,7 +10,7 @@ const projects = routing.project
 console.log(`Coflux ${engine.version} on port ${settings.port}, serving ${projects}.`);
 console.log(`Data in ${settings.dataDir}.`);
 if (!engine.requireAuth) {
-  console.log("Authentication is off. Don't expose this server.");
+  console.log("Authentication is off. Don't expose this engine.");
 } else if (!engine.superTokenHash && !engine.studioTeams) {
   // Nothing could get in: service tokens need a token to create them.
   console.warn(

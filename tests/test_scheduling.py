@@ -245,7 +245,7 @@ def test_defer_deduplicates(worker):
 
         # Submit two tasks with same args and defer config.
         # The delay prevents either from being assigned before both are
-        # submitted, so the server sees both unassigned in the same tick
+        # submitted, so the engine sees both unassigned in the same tick
         # and defers one to the other.
         ref1 = ex0.conn.submit_task(
             ex0.execution_id,
@@ -281,7 +281,7 @@ def test_defer_deduplicates(worker):
 
 
 def test_suspend_and_resume(worker):
-    """Executor suspends, server creates retry, second attempt succeeds."""
+    """Executor suspends, engine creates retry, second attempt succeeds."""
     targets = [workflow("test", "suspendable")]
 
     with worker(targets) as ctx:
@@ -292,7 +292,7 @@ def test_suspend_and_resume(worker):
         ex0 = ctx.executor.next_execute()
 
         # Suspend (no execute_after = immediate retry).
-        # Server records suspension and aborts the executor.
+        # Engine records suspension and aborts the executor.
         ex0.conn.suspend(ex0.execution_id)
 
         # Second execute (retry after suspend) on fresh connection
@@ -314,7 +314,7 @@ def test_suspend_with_execute_after(worker):
         ex0 = ctx.executor.next_execute()
 
         # Suspend with execute_after 500ms in the future.
-        # Server records suspension and aborts the executor.
+        # Engine records suspension and aborts the executor.
         execute_after = int(time.time() * 1000) + 500
         suspend_time = time.time()
         ex0.conn.suspend(ex0.execution_id, execute_after=execute_after)
@@ -590,7 +590,7 @@ def test_poll_returns_value_when_ready(worker):
         ex1 = ctx.executor.next_execute()
         ex1.conn.complete(ex1.execution_id, value=99)
 
-        # Poll with a timeout so the server returns the value once it's processed
+        # Poll with a timeout so the engine returns the value once it's processed
         result = ex0.conn.poll(ex0.execution_id, ref, timeout_ms=5000)
         assert result["value"] == 99
 

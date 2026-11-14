@@ -91,7 +91,7 @@ type ExecuteRequestParams struct {
 	WorkingDir  string         `json:"working_dir,omitempty"`
 	Streams     *StreamsConfig `json:"streams,omitempty"`
 	// Checkpoints is the step's effective checkpoint state, resolved by the
-	// server and delivered eagerly so reads never need a round-trip. Values
+	// engine and delivered eagerly so reads never need a round-trip. Values
 	// take the same form as arguments — a blob-backed one has already been
 	// downloaded by the worker and arrives as a local file path.
 	Checkpoints map[string]*Value `json:"checkpoints,omitempty"`
@@ -332,7 +332,7 @@ type StreamWait struct {
 }
 
 // CatalogWait names the catalog path a suspended execution is waiting on.
-// The position to wait past is the execution's own view, which the server
+// The position to wait past is the execution's own view, which the engine
 // knows, so only the path travels.
 type CatalogWait struct {
 	Path string `json:"path"`
@@ -357,7 +357,7 @@ type CheckpointUpdateParams struct {
 
 // FlushParams for the flush request. Flushes everything buffered on the
 // execution's behalf — checkpoints, metrics and logs — and only responds once
-// it has reached the server, giving the adapter an explicit durability
+// it has reached the engine, giving the adapter an explicit durability
 // boundary.
 type FlushParams struct {
 	ExecutionID string `json:"execution_id"`
@@ -374,7 +374,7 @@ type RegisterGroupParams struct {
 
 // StreamRegisterParams for the stream_register request. Position is the
 // order in which the execution registered the stream (its k-th, from 0);
-// the server allocates the stream's index within its step and replies
+// the engine allocates the stream's index within its step and replies
 // with a StreamRegisterResult. Buffer is the optional backpressure
 // budget; nil means unbounded (no flow control). TimeoutMs is the
 // optional idle-timeout budget (milliseconds) — nil disables it.
@@ -436,7 +436,7 @@ type StreamCloseError struct {
 // `start, start+step, start+2·step, …` up to (but not including) `stop`.
 // Any chain of slice/partition/stride calls on the consumer side
 // composes into a single stride before the wire. `Prefetch` is the
-// adapter's delivery window: the server won't send more than this many
+// adapter's delivery window: the engine won't send more than this many
 // items beyond what the adapter has acknowledged.
 type StreamSubscribeParams struct {
 	ExecutionID    string         `json:"execution_id"` // consumer

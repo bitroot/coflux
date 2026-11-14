@@ -4,7 +4,7 @@ This page outlines the main concepts in Coflux.
 
 ## Projects
 
-A Coflux _server_ can host multiple _projects_. Data for each project is isolated from other projects, and orchestration is handled by a dedicated process for each project.
+A Coflux _engine_ can host multiple _projects_. Data for each project is isolated from other projects, and orchestration is handled by a dedicated process for each project.
 
 Consider using separate projects when:
 
@@ -27,9 +27,9 @@ For example, a `development` workspace could inherit from a `production` workspa
 
 ## Workers
 
-A _worker_ is a process that hosts _modules_ (collections of workflows/tasks). A worker connects to the server and is associated with a specific project and workspace. The worker waits for commands from the server telling it to execute specific tasks, and reports progress of these executions back to the server.
+A _worker_ is a process that hosts _modules_ (collections of workflows/tasks). A worker connects to the engine and is associated with a specific project and workspace. The worker waits for commands from the engine telling it to execute specific tasks, and reports progress of these executions back to the engine.
 
-This model of having workers connect to the server provides flexibility over where and how workers are run. During development a worker can run locally on a laptop, restarting automatically as code changes are made. Or multiple workers can run in the cloud, or on dedicated machines — or a combination. A worker can be started with specific environment variables associated with the deployment environment (e.g., production access keys).
+This model of having workers connect to the engine provides flexibility over where and how workers are run. During development a worker can run locally on a laptop, restarting automatically as code changes are made. Or multiple workers can run in the cloud, or on dedicated machines — or a combination. A worker can be started with specific environment variables associated with the deployment environment (e.g., production access keys).
 
 Each execution is run in an isolated process. The worker creates a number of 'warm' executor processes (with the module code loaded) ready to handle executions, so executions start in milliseconds.
 

@@ -80,7 +80,7 @@ func parseQueueEntries(data map[string]any) []queueEntry {
 // a stream — and an unrecognised kind still has to count, otherwise the status
 // falls through to "unknown" for an execution that is plainly waiting.
 func parseQueueDependency(raw any) (string, bool) {
-	// Pre-0.12 servers send bare execution IDs.
+	// Pre-0.12 engines send bare execution IDs.
 	if s, ok := raw.(string); ok {
 		return s, true
 	}

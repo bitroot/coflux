@@ -1,6 +1,6 @@
 """Tests for pool management and the process launcher.
 
-A pool with a process launcher causes the server to automatically start
+A pool with a process launcher causes the engine to automatically start
 worker processes when executions are submitted for matching modules.
 """
 
@@ -13,7 +13,7 @@ import pytest
 from support import cli
 from support.ecs import FakeEcs
 from support.executor import Executor
-from support.helpers import ADAPTER_SCRIPT, poll_result
+from support.helpers import ADAPTER_SCRIPT, api_post, poll_result, workspace_id
 from support.lambda_fake import FakeLambda
 from support.manifest import manifest, task, workflow
 from support.protocol import json_args
@@ -25,14 +25,14 @@ _RESULT_TIMEOUT = 15  # poll_result: result propagation
 
 
 @pytest.fixture
-def pool_env(server, project_id, tmp_path):
+def pool_env(engine, project_id, tmp_path):
     """Provide helpers for pool-based tests.
 
     Sets up an Executor and manifest file, and yields a context dict
     with everything needed to configure a pool and interact with
     launched workers.
     """
-    host = f"{project_id}.localhost:{server.port}"
+    host = f"{project_id}.localhost:{engine.port}"
     worker_dir = tmp_path / "pool-worker"
     worker_dir.mkdir()
     socket_path = str(worker_dir / "executor.sock")
@@ -95,7 +95,7 @@ def _setup_pool(
         **kwargs,
     )
 
-    # Register manifests so the server knows about the workflows
+    # Register manifests so the engine knows about the workflows
     adapter_str = ",".join(adapter)
     cli.manifests_register(*modules, adapter=adapter_str, host=host)
 
@@ -160,7 +160,7 @@ class TestProcessLauncher:
 
         resp = cli.submit("test/greet", '"world"', host=host)
 
-        # The server should launch a worker process which connects to our
+        # The engine should launch a worker process which connects to our
         # executor.  Wait for that connection.
         executor.wait_connections(1, timeout=_LAUNCH_TIMEOUT)
 
@@ -403,6 +403,60 @@ class TestCommonLauncherFields:
         assert pool["launcher"]["type"] == "process"
         assert pool["launcher"]["directory"] == str(pool_env["worker_dir"])
 
+    def test_engine_host_is_accepted_by_its_old_name(
+        self, pool_env, engine, project_id, tmp_path
+    ):
+        """``engineHost``/``engineSecure`` were ``serverHost``/``serverSecure``:
+        the old names are still accepted by the CLI and the API, and only the
+        new ones are given back."""
+        host = pool_env["host"]
+        _setup_pool(
+            pool_env,
+            [workflow("test", "greet")],
+            sets=["serverHost=old.example.com", "serverSecure=true"],
+        )
+        launcher = cli.pools_get("test-pool", host=host)["launcher"]
+        assert launcher["engineHost"] == "old.example.com"
+        assert launcher["engineSecure"] is True
+        assert "serverHost" not in launcher and "serverSecure" not in launcher
+
+        # The API takes the old names directly, the new one winning over the old.
+        api_post(
+            engine.port,
+            project_id,
+            "update_pool",
+            body={
+                "workspaceId": workspace_id(host),
+                "poolName": "test-pool",
+                "pool": {
+                    "launcher": {
+                        "serverHost": "ignored.example.com",
+                        "engineHost": "new.example.com",
+                        "serverSecure": False,
+                    }
+                },
+            },
+        )
+        launcher = cli.pools_get("test-pool", host=host)["launcher"]
+        assert launcher["engineHost"] == "new.example.com"
+        assert launcher["engineSecure"] is False
+
+        exported = cli.pools_export(host=host)
+        assert 'engine_host = "new.example.com"\n' in exported
+        assert "engine_secure = false\n" in exported
+        assert "server_" not in exported
+
+        path = tmp_path / "pools.toml"
+        path.write_text(
+            exported.replace("engine_host", "server_host").replace(
+                "engine_secure = false", "server_secure = true"
+            )
+        )
+        cli.pools_import(path, host=host)
+        launcher = cli.pools_get("test-pool", host=host)["launcher"]
+        assert launcher["engineHost"] == "new.example.com"
+        assert launcher["engineSecure"] is True
+
     def test_env_reaches_worker(self, pool_env):
         """Custom env vars set on a pool are visible in the launched worker."""
         host = pool_env["host"]
@@ -412,7 +466,7 @@ class TestCommonLauncherFields:
         # Use a marker file to prove env vars reach the adapter process.
         # The adapter script doesn't use env vars directly, but we can
         # verify the worker launches successfully with them set, since
-        # the server injects them into the process environment.
+        # the engine injects them into the process environment.
         marker = str(worker_dir / "env_marker.txt")
         targets = [workflow("test", "check_env")]
 
@@ -508,7 +562,7 @@ class TestWorkerReadiness:
     def test_slow_starting_worker_is_not_drained(self, pool_env):
         """A worker slower to start than the idle timeout still gets work.
 
-        The server creates the session when it launches the worker, but the
+        The engine creates the session when it launches the worker, but the
         worker can't accept anything until it has connected and declared
         its targets. Anything that measures idleness from before that point
         drains the worker while it is still starting, and it is stopped
@@ -531,7 +585,7 @@ class TestWorkerReadiness:
             socket_path,
         ]
 
-        # Comfortably longer than the server's 5s idle timeout.
+        # Comfortably longer than the engine's 5s idle timeout.
         slow_adapter = base_adapter + ["--discover-delay", "8"]
 
         cli.pools_create(

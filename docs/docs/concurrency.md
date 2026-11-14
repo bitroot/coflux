@@ -57,7 +57,7 @@ feature. Here the common case is "one of these at a time", so `params` defaults
 to `False`.
 
 :::note
-A `params=True` limit on a high-cardinality argument is harmless — the server
+A `params=True` limit on a high-cardinality argument is harmless — the engine
 only tracks executions that are actually running — but it also won't limit much,
 since each distinct argument tuple gets its own allowance.
 :::
@@ -104,7 +104,7 @@ An execution takes a permit when it's assigned to a worker, and releases it when
 its completion is recorded. In practice:
 
 - **Cache hits, deferred duplicates and memo hits never take one.** They're
-  resolved by the server without an execution ever reaching a worker.
+  resolved by the engine without an execution ever reaching a worker.
 - **Suspending releases the permit.** A [suspended](./suspense.md) execution
   isn't running, so it doesn't hold the limit; its successor re-acquires when it
   next becomes due.
@@ -118,7 +118,7 @@ its completion is recorded. In practice:
 - **A task producing a [stream](./streams.md) holds its permit until the stream
   has drained**, since that's when the execution completes.
 
-Held permits are derived from what's in the database, so a server restart
+Held permits are derived from what's in the database, so an engine restart
 doesn't leak them.
 
 ## Workflows

@@ -16,7 +16,7 @@ import (
 	"github.com/bitroot/coflux/cli/internal/version"
 )
 
-// reasonText renders the server's validation vocabulary. Anything not
+// reasonText renders the engine's validation vocabulary. Anything not
 // listed is printed as-is, so a new reason degrades to its own name
 // rather than disappearing.
 var reasonText = map[string]string{
@@ -32,7 +32,7 @@ var reasonText = map[string]string{
 	"reserved":      "uses a reserved name",
 }
 
-// flattenDetails turns the server's nested `details` into one line per
+// flattenDetails turns the engine's nested `details` into one line per
 // field: {"pools": {"mypool": {"launcher": {"region": "required"}}}}
 // becomes "pools.mypool.launcher.region: required".
 func flattenDetails(prefix string, details map[string]any) []string {
@@ -58,7 +58,7 @@ func flattenDetails(prefix string, details map[string]any) []string {
 	return lines
 }
 
-// apiError renders an error response. The server names the field it
+// apiError renders an error response. The engine names the field it
 // rejected and why, so print that rather than the raw JSON: a bad region
 // in a pool's launcher reads as
 //
@@ -89,7 +89,7 @@ func apiError(statusCode int, body []byte) error {
 	return fmt.Errorf("%s\n  %s", headline, strings.Join(lines, "\n  "))
 }
 
-// Client provides HTTP API access to the Coflux server
+// Client provides HTTP API access to the Coflux engine
 type Client struct {
 	baseURL string
 	token   string
@@ -442,7 +442,7 @@ func (c *Client) RevokeToken(ctx context.Context, externalID string) error {
 
 // Secrets API
 
-// SetSecretResult is what the server says about the secrets it has set -
+// SetSecretResult is what the engine says about the secrets it has set -
 // one entry per workspace pattern the value was stored for.
 type SetSecretResult struct {
 	Name    string `json:"name"`
@@ -727,13 +727,18 @@ func checkVersionMismatch(statusCode int, body []byte) error {
 	var errResp struct {
 		Error   string `json:"error"`
 		Details struct {
-			Server   string `json:"server"`
+			Engine   string `json:"engine"`
+			Server   string `json:"server"` // Older engines' name for engine
 			Expected string `json:"expected"`
 		} `json:"details"`
 	}
 	if json.Unmarshal(body, &errResp) == nil && errResp.Error == "version_mismatch" {
+		engineVersion := errResp.Details.Engine
+		if engineVersion == "" {
+			engineVersion = errResp.Details.Server
+		}
 		return &version.VersionMismatchError{
-			ServerVersion: errResp.Details.Server,
+			EngineVersion: engineVersion,
 			ClientVersion: version.APIVersion(),
 		}
 	}

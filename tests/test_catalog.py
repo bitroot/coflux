@@ -735,11 +735,11 @@ def test_select_on_two_paths_wakes_on_either(worker):
 # --- Epochs ---------------------------------------------------------------------
 
 
-def test_catalog_survives_epoch_rotation(isolated_server, tmp_path):
+def test_catalog_survives_epoch_rotation(isolated_engine, tmp_path):
     """The log is copied wholesale at rotation, ids and all, so numbering
     continues and old versions — and the values behind them — stay
     readable."""
-    server, host, project_id = isolated_server
+    engine, host, project_id = isolated_engine
     targets = [workflow("test", "main")]
 
     with managed_worker(targets, host, tmp_path) as executor:
@@ -749,7 +749,7 @@ def test_catalog_survives_epoch_rotation(isolated_server, tmp_path):
         assert ex.conn.catalog_publish_asset(ex.execution_id, "models/m", a1) == 1
         ex.conn.complete(ex.execution_id, value="done")
 
-        api_post(server.port, project_id, "rotate_epoch")
+        api_post(engine.port, project_id, "rotate_epoch")
 
         assert [v["number"] for v in cli.catalog_inspect("models/m", host=host)] == [1]
 
@@ -772,9 +772,9 @@ def test_catalog_survives_epoch_rotation(isolated_server, tmp_path):
         assert (download_dir / "a1.txt").read_text() == "one"
 
 
-def test_a_blocking_catalog_wait_survives_epoch_rotation(worker, server, project_id):
+def test_a_blocking_catalog_wait_survives_epoch_rotation(worker, engine, project_id):
     """A select blocked on a catalog handle is held in memory across a
-    rotation, which reassigns the workspace ids the server otherwise
+    rotation, which reassigns the workspace ids the engine otherwise
     keys by. The wait is keyed by external id, so the publish after the
     rotation still finds and wakes it."""
     targets = [workflow("test", "watcher"), workflow("test", "writer")]
@@ -793,7 +793,7 @@ def test_a_blocking_catalog_wait_survives_epoch_rotation(worker, server, project
         watcher.conn.send(msg)
         time.sleep(0.5)
 
-        api_post(server.port, project_id, "rotate_epoch")
+        api_post(engine.port, project_id, "rotate_epoch")
 
         ctx.submit("test", "writer")
         writer = ctx.executor.next_execute()

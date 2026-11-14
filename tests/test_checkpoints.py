@@ -249,7 +249,7 @@ def test_repeated_writes_coalesce(worker):
 
 
 def test_flush_is_acknowledged(worker):
-    """flush returns only once buffered state has reached the server."""
+    """flush returns only once buffered state has reached the engine."""
     targets = [workflow("test", "poller")]
 
     with worker(targets) as ctx:
@@ -257,7 +257,7 @@ def test_flush_is_acknowledged(worker):
 
         ex0 = ctx.executor.next_execute()
         # Two writes inside one throttle window: the second is buffered, and
-        # the flush is what gets it to the server.
+        # the flush is what gets it to the engine.
         ex0.conn.checkpoint_set(ex0.execution_id, cursor=1)
         ex0.conn.checkpoint_set(ex0.execution_id, cursor=2)
         resp = ex0.conn.flush(ex0.execution_id)
@@ -413,9 +413,9 @@ def test_workspace_inheritance(worker):
         ex3.conn.complete(ex3.execution_id, value="done")
 
 
-def test_survives_epoch_rotation(isolated_server, tmp_path):
+def test_survives_epoch_rotation(isolated_engine, tmp_path):
     """Rotation carries the effective checkpoint into the new epoch."""
-    server, host, project_id = isolated_server
+    engine, host, project_id = isolated_engine
     targets = [workflow("test", "poller")]
 
     with managed_worker(targets, host, tmp_path) as executor:
@@ -435,7 +435,7 @@ def test_survives_epoch_rotation(isolated_server, tmp_path):
         ex1.conn.complete(ex1.execution_id, value="done")
         poll_result(run_id, host)
 
-        api_post(server.port, project_id, "rotate_epoch")
+        api_post(engine.port, project_id, "rotate_epoch")
 
         cli.runs_rerun(step_id, host=host)
         ex2 = executor.next_execute()
@@ -446,14 +446,14 @@ def test_survives_epoch_rotation(isolated_server, tmp_path):
         assert result["value"]["data"] == "after-rotation"
 
 
-def test_reset_in_derived_workspace_survives_epoch_rotation(isolated_server, tmp_path):
+def test_reset_in_derived_workspace_survives_epoch_rotation(isolated_engine, tmp_path):
     """A reset in a derived workspace keeps masking the base after rotation.
 
     The tombstone is the only thing keeping the derived workspace's row-set
     non-empty, and an empty row-set falls back to the base — so discarding it
     at rotation would resurrect the value the reset removed.
     """
-    server, host, project_id = isolated_server
+    engine, host, project_id = isolated_engine
     targets = [workflow("test", "poller")]
 
     with managed_worker(targets, host, tmp_path / "base") as executor:
@@ -480,7 +480,7 @@ def test_reset_in_derived_workspace_survives_epoch_rotation(isolated_server, tmp
         ex1.conn.complete(ex1.execution_id, value="done")
         poll_result(run_id, host, workspace="derived")
 
-        api_post(server.port, project_id, "rotate_epoch")
+        api_post(engine.port, project_id, "rotate_epoch")
 
         cli.runs_rerun(step_id, host=host, workspace="derived")
         ex2 = executor.next_execute()

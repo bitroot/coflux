@@ -1,6 +1,6 @@
 # Assets
 
-An asset is a collection of files, which can be shared between tasks, inspected in Studio, and downloaded with the CLI. Individual files are uploaded to the configured [blob store](/blobs). The listing and metadata are uploaded to the Coflux server.
+An asset is a collection of files, which can be shared between tasks, inspected in Studio, and downloaded with the CLI. Individual files are uploaded to the configured [blob store](/blobs). The listing and metadata are uploaded to the Coflux engine.
 
 ## Creating assets
 
@@ -80,4 +80,4 @@ This is for formats that seek rather than read straight through — a Parquet fo
 
 An asset doesn't have to come from a run. Studio uploads files as an asset in two places: the Catalog page's **Publish**, which publishes it at a path, and the run dialog, where a parameter annotated `cf.Asset` gets a file field instead of a value field, so a workflow can be started against a file you have to hand.
 
-Either way the files are stored in the blob store first and the server is given their keys — the bytes never pass through it. Assets are content-addressed, so uploading the same files twice gives the same asset rather than a duplicate.
+Either way the files are stored in the blob store first and the engine is given their keys — the bytes never pass through it. Assets are content-addressed, so uploading the same files twice gives the same asset rather than a duplicate.

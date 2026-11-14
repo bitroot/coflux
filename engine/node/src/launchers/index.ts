@@ -20,7 +20,7 @@ import { ProcessLauncher } from "./process.ts";
 
 const SERVICE_ACCOUNT = "/var/run/secrets/kubernetes.io/serviceaccount";
 
-// The cluster the server itself runs in, through its service account.
+// The cluster the engine itself runs in, through its service account.
 async function inCluster(): Promise<Cluster | null> {
   if (!existsSync(`${SERVICE_ACCOUNT}/token`)) return null;
   const token = (await readFile(`${SERVICE_ACCOUNT}/token`, "utf8")).trim();

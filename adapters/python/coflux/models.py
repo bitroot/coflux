@@ -313,7 +313,7 @@ class AsyncStreamIterator(t.Protocol[T_co]):
 class Stream(t.Iterable[T], t.AsyncIterable[T]):
     """A handle to a stream produced by another execution.
 
-    Iterating a ``Stream`` opens a subscription with the server; items arrive
+    Iterating a ``Stream`` opens a subscription with the engine; items arrive
     pushed over the WebSocket and yield from the iterator. Each ``__iter__``
     starts a fresh subscription from sequence 0, so a stream can be iterated
     multiple times and each iteration sees the whole sequence.
@@ -333,7 +333,7 @@ class Stream(t.Iterable[T], t.AsyncIterable[T]):
 
     ``partition``, ``slice``, and ``stride`` return new ``Stream`` views
     with the stride adjusted. Chained calls compose into a single stride
-    on the wire — no server-side pipelining logic needed.
+    on the wire — no pipelining logic needed in the engine.
     """
 
     def __init__(

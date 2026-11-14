@@ -169,13 +169,38 @@ const SPECS: { [type: string]: Spec } = {
 };
 
 const COMMON: Spec = [
-  ["serverHost", string({ max: 200 })],
-  ["serverSecure", boolean],
+  ["engineHost", string({ max: 200 })],
+  ["engineSecure", boolean],
   ["adapter", stringList(1)],
   ["concurrency", integer(1)],
   ["env", envMap(false)],
   ["envSecrets", envMap(true)],
 ];
+
+// Launcher settings by the names they had before, with the new name winning
+// when both are given.
+const RENAMED: [string, string][] = [
+  ["serverHost", "engineHost"],
+  ["serverSecure", "engineSecure"],
+];
+
+function renameLegacy(launcher: Obj): Obj {
+  if (!RENAMED.some(([old]) => old in launcher)) return launcher;
+  const renamed: Obj = { ...launcher };
+  for (const [old, name] of RENAMED) {
+    if (!(old in renamed)) continue;
+    if (!(name in renamed)) renamed[name] = renamed[old]!;
+    delete renamed[old];
+  }
+  return renamed;
+}
+
+// A stored definition, which can predate a launcher setting's rename.
+export function readDefinition(json: string): Obj {
+  const definition = JSON.parse(json) as Obj;
+  const launcher = definition["launcher"];
+  return isObj(launcher) ? { ...definition, launcher: renameLegacy(launcher) } : definition;
+}
 
 // Flags that are only kept when they're set.
 const TRUE_ONLY = new Set(["insecure", "assignPublicIp"]);
@@ -186,7 +211,7 @@ function parseLauncher(state: State, value: Json): Parsed<Obj | null> {
   const type = value["type"] as string;
   const allowed = state.config.launcherTypes ?? [];
   if (!LAUNCHER_TYPES.includes(type) || !allowed.includes(type)) return { error: "invalid" };
-  const input = { ...value };
+  const input = renameLegacy({ ...value });
   // A lone ID is accepted where a list is expected, so `--set subnets=subnet-1`
   // works without JSON.
   if (type === "ecs") {
@@ -314,8 +339,8 @@ const LAUNCHER_PATCH: { [field: string]: (value: Json) => boolean } = {
   endpoint: (v) => typeof v === "string",
   function: (v) => typeof v === "string" && v !== "",
   qualifier: (v) => typeof v === "string" && LAMBDA_QUALIFIER.test(v),
-  serverHost: (v) => typeof v === "string",
-  serverSecure: (v) => typeof v === "boolean",
+  engineHost: (v) => typeof v === "string",
+  engineSecure: (v) => typeof v === "boolean",
   adapter: (v) => Array.isArray(v) && v.length > 0 && v.every((a) => typeof a === "string"),
   concurrency: (v) => Number.isInteger(v) && (v as number) >= 1,
   env: (v) =>
@@ -330,9 +355,10 @@ const LAUNCHER_PATCH: { [field: string]: (value: Json) => boolean } = {
     ),
 };
 
-function parseLauncherPatch(state: State, value: Json): Parsed<Json> {
-  if (value === null) return { ok: null };
-  if (!isObj(value)) return { error: "invalid" };
+function parseLauncherPatch(state: State, given: Json): Parsed<Json> {
+  if (given === null) return { ok: null };
+  if (!isObj(given)) return { error: "invalid" };
+  const value = renameLegacy(given);
   const patch: Obj = {};
   if ("type" in value) {
     const type = value["type"] as string;
@@ -524,7 +550,7 @@ export function updatePool(
     touchPool(state, workspace.id, name);
     return null;
   }
-  const pool = applyPatch(JSON.parse(row.definition) as Obj, patch);
+  const pool = applyPatch(readDefinition(row.definition), patch);
   if (pool === "type_change") return { status: 409, error: "type_change" };
   const missing = missingSecrets(state, workspace.name, pool);
   if (missing.length > 0) return secretsNotFound(missing);
@@ -565,7 +591,7 @@ function configValue(definition: Obj): Obj {
 export function getPools(state: State, workspaceId: number): { pools: Obj; hash: string } {
   const rows = poolRows(state, workspaceId);
   const pools: Obj = {};
-  for (const row of rows) pools[row.name] = configValue(JSON.parse(row.definition) as Obj);
+  for (const row of rows) pools[row.name] = configValue(readDefinition(row.definition));
   return { pools, hash: poolsHash(rows) };
 }
 
@@ -615,7 +641,7 @@ export function parsePools(state: State, value: Json | undefined): Parsed<{ [nam
 
 // As the topics show a pool.
 function poolValue(row: PoolRow): Json {
-  const { modules, provides, accepts, launcher, ...settings } = JSON.parse(row.definition) as Obj;
+  const { modules, provides, accepts, launcher, ...settings } = readDefinition(row.definition);
   return {
     modules: modules ?? [],
     provides: provides ?? {},

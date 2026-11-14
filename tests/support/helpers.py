@@ -12,7 +12,7 @@ from contextlib import contextmanager
 from . import cli
 from .executor import Executor
 from .manifest import manifest
-from .server import SUPER_TOKEN
+from .engine import SUPER_TOKEN
 
 ADAPTER_SCRIPT = os.path.join(os.path.dirname(__file__), "adapter.py")
 
@@ -49,7 +49,7 @@ def workspace_id(host, name="default"):
 
 
 def api_post(port, project_id, path, token=None, body=None):
-    """POST to a server management API endpoint, returning the decoded reply."""
+    """POST to an engine management API endpoint, returning the decoded reply."""
     if token is None:
         token = SUPER_TOKEN
     url = f"http://{project_id}.localhost:{port}/api/{path}"

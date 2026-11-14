@@ -79,7 +79,7 @@ class Checkpoint(Generic[T]):
         name: Checkpoint name, unique within the step. Can't start with
             ``_`` — that prefix is reserved for adapter-managed state.
         default: Value returned when the checkpoint has never been set, or has
-            been reset. Client-side only — the server never sees it. With a
+            been reset. Client-side only — the engine never sees it. With a
             declared type, validated as one here.
     """
 
@@ -221,10 +221,10 @@ class Checkpoint(Generic[T]):
 
 
 def flush() -> None:
-    """Block until buffered state has reached the server.
+    """Block until buffered state has reached the engine.
 
     Checkpoint writes are throttled and metrics and logs are batched; this
-    delivers whatever is outstanding and returns once the server has
+    delivers whatever is outstanding and returns once the engine has
     acknowledged it. Useful for pinning a checkpoint before a side effect that
     shouldn't be repeated::
 

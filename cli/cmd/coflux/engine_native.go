@@ -17,11 +17,11 @@ import (
 	"time"
 )
 
-// The server, built into a single executable, is published with each release as
-// coflux-server-<os>-<arch>.gz, with a .sha256 of that file alongside it.
-const serverReleaseURL = "https://github.com/bitroot/coflux/releases/download/v%s"
+// The engine, built into a single executable, is published with each release as
+// coflux-engine-<os>-<arch>.gz, with a .sha256 of that file alongside it.
+const engineReleaseURL = "https://github.com/bitroot/coflux/releases/download/v%s"
 
-// A stalled connection fails rather than hanging. The server is tens of
+// A stalled connection fails rather than hanging. The engine is tens of
 // megabytes, so its whole download is allowed far longer than a response takes
 // to start.
 var (
@@ -34,10 +34,10 @@ var (
 	checksumClient = &http.Client{Transport: downloadTransport, Timeout: time.Minute}
 )
 
-// runNative runs the server as a process of its own, rather than in Docker.
+// runNative runs the engine as a process of its own, rather than in Docker.
 // `settings` are its COFLUX_* variables, as for the Docker image.
 func runNative(binary string, port int, dataDir string, settings []string) error {
-	// Settings meant for the CLI, such as COFLUX_TOKEN, mustn't reach the server
+	// Settings meant for the CLI, such as COFLUX_TOKEN, mustn't reach the engine
 	// from this process's environment: only those it's given here.
 	env := []string{}
 	for _, entry := range os.Environ() {
@@ -61,7 +61,7 @@ func runNative(binary string, port int, dataDir string, settings []string) error
 	cmd.Stderr = os.Stderr
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	if err := cmd.Start(); err != nil {
-		return fmt.Errorf("failed to start server: %w", err)
+		return fmt.Errorf("failed to start the engine: %w", err)
 	}
 
 	sigCh := make(chan os.Signal, 1)
@@ -75,20 +75,20 @@ func runNative(binary string, port int, dataDir string, settings []string) error
 		if exitErr, ok := err.(*exec.ExitError); ok {
 			os.Exit(exitErr.ExitCode())
 		}
-		return fmt.Errorf("server exited with error: %w", err)
+		return fmt.Errorf("engine exited with error: %w", err)
 	}
 	return nil
 }
 
-// serverBinary returns the path to the server matching this CLI's version,
+// engineBinary returns the path to the engine matching this CLI's version,
 // downloading it the first time.
-func serverBinary(cliVersion string) (string, error) {
+func engineBinary(cliVersion string) (string, error) {
 	if cliVersion == "dev" || cliVersion == "" {
 		return "", fmt.Errorf("this is a development build of the CLI, so there's no released " +
-			"server to match it: build one with `npm --prefix engine run build:binary` and pass " +
-			"--binary engine/dist/coflux-server, or pass --docker to use Docker")
+			"engine to match it: build one with `npm --prefix engine run build:binary` and pass " +
+			"--binary engine/dist/coflux-engine, or pass --docker to use Docker")
 	}
-	base, path, err := serverSource(cliVersion)
+	base, path, err := engineSource(cliVersion)
 	if err != nil {
 		return "", err
 	}
@@ -96,35 +96,40 @@ func serverBinary(cliVersion string) (string, error) {
 		return path, nil
 	}
 
-	name := fmt.Sprintf("coflux-server-%s-%s.gz", runtime.GOOS, runtime.GOARCH)
-	fmt.Printf("Downloading the Coflux server (%s)...\n", cliVersion)
+	name := fmt.Sprintf("coflux-engine-%s-%s.gz", runtime.GOOS, runtime.GOARCH)
+	fmt.Printf("Downloading the Coflux engine (%s)...\n", cliVersion)
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0755); err != nil {
 		return "", fmt.Errorf("failed to create %s: %w", dir, err)
 	}
 	if err := download(base+"/"+name, path); err != nil {
-		return "", fmt.Errorf("failed to download the server: %w", err)
+		return "", fmt.Errorf("failed to download the engine: %w", err)
 	}
 	return path, nil
 }
 
-// serverSource returns where the server for a version is downloaded from, and
+// engineSource returns where the engine for a version is downloaded from, and
 // where it's kept once it has been. One fetched from elsewhere is kept apart,
 // so that it's never mistaken for the release, or the release for it.
-func serverSource(cliVersion string) (base string, path string, err error) {
+func engineSource(cliVersion string) (base string, path string, err error) {
 	cache, err := os.UserCacheDir()
 	if err != nil {
 		return "", "", fmt.Errorf("failed to find a cache directory: %w", err)
 	}
-	dir := filepath.Join(cache, "coflux", "server", cliVersion)
-	base = os.Getenv("COFLUX_SERVER_DOWNLOAD_URL")
+	dir := filepath.Join(cache, "coflux", "engine", cliVersion)
+	base = os.Getenv("COFLUX_ENGINE_DOWNLOAD_URL")
 	if base == "" {
-		base = fmt.Sprintf(serverReleaseURL, cliVersion)
+		if base = os.Getenv("COFLUX_SERVER_DOWNLOAD_URL"); base != "" {
+			fmt.Fprintln(os.Stderr, "warning: COFLUX_SERVER_DOWNLOAD_URL is deprecated; use COFLUX_ENGINE_DOWNLOAD_URL")
+		}
+	}
+	if base == "" {
+		base = fmt.Sprintf(engineReleaseURL, cliVersion)
 	} else {
 		source := sha256.Sum256([]byte(base))
-		dir = filepath.Join(cache, "coflux", "server", "custom", hex.EncodeToString(source[:8]), cliVersion)
+		dir = filepath.Join(cache, "coflux", "engine", "custom", hex.EncodeToString(source[:8]), cliVersion)
 	}
-	return base, filepath.Join(dir, "coflux-server"), nil
+	return base, filepath.Join(dir, "coflux-engine"), nil
 }
 
 // download fetches a gzipped executable and its checksum, and only puts it in
@@ -149,7 +154,7 @@ func download(url string, path string) error {
 	if err != nil {
 		return err
 	}
-	temporary, err := os.CreateTemp(filepath.Dir(path), "coflux-server-*")
+	temporary, err := os.CreateTemp(filepath.Dir(path), "coflux-engine-*")
 	if err != nil {
 		return err
 	}

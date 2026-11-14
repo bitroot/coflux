@@ -2,11 +2,11 @@
 
 These exercise the real adapter (``coflux.streams``) in-process, with a
 fake worker standing in for the far side of the adapter protocol: no
-server, no CLI, nothing on disk.
+engine, no CLI, nothing on disk.
 
 That's the mirror image of the repo-root ``tests/`` suite, which puppets
 the *adapter* (via the ``support/adapter.py`` shim) to test the real CLI
-and server. Both drive one side of the adapter/worker boundary and assert
+and engine. Both drive one side of the adapter/worker boundary and assert
 on the messages crossing it; which side is faked is what decides where a
 test belongs. Anything about what the adapter decides to send — acks,
 unsubscribes, when a subscription is released — belongs here, because the
@@ -16,7 +16,7 @@ observe it.
 The behaviour under test is that abandoning a stream mid-iteration
 releases the subscription, the way abandoning a generator closes it. It
 matters beyond tidiness: a subscription that stays open stops advancing
-its acknowledged position, and the server measures a producer's
+its acknowledged position, and the engine measures a producer's
 ``buffer`` against the *slowest* subscriber — so a consumer that walks
 away from a bounded stream pins its producer until the idle timeout
 fires, or forever if none was configured.
@@ -77,7 +77,7 @@ class _FakeContext:
         self.events.append(("release", publish))
 
     def stream_available(self, stream_id, sequence):
-        """Stands in for the server's answer. Tests set ``available`` to
+        """Stands in for the engine's answer. Tests set ``available`` to
         say what it should report; the default is "nothing there", which
         is what makes a consumer suspend."""
         self.probes.append((stream_id, sequence))
@@ -103,7 +103,7 @@ class _FakeDispatcher:
 
 
 class _Harness:
-    """Stands in for the server.
+    """Stands in for the engine.
 
     Delivers a fixed backlog (and optionally a closure) synchronously in
     response to the subscribe, so iteration never blocks on the queue and
@@ -122,7 +122,7 @@ class _Harness:
         self._close = None
 
     def serve(self, items, close=None):
-        """Queue what the server should push once subscribed. ``close`` is
+        """Queue what the engine should push once subscribed. ``close`` is
         a reason string, or None to leave the stream open."""
         self._items = items
         self._close = close
@@ -477,7 +477,7 @@ def test_cursor_lags_the_item_in_hand(harness):
 
 
 def test_resume_subscribes_at_the_cursor(harness):
-    """The server starts delivery at the cursor, rather than the consumer
+    """The engine starts delivery at the cursor, rather than the consumer
     reading a backlog in order to discard it."""
     harness.context.suspense_timeout = 30
     harness.context.checkpoints[CURSOR] = 2
@@ -524,10 +524,10 @@ def test_idle_stream_suspends_and_releases_the_subscription(harness):
     with pytest.raises(Suspending):
         list(Stream(PRODUCER_STREAM_ID))
 
-    # The local wait expired, then the server confirmed there was nothing.
+    # The local wait expired, then the engine confirmed there was nothing.
     assert harness.context.probes == [(PRODUCER_STREAM_ID, 0)]
     # No delay — the successor is gated on the stream instead, and the
-    # server releases it when the next item lands or the stream closes.
+    # engine releases it when the next item lands or the stream closes.
     assert harness.context.suspended == [(None, (PRODUCER_STREAM_ID, 0))]
     assert harness.unsubscribes == harness.subscribes
 
@@ -536,11 +536,11 @@ def test_the_server_decides_whether_to_suspend(harness):
     """An empty queue is not evidence that the stream is empty — items
     arrive asynchronously, so a consumer that checked locally would
     suspend before hearing anything, wake at once because the item had
-    been there all along, and repeat forever. The server is asked
+    been there all along, and repeat forever. The engine is asked
     instead, exactly as it is for a result."""
     harness.context.suspense_timeout = 0
     # Only the first item is delivered on subscribe; the second arrives
-    # after the server has been asked, which is the ordering that broke a
+    # after the engine has been asked, which is the ordering that broke a
     # consumer deciding for itself — it would have suspended here.
     harness.serve([[0, "a"]])
 
@@ -563,7 +563,7 @@ def test_the_server_decides_whether_to_suspend(harness):
 
 
 def test_zero_timeout_suspends_once_caught_up(harness):
-    """With nothing left, the server says so and the consumer suspends —
+    """With nothing left, the engine says so and the consumer suspends —
     once, gated on the sequence it is waiting for."""
     harness.context.suspense_timeout = 0
     harness.context.available = False
@@ -582,7 +582,7 @@ def test_zero_timeout_suspends_once_caught_up(harness):
 # --- holding writes while an item is in hand ---------------------------------
 #
 # Where there's a cursor, whatever the loop body derives from an item has to
-# reach the server in the same delta as the cursor advance that consumes it,
+# reach the engine in the same delta as the cursor advance that consumes it,
 # or a crash between the two leaves the successor counting on from a position
 # it never reached. These cover the iterator's half of that — when it takes a
 # hold and how it releases one.

@@ -30,8 +30,8 @@ var rootCmd = &cobra.Command{
 	Short: "CLI for the Coflux workflow engine",
 	Long: `This is a CLI for the Coflux workflow engine.
 
-It supports managing and interacting with the orchestration server, hosting
-workers, and authenticating with Studio.`,
+It supports managing and interacting with the Coflux engine, hosting workers,
+and authenticating with Studio.`,
 	Version:       version.Version,
 	SilenceErrors: true,
 	PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
@@ -58,7 +58,7 @@ func init() {
 
 	// Global flags
 	rootCmd.PersistentFlags().StringVarP(&cfgFile, "config", "c", "coflux.toml", "Path to configuration file")
-	rootCmd.PersistentFlags().StringP("host", "", "", "Server host")
+	rootCmd.PersistentFlags().StringP("host", "", "", "Engine host")
 	rootCmd.PersistentFlags().String("token", "", "Authentication token")
 	rootCmd.PersistentFlags().StringP("team", "t", "", "Team ID for Studio authentication")
 	rootCmd.PersistentFlags().StringP("workspace", "w", "", "Workspace name")
@@ -90,8 +90,8 @@ func init() {
 	submitCmd.GroupID = "core"
 	runsCmd.GroupID = "core"
 	setupCmd.GroupID = "core"
-	serverCmd.GroupID = "core"
-	rootCmd.AddCommand(workerCmd, submitCmd, runsCmd, setupCmd, serverCmd)
+	engineCmd.GroupID = "core"
+	rootCmd.AddCommand(workerCmd, submitCmd, runsCmd, setupCmd, engineCmd, legacyServerCmd)
 
 	// Auth commands
 	loginCmd.GroupID = "auth"
@@ -140,7 +140,7 @@ func initConfig(cmd *cobra.Command, args []string) error {
 
 	// The project used to be chosen apart from the host (sent as X-Project), but
 	// tokens are bound to a host, so the project is now only ever the host's.
-	// (`coflux server --project` is a different flag, local to that command.)
+	// (`coflux engine --project` is a different flag, local to that command.)
 	if cmd.Root().PersistentFlags().Changed("project") {
 		return projectRemovedError("--project")
 	}

@@ -17,8 +17,8 @@ class Suspending(BaseException):
     code can't swallow a suspension, the same protection ``SystemExit``
     provided before.
 
-    The handshake with the server deliberately happens *after* this has
-    unwound the body rather than at the suspend point. The server records
+    The handshake with the engine deliberately happens *after* this has
+    unwound the body rather than at the suspend point. The engine records
     a suspension as a completion, and a completed execution's checkpoint
     writes are rejected, so anything running during unwinding — ``finally``
     blocks, cancelled tasks — has to happen while the execution is still
@@ -43,7 +43,7 @@ class Suspending(BaseException):
 
 class RequestError(RuntimeError):
     """A request the execution made was refused — a catalog read of a
-    version it can't see, say — rather than failing to reach the server.
+    version it can't see, say — rather than failing to reach the engine.
     The refusal's code (``invalid_path``, ``invisible``, ...) is ``.code``;
     the message carries it too.
     """
@@ -78,13 +78,13 @@ class ExecutionTerminated(Exception):
 
     Distinct from ExecutionError, which wraps a user exception raised by
     the dependency's own code. Subclasses here represent reasons the
-    server decided the dependency would not complete normally (cancelled,
+    engine decided the dependency would not complete normally (cancelled,
     timed out, abandoned, crashed).
 
     Catch ExecutionTerminated to handle any of these uniformly::
 
         except ExecutionTerminated:
-            # any server-initiated termination
+            # any engine-initiated termination
             ...
 
     Or catch specific subclasses to distinguish causes.
@@ -108,7 +108,7 @@ class ExecutionTimeout(ExecutionTerminated):
 class ExecutionAbandoned(ExecutionTerminated):
     """Raised when a child execution was abandoned.
 
-    The server gave up on the execution — typically because the worker
+    The engine gave up on the execution — typically because the worker
     session expired (heartbeat missed) or the session was removed.
     """
 
@@ -239,7 +239,7 @@ def create_execution_error(error_type: str, error_message: str) -> ExecutionErro
 def raise_for_close(reason: str, error: dict | None) -> None:
     """Raise the appropriate exception for a stream-closed event.
 
-    The server carries a semantic reason atom rather than a fabricated
+    The engine carries a semantic reason atom rather than a fabricated
     exception type; we map it to the Python exception idiomatic for each
     case. Only ``"errored"`` carries an error dict — the producer's
     actual exception; other reasons raise a corresponding

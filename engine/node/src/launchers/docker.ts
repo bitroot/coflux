@@ -17,7 +17,7 @@ const API_VERSION = "v1.47";
 const LOG_TAIL_LINES = 20;
 const REQUEST_TIMEOUT_MS = 30_000;
 
-// Host networking is the one mode in which a worker can reach a server on the
+// Host networking is the one mode in which a worker can reach an engine on the
 // same machine without knowing how to address it. It isn't available
 // everywhere (Docker Desktop runs containers in a VM), so it's only a default.
 const DEFAULT_NETWORK_MODE = "host";

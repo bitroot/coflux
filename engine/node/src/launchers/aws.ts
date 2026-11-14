@@ -1,4 +1,4 @@
-// The server's own AWS credentials, for a pool that names none, found the way
+// The engine's own AWS credentials, for a pool that names none, found the way
 // the AWS SDKs look, in the same order: environment variables, a web identity
 // token (a service account's, on EKS), the container credentials endpoint (an
 // ECS task role), then instance metadata (an EC2 instance profile). A source

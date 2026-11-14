@@ -11,7 +11,7 @@ from .validation import type_adapter, type_name
 
 T = t.TypeVar("T")
 
-# Mirrors the server's rule (`Catalog.validate_path`): slash-separated
+# Mirrors the engine's rule (`Catalog.validate_path`): slash-separated
 # segments of `[A-Za-z0-9_.-]`, none empty, none `.` or `..`, at most 512
 # characters. Checked here so a typo fails where the handle is declared or
 # bound rather than as a refused request or a wait that never ends.

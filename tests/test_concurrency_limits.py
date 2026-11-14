@@ -2,7 +2,7 @@
 a permit is free.
 
 A gate is asserted by *not* receiving an execution: ``next_execute`` raising
-``TimeoutError`` means the server chose not to assign it. The worker's own
+``TimeoutError`` means the engine chose not to assign it. The worker's own
 concurrency is always set well above the limit under test, so it's the gate
 doing the holding and not a shortage of slots.
 """
@@ -37,7 +37,7 @@ def wait_for_single_gate(host, gate_type, timeout=30):
         try:
             queue = cli.queue(host=host)
         except Exception:
-            queue = {}  # server still coming back up
+            queue = {}  # engine still coming back up
 
         gated = {
             execution_id: gates[0]
@@ -493,14 +493,14 @@ def test_queue_topic_reports_gate(worker):
         assert ctx.result(resp["runId"])["value"]["data"] == "done"
 
 
-def test_ledger_rebuilt_on_server_restart(isolated_server, tmp_path):
+def test_ledger_rebuilt_on_engine_restart(isolated_engine, tmp_path):
     """A permit held across a restart is still held afterwards.
 
     Held permits aren't persisted as such — they're derived from the
     executions that have an assignment and no completion — so a restart has to
     reconstruct them rather than start from empty.
     """
-    server, host, _project_id = isolated_server
+    engine, host, _project_id = isolated_engine
     targets = [workflow("test", "limited", parameters=["x"], concurrency={"limit": 1})]
 
     with managed_worker(targets, host, tmp_path, concurrency=4) as executor:
@@ -511,12 +511,12 @@ def test_ledger_rebuilt_on_server_restart(isolated_server, tmp_path):
         with pytest.raises(TimeoutError):
             executor.next_execute(timeout=1)
 
-        server.stop()
+        engine.stop()
         time.sleep(0.5)
-        server.start()
+        engine.start()
 
         # The permit is derived from the holder's assignment-without-completion,
-        # so the rebuilt ledger is right as soon as the server is up - it does
+        # so the rebuilt ledger is right as soon as the engine is up - it does
         # not depend on the worker having reconnected. Asserted by reading the
         # gate rather than by watching for an absence of dispatch.
         _, gate = wait_for_single_gate(host, "concurrency")
@@ -536,7 +536,7 @@ def test_ledger_rebuilt_on_server_restart(isolated_server, tmp_path):
 
 
 def test_cache_hit_takes_no_permit(worker):
-    """A cached step resolves server-side without contending for the limit."""
+    """A cached step resolves in the engine without contending for the limit."""
     targets = [
         workflow("test", "main"),
         task("test", "compute", parameters=["x"]),

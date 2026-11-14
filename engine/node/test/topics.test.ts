@@ -93,7 +93,7 @@ const MANIFEST = { parameters: [{ name: "x" }], waitFor: [], delayMs: 0, instruc
 
 test("the workspace topics, kept up to date, match what they'd be built as afresh", () => {
   // Tokens need a secret to be signed with.
-  const harness = new Harness(false, { secret: "server-secret" });
+  const harness = new Harness(false, { secret: "engine-secret" });
   const { id: workspace } = harness.post("create_workspace", { name: "default" });
   harness.post("register_manifests", { workspaceId: workspace, manifests: { test: { ok: MANIFEST } } });
   const check = watch(harness, workspace);

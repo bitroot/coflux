@@ -62,7 +62,7 @@ test("a project is named by its host alone, as one label of a hostname, and the 
 });
 
 async function server() {
-  const dataDir = mkdtempSync(join(tmpdir(), "coflux-server-"));
+  const dataDir = mkdtempSync(join(tmpdir(), "coflux-engine-"));
   const { server, stop } = await start({
     port: 0,
     dataDir,

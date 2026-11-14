@@ -12,6 +12,7 @@
 
 import type { Launcher, LaunchResult, PollResult, StopResult } from "./host.ts";
 import { abandon } from "./lifecycle.ts";
+import { readDefinition } from "./pools.ts";
 import { resolveSecret } from "./secrets.ts";
 import { sha256, toHex } from "./hash.ts";
 import type { Launches, Pool, Queued, Session, State, Tags, Worker, WorkerState } from "./state.ts";
@@ -108,7 +109,7 @@ function cache(state: State, row: PoolRow): void {
   pools.set(row.name, {
     workspaceId: row.workspace_id,
     name: row.name,
-    definition: JSON.parse(row.definition) as Obj,
+    definition: readDefinition(row.definition),
     disabled: row.disabled === 1,
     launches: row.launches ? (JSON.parse(row.launches) as Launches) : {},
     launchedAt: pools.get(row.name)?.launchedAt ?? null,
@@ -545,9 +546,9 @@ function awsCredentials(value: string): Launcher["credentials"] | null {
 function launchEnv(state: State, workspace: string, token: string, launcher: Launcher) {
   const env: { [name: string]: string } = {
     COFLUX_HOST:
-      typeof launcher["serverHost"] === "string"
-        ? launcher["serverHost"]
-        : (state.config.serverHost ?? "localhost:7777"),
+      typeof launcher["engineHost"] === "string"
+        ? launcher["engineHost"]
+        : (state.config.engineHost ?? "localhost:7777"),
     COFLUX_WORKSPACE: workspace,
     COFLUX_SESSION: token,
   };
@@ -557,8 +558,8 @@ function launchEnv(state: State, workspace: string, token: string, launcher: Lau
   }
   const concurrency = launcherSetting(launcher as Obj, "concurrency");
   if (typeof concurrency === "number") env["COFLUX_WORKER_CONCURRENCY"] = String(concurrency);
-  if (typeof launcher["serverSecure"] === "boolean") {
-    env["COFLUX_SECURE"] = String(launcher["serverSecure"]);
+  if (typeof launcher["engineSecure"] === "boolean") {
+    env["COFLUX_SECURE"] = String(launcher["engineSecure"]);
   }
   if (isObj(launcher["env"])) Object.assign(env, launcher["env"]);
   return env;

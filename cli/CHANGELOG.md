@@ -7,17 +7,19 @@ Enhancements:
 - Adds the `launchPolicy`, `maxWorkers`, `maxExecutions` and `maxDuration` pool fields (exported as `launch_policy`, `max_workers`, `max_executions` and `max_duration`).
 - Adds the `idleTimeout` pool field, for how long a pool keeps an idle worker before stopping it (`--set idleTimeout=5m`, exported as `idle_timeout = "5m"`).
 - Adds `secrets set`, `secrets list` and `secrets delete`. Pools refer to secrets by name (`tokenSecret`, `credentialsSecret`, `envSecrets`) instead of holding credentials, so `pools export` no longer needs `--include-secrets`. Each secret is set for one or more workspace patterns, given as a required `--workspaces`, in the same language `tokens create --workspaces` uses.
-- The worker exits when the server asks it to (a `stop` command over its connection, sent to a pool worker that has been idle past its pool's timeout), draining in-flight executions first as it does on SIGTERM.
+- The worker exits when the engine asks it to (a `stop` command over its connection, sent to a pool worker that has been idle past its pool's timeout), draining in-flight executions first as it does on SIGTERM.
 
 Changes:
 
-- `coflux server` runs the server without Docker. It downloads the server executable matching the CLI's version the first time, and keeps it in the user cache directory. `--docker` (or `--image`) runs it in Docker as before, and `--binary` runs a given executable.
+- `coflux server` is now `coflux engine`, as the server is now called the engine. Its settings move with it: the `[server]` section of `coflux.toml` is `[engine]`, and `COFLUX_SERVER_*` variables are `COFLUX_ENGINE_*`. The old names still work for now, with a warning.
+- `coflux engine` runs the engine without Docker. It downloads the engine executable matching the CLI's version the first time, and keeps it in the user cache directory. `--docker` (or `--image`) runs it in Docker as before, and `--binary` runs a given executable.
 - A worker that stops while a batch of logs or metrics is still being sent waits for it, rather than exiting and losing it. `cf.flush()` waits for it too.
-- `coflux logs` orders what it prints by time, whatever order the server returns entries in.
-- A worker with nothing running doesn't send heartbeats. A worker that reconnects aborts any execution the server no longer lists as its own, and stops reporting an execution in heartbeats once its result has been queued.
+- `coflux logs` orders what it prints by time, whatever order the engine returns entries in.
+- A worker with nothing running doesn't send heartbeats. A worker that reconnects aborts any execution the engine no longer lists as its own, and stops reporting an execution in heartbeats once its result has been queued.
 - Durations are written as durations. `submit --delay` takes `30s` or `5m` rather than a bare number of seconds, and no longer accepts one; `logs.flush_interval` and `metrics.flush_interval` in `coflux.toml` are duration strings (`"500ms"`) rather than floats, and a bare number is now an error rather than being read as nanoseconds. Both need editing by hand.
-- Follows the server's rename of duration fields: the manifest and submission payloads carry `delayMs`, `timeoutMs`, `maxAgeMs`, `backoffMinMs` and `backoffMaxMs`, and the worker protocol carries `max_age_ms`, `backoff_min_ms` and `backoff_max_ms`. A CLI of this version needs a server of this version, as before.
-
+- Follows the engine's rename of duration fields: the manifest and submission payloads carry `delayMs`, `timeoutMs`, `maxAgeMs`, `backoffMinMs` and `backoffMaxMs`, and the worker protocol carries `max_age_ms`, `backoff_min_ms` and `backoff_max_ms`. A CLI of this version needs an engine of this version, as before.
+- A project is addressed by its host alone (`<project>.<host>`, or any host for an engine serving one project). `--project` and `project` in `coflux.toml` are removed, and using either is an error that says so.
+- The pool fields `serverHost` and `serverSecure` are `engineHost` and `engineSecure` (exported as `engine_host` and `engine_secure`). The old names are still accepted by `--set`, `--unset` and `pools import`.
 Fixes:
 
 - `manifests register` sends each target's timeout, as a worker registering its own manifests already did. Workflows registered this way had been left without one.

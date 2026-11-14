@@ -23,7 +23,7 @@ import (
 var workerCmd = &cobra.Command{
 	Use:   "worker [modules...]",
 	Short: "Start a Coflux worker",
-	Long: `Start a worker that connects to the Coflux server, registers discovered
+	Long: `Start a worker that connects to the Coflux engine, registers discovered
 targets, and executes workflows and tasks as assigned.
 
 Modules can be specified as arguments or via 'worker.modules' in coflux.toml.
@@ -54,7 +54,7 @@ var (
 
 func init() {
 	workerCmd.Flags().BoolVar(&workerWatch, "watch", false, "Watch for file changes and reload")
-	workerCmd.Flags().BoolVar(&workerRegister, "register", false, "Automatically register modules with the server")
+	workerCmd.Flags().BoolVar(&workerRegister, "register", false, "Automatically register modules with the engine")
 	workerCmd.Flags().BoolVar(&workerDev, "dev", false, "Enable development mode (implies --watch and --register)")
 	workerCmd.Flags().BoolVar(&workerAllModules, "all-modules", false, "Host every module in the working directory, ignoring 'worker.modules' in coflux.toml")
 	workerCmd.Flags().IntVar(&workerConcurrency, "concurrency", 0, "Number of concurrent executors (default: CPU count + 4)")
@@ -189,7 +189,7 @@ func runWorker(cmd *cobra.Command, args []string) error {
 		workerDone <- w.Run(ctx, modules, shouldRegister)
 	}()
 
-	// A stop the server asks for is handled the way a signal is: drain
+	// A stop the engine asks for is handled the way a signal is: drain
 	// what's running, then leave.
 	select {
 	case <-shutdownCh:

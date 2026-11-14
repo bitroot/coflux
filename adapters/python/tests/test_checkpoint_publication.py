@@ -1,7 +1,7 @@
 """Where checkpoint deltas get cut.
 
 Checkpoint state is one snapshot of a step's progress rather than a set of
-independent cells: the server stores an execution's row-set as a complete
+independent cells: the engine stores an execution's row-set as a complete
 snapshot and applies each delta in a transaction. So what decides whether
 the successor of a crashed or suspended execution reads a *coherent* state
 is where the deltas are cut — and one cut at an arbitrary point describes a
@@ -10,7 +10,7 @@ state the execution was never in.
 That only matters for state derived from something a replay can't re-read.
 A result resolves again; a stream item doesn't, so its position is recorded
 in a cursor, and the cursor and whatever the body derived from the item have
-to reach the server together. The context holds writes back while such an
+to reach the engine together. The context holds writes back while such an
 item is in hand and publishes them with the advance that consumes it.
 
 These cover the context's half of that — the holding, the coalescing, and

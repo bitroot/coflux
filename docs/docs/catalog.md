@@ -36,7 +36,7 @@ models = cf.Catalog("models/{name}")
 churn = models.at(name="churn")     # Catalog('models/churn')
 ```
 
-Nothing round-trips until a handle is used, and a handle with a placeholder still unbound refuses to be: `publish()`, `current()` and `next()` all raise. An invalid path, or a value that wouldn't make one, is a `ValueError` where the handle is declared or bound rather than a request the server refuses.
+Nothing round-trips until a handle is used, and a handle with a placeholder still unbound refuses to be: `publish()`, `current()` and `next()` all raise. An invalid path, or a value that wouldn't make one, is a `ValueError` where the handle is declared or bound rather than a request the engine refuses.
 
 A handle isn't a value: pass the path, or the value it holds, to a task, not the handle.
 
@@ -154,7 +154,7 @@ def retrain_on_publish():
     customers.next()             # suspends until a newer version lands
 ```
 
-Nothing is carried between attempts. The only thing the server holds for the suspended execution is what it's waiting for.
+Nothing is carried between attempts. The only thing the engine holds for the suspended execution is what it's waiting for.
 
 As with any suspension, the code before the wait runs again on resumption, so what it calls should be [memoised](./memoizing.md). Here that is what you want anyway: when a new dataset lands, `train` sees a new argument, misses the memo, and trains on the new data.
 
@@ -192,7 +192,7 @@ To make two steps agree on the same data, read it once and pass the value. A val
 
 Studio's Catalog page lists every path visible from the workspace with its latest version and its value, and the versions behind each path. A run shows what each execution published and read.
 
-It can also publish: **Publish** takes a path and either a JSON value or files to upload. Uploaded files become an [asset](./assets.md) — one file, several, or a folder, which becomes one entry per file keyed by its path within the folder. Archives are not expanded, so a zip you upload is a zip in the asset. The files go to the configured [blob store](./blobs.md) and the server is given their keys, so this works the same whichever store is configured — though a worker only sees the blobs if its own `coflux.toml` lists that store too.
+It can also publish: **Publish** takes a path and either a JSON value or files to upload. Uploaded files become an [asset](./assets.md) — one file, several, or a folder, which becomes one entry per file keyed by its path within the folder. Archives are not expanded, so a zip you upload is a zip in the asset. The files go to the configured [blob store](./blobs.md) and the engine is given their keys, so this works the same whichever store is configured — though a worker only sees the blobs if its own `coflux.toml` lists that store too.
 
 ```bash
 coflux catalog list [prefix]                        # paths and their latest versions

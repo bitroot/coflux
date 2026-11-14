@@ -1,17 +1,17 @@
-// Runs workers as processes on the server's own machine.
+// Runs workers as processes on the engine's own machine.
 //
 // What identifies a launched worker is its OS process: its pid, and when that
-// process started, as a fingerprint. A worker outlives a server that's killed,
-// and a restarted server has to tell its workers apart from unrelated
+// process started, as a fingerprint. A worker outlives an engine that's killed,
+// and a restarted engine has to tell its workers apart from unrelated
 // processes that have since been given the same pid, before it signals one.
 //
 // A worker's output goes to a file of its own rather than a pipe: a worker
 // writing to a pipe whose reader has died is killed for it, so piped workers
-// would die with a server that crashed. A worker this process started is
+// would die with an engine that crashed. A worker this process started is
 // supervised, and its exit status is to hand. One from before a restart is
 // only a pid, which still answers whether it's alive, and can still be
 // stopped, and its output is still in its file. Supervised workers are
-// stopped when the server stops, so that a server that's shut down cleanly
+// stopped when the engine stops, so that an engine that's shut down cleanly
 // doesn't leave them reconnecting to nothing.
 
 import { type ChildProcess, execFile, spawn } from "node:child_process";
@@ -189,7 +189,7 @@ export class ProcessLauncher implements WorkerLauncher {
   }
 }
 
-// The server's environment, less its own settings (its secret among them),
+// The engine's environment, less its own settings (its secret among them),
 // with what the worker needs on top.
 function workerEnv(env: { [name: string]: string }): NodeJS.ProcessEnv {
   const inherited = Object.fromEntries(

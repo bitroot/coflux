@@ -2,7 +2,7 @@
 
 The limit is enforced by the scheduler, so what's tested here is only the
 declaration: shorthand expansion, validation at decoration time, mapping
-parameter names to the indexes the server keys on, and the serialised shape.
+parameter names to the indexes the engine keys on, and the serialised shape.
 """
 
 from __future__ import annotations

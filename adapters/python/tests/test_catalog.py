@@ -1,10 +1,10 @@
 """The catalog API on the adapter side.
 
-The server owns the semantics — snapshots, numbering, visibility — and the
+The engine owns the semantics — snapshots, numbering, visibility — and the
 e2e suite covers those. This checks what the adapter itself decides: how a
 handle is declared and bound, that it is a handle and not a value, how the
 select handles are shaped, that ``next()`` is a suspension carrying the
-path, how ``current()`` and ``publish()`` turn the server's answers into
+path, how ``current()`` and ``publish()`` turn the engine's answers into
 values and numbers, and what a typed handle adds on either side.
 """
 
@@ -27,7 +27,7 @@ from coflux.serialization import serialize_value
 
 
 def test_a_handle_validates_the_path_up_front():
-    """The server's rule, applied at declaration, so a typo fails here
+    """The engine's rule, applied at declaration, so a typo fails here
     rather than as a wait that never ends."""
     for bad in ["", "/abs", "a//b", "a/../b", "a@1", "a:b", "a b", 1]:
         with pytest.raises(ValueError):
@@ -118,7 +118,7 @@ def test_a_handle_is_local_not_a_value():
 def test_request_error_is_part_of_the_public_api():
     import coflux as cf
 
-    error = cf.RequestError("invisible", "server error: invisible")
+    error = cf.RequestError("invisible", "engine error: invisible")
     assert error.code == "invisible"
     assert isinstance(error, RuntimeError)
 
@@ -127,7 +127,7 @@ def test_request_error_is_part_of_the_public_api():
 
 
 def test_a_handle_is_a_catalog_select_handle_without_a_position():
-    """The server fills the position in from the execution's own view."""
+    """The engine fills the position in from the execution's own view."""
     handle = Catalog("p/{q}").at(q="q")
     assert _handle_key(handle) == ("catalog", "p/q")
     assert _handle_wire(handle) == {"type": "catalog", "path": "p/q"}
@@ -340,7 +340,7 @@ def _churn_model(pydantic, **extra_fields):
 
 
 def test_a_typed_publish_stores_the_models_fields_as_plain_data(wire, monkeypatch):
-    """What goes to the server is a dict, encoded like any other — the
+    """What goes to the engine is a dict, encoded like any other — the
     asset inside it becomes a reference — so the catalog holds fields
     rather than an instance of this particular class."""
     pydantic = _pydantic()
@@ -451,7 +451,7 @@ def test_without_pydantic_the_type_only_informs_type_checkers(wire, monkeypatch)
 
 def test_next_suspends_with_the_path(monkeypatch):
     """``next()`` never returns: it raises the suspension signal carrying
-    the path, and the server gates the successor at the execution's own
+    the path, and the engine gates the successor at the execution's own
     view of it. No request goes out before the body has unwound."""
     ctx = ExecutorContext("E1")
     _install_context(monkeypatch, ctx)

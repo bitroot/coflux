@@ -101,14 +101,14 @@ def test_nested_arguments(worker):
     }
 
     def handler(eid, module, target, args):
-        # Server may encode dicts/lists in a structured format, so we don't
+        # Engine may encode dicts/lists in a structured format, so we don't
         # assert exact equality. Just verify the argument arrived.
         assert len(args) == 1
         assert args[0]["format"] == "json"
         return execution_result(eid, value=payload)
 
     with worker(targets, handler) as ctx:
-        # The result round-trips through the server and comes back as raw data
+        # The result round-trips through the engine and comes back as raw data
         result = ctx.run("test", "process", json.dumps(payload))
         assert result["value"] == payload
 

@@ -80,7 +80,7 @@ class Metric:
     """A metric descriptor that can record values against the current execution.
 
     Created via ``cf.Metric(...)``. The metric definition (metadata) is lazily
-    sent to the server on the first ``record()`` call in each execution.
+    sent to the engine on the first ``record()`` call in each execution.
     The object is serialisable and can be passed between executions.
 
     Args:

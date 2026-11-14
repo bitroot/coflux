@@ -305,7 +305,7 @@ func createBlobStoresFromViper(token string) ([]blob.Store, error) {
 		}
 	}
 
-	// Default to HTTP store at server
+	// Default to HTTP store at the engine
 	if len(stores) == 0 {
 		baseURL := fmt.Sprintf("%s://%s/blobs", map[bool]string{true: "https", false: "http"}[isSecure()], getHost())
 		stores = append(stores, blob.NewHTTPStore(baseURL, token))

@@ -1,7 +1,7 @@
 // What the AWS launchers share: credentials, signed requests, and reading an
 // error back out of a response.
 //
-// Credentials come from the secret a pool names, or else from the server's
+// Credentials come from the secret a pool names, or else from the engine's
 // own surroundings, and then through the role the pool names, if it does.
 // Assuming a role is a signed request to STS, so it's done here, for any
 // host. The surroundings are the host's to search (environment variables, a
@@ -17,7 +17,7 @@ import { parseJson } from "./util.ts";
 export type { Credentials };
 
 export interface AwsEnvironment {
-  // The server's own credentials, for a pool that names none, given the
+  // The engine's own credentials, for a pool that names none, given the
   // pool's region. Null for none. Throws `AwsFailure` for credentials that
   // are configured but can't be had.
   surroundings?: (region: string) => Promise<Credentials | null>;

@@ -150,7 +150,7 @@ func (s *HTTPStore) doFlush() {
 	}
 	s.mu.Unlock()
 
-	// Send to server
+	// Send to engine
 	if err := s.send(entries); err != nil {
 		s.logger.Error("failed to send logs", "error", err, "count", len(entries))
 		// Put entries back in buffer on failure
@@ -161,7 +161,7 @@ func (s *HTTPStore) doFlush() {
 }
 
 func (s *HTTPStore) send(entries []Entry) error {
-	// Format entries for the server API
+	// Format entries for the engine API
 	messages := make([]map[string]any, len(entries))
 	for i, e := range entries {
 		msg := map[string]any{

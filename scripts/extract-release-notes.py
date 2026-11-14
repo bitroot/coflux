@@ -14,7 +14,7 @@ from pathlib import Path
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 
 CHANGELOGS = [
-    ("Server", _REPO_ROOT / "engine/CHANGELOG.md"),
+    ("Engine", _REPO_ROOT / "engine/CHANGELOG.md"),
     ("CLI", _REPO_ROOT / "cli/CHANGELOG.md"),
     ("Python Adapter", _REPO_ROOT / "adapters/python/CHANGELOG.md"),
 ]

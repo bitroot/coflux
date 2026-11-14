@@ -225,7 +225,7 @@ func (e *Executor) WaitReady(ctx context.Context) error {
 }
 
 // ErrExecutorClosed is returned by Send once the executor's process has
-// been closed — by the server aborting the execution, a timeout, or the
+// been closed — by the engine aborting the execution, a timeout, or the
 // process exiting — so callers can tell a reply that has nowhere to go
 // from a delivery failure.
 var ErrExecutorClosed = errors.New("executor is closed")

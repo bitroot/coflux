@@ -13,9 +13,9 @@ def _discover_url(project_id, port):
     return f"http://{project_id}.localhost:{port}/api/discover"
 
 
-def test_discover_returns_api_version(server, project_id):
+def test_discover_returns_api_version(engine, project_id):
     """The discover endpoint should return both version and api_version."""
-    url = _discover_url(project_id, server.port)
+    url = _discover_url(project_id, engine.port)
     with urllib.request.urlopen(url) as resp:
         data = json.loads(resp.read())
 
@@ -28,9 +28,9 @@ def test_discover_returns_api_version(server, project_id):
     assert data["api_version"] == expected_api
 
 
-def test_version_mismatch_rejected(server, project_id):
-    """The server should reject requests with a mismatched API version."""
-    url = _discover_url(project_id, server.port)
+def test_version_mismatch_rejected(engine, project_id):
+    """The engine should reject requests with a mismatched API version."""
+    url = _discover_url(project_id, engine.port)
     req = urllib.request.Request(url, headers={"X-API-Version": "99.99"})
     try:
         urllib.request.urlopen(req)
@@ -39,20 +39,22 @@ def test_version_mismatch_rejected(server, project_id):
         assert e.code == 409
         data = json.loads(e.read())
         assert data["error"] == "version_mismatch"
+        assert "engine" in data["details"]
         assert "server" in data["details"]
+        assert data["details"]["server"] == data["details"]["engine"]
         assert data["details"]["expected"] == "99.99"
 
 
-def test_no_version_header_accepted(server, project_id):
+def test_no_version_header_accepted(engine, project_id):
     """Requests without a version header should be accepted."""
-    url = _discover_url(project_id, server.port)
+    url = _discover_url(project_id, engine.port)
     with urllib.request.urlopen(url) as resp:
         assert resp.status == 200
 
 
-def test_matching_version_accepted(server, project_id):
+def test_matching_version_accepted(engine, project_id):
     """Requests with a matching API version should be accepted."""
-    url = _discover_url(project_id, server.port)
+    url = _discover_url(project_id, engine.port)
 
     # First discover the API version
     with urllib.request.urlopen(url) as resp:

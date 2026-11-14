@@ -273,7 +273,7 @@ func runLogsFollow(cmd *cobra.Command, lc *logclient.Client, params url.Values, 
 	})
 }
 
-// byTimestamp orders entries by time. A server may return them in another
+// byTimestamp orders entries by time. An engine may return them in another
 // order, such as the order they arrived in.
 func byTimestamp(entries []logclient.LogEntry) {
 	sort.SliceStable(entries, func(i, j int) bool {

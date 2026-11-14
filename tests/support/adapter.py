@@ -22,7 +22,7 @@ def _hosted(module, names):
 def discover(args):
     # --discover-delay stands in for a worker that is slow to start: a big
     # import, or an image still being pulled. The worker has a session
-    # from the moment the server launches it, but can't say what it runs
+    # from the moment the engine launches it, but can't say what it runs
     # until this returns.
     if args.discover_delay:
         time.sleep(args.discover_delay)

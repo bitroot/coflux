@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"reflect"
 	"sort"
@@ -257,7 +258,7 @@ func runPoolsGet(cmd *cobra.Command, args []string) error {
 		if endpoint := getString(launcher, "endpoint"); endpoint != "" {
 			fmt.Printf("Endpoint: %s\n", endpoint)
 		}
-		printServerHost(launcher)
+		printEngineHost(launcher)
 		if adapter := getStringSlice(launcher, "adapter"); len(adapter) > 0 {
 			fmt.Printf("Adapter: %s\n", strings.Join(adapter, " "))
 		}
@@ -724,8 +725,29 @@ var launcherFields = map[string]bool{
 	"platformVersion": true, "credentialsSecret": true, "roleArn": true,
 	"roleExternalId": true, "endpoint": true,
 	"function": true, "qualifier": true,
-	"serverHost": true, "serverSecure": true, "adapter": true,
+	"engineHost": true, "engineSecure": true, "adapter": true,
 	"concurrency": true, "env": true, "envSecrets": true,
+}
+
+// legacyLauncherFields maps launcher fields' old names to their new ones.
+// The old names are still accepted, and the new name wins if both are given.
+var legacyLauncherFields = map[string]string{
+	"serverHost":   "engineHost",
+	"serverSecure": "engineSecure",
+}
+
+// renameLegacyLauncherFields replaces old launcher field names in place.
+func renameLegacyLauncherFields(launcher map[string]any) {
+	for old, name := range legacyLauncherFields {
+		value, ok := launcher[old]
+		if !ok {
+			continue
+		}
+		if _, given := launcher[name]; !given {
+			launcher[name] = value
+		}
+		delete(launcher, old)
+	}
 }
 
 // mapSubkeyFields lists launcher fields that support dotted sub-key access
@@ -788,10 +810,21 @@ func collectFieldOps(cmd *cobra.Command) ([]poolFieldOp, error) {
 	}
 
 	setValues, _ := cmd.Flags().GetStringArray("set")
+	setKeys := make(map[string]bool, len(setValues))
+	for _, kv := range setValues {
+		key, _, _ := strings.Cut(kv, "=")
+		setKeys[key] = true
+	}
 	for _, kv := range setValues {
 		key, val, hasVal := strings.Cut(kv, "=")
 		if !hasVal {
 			return nil, fmt.Errorf("invalid --set value %q: must be key=value", kv)
+		}
+		if name, ok := legacyLauncherFields[key]; ok {
+			if setKeys[name] {
+				continue
+			}
+			key = name
 		}
 		if !isValidFieldName(key) {
 			return nil, fmt.Errorf("unknown field %q", key)
@@ -809,6 +842,9 @@ func collectFieldOps(cmd *cobra.Command) ([]poolFieldOp, error) {
 
 	unsetValues, _ := cmd.Flags().GetStringArray("unset")
 	for _, key := range unsetValues {
+		if name, ok := legacyLauncherFields[key]; ok {
+			key = name
+		}
 		if !isValidFieldName(key) {
 			return nil, fmt.Errorf("unknown field %q", key)
 		}
@@ -1383,24 +1419,26 @@ func encodeProvides(provides any) string {
 	return strings.Join(parts, " ")
 }
 
-func printServerHost(launcher map[string]any) {
-	serverHost := getString(launcher, "serverHost")
-	serverSecure, hasSecure := launcher["serverSecure"].(bool)
-	if serverHost == "" && !hasSecure {
+func printEngineHost(launcher map[string]any) {
+	launcher = maps.Clone(launcher)
+	renameLegacyLauncherFields(launcher)
+	engineHost := getString(launcher, "engineHost")
+	engineSecure, hasSecure := launcher["engineSecure"].(bool)
+	if engineHost == "" && !hasSecure {
 		return
 	}
-	host := serverHost
+	host := engineHost
 	if host == "" {
 		host = "(default)"
 	}
 	if hasSecure {
 		protocol := "http"
-		if serverSecure {
+		if engineSecure {
 			protocol = "https"
 		}
-		fmt.Printf("Server host: %s (%s)\n", host, protocol)
+		fmt.Printf("Engine host: %s (%s)\n", host, protocol)
 	} else {
-		fmt.Printf("Server host: %s\n", host)
+		fmt.Printf("Engine host: %s\n", host)
 	}
 }
 
@@ -1493,8 +1531,8 @@ func encodeInlineValue(buf *bytes.Buffer, v any) error {
 var camelToSnake = map[string]string{
 	"dockerHost":            "docker_host",
 	"networkMode":           "network_mode",
-	"serverHost":            "server_host",
-	"serverSecure":          "server_secure",
+	"engineHost":            "engine_host",
+	"engineSecure":          "engine_secure",
 	"serviceAccount":        "service_account",
 	"apiServer":             "api_server",
 	"imagePullPolicy":       "image_pull_policy",
@@ -1525,6 +1563,9 @@ func init() {
 	for k, v := range camelToSnake {
 		snakeToCamel[v] = k
 	}
+	// Old names, read on import and renamed with the camelCase ones.
+	snakeToCamel["server_host"] = "serverHost"
+	snakeToCamel["server_secure"] = "serverSecure"
 }
 
 func apiPoolToTOML(pool map[string]any) map[string]any {
@@ -1573,6 +1614,8 @@ func apiPoolToTOML(pool map[string]any) map[string]any {
 }
 
 func apiLauncherToTOML(launcher map[string]any) map[string]any {
+	launcher = maps.Clone(launcher)
+	renameLegacyLauncherFields(launcher)
 	result := make(map[string]any)
 	for k, v := range launcher {
 		key := k
@@ -1658,6 +1701,7 @@ func tomlLauncherToAPI(launcher map[string]any) map[string]any {
 			result[k] = v
 		}
 	}
+	renameLegacyLauncherFields(result)
 	// Ensure concurrency is an integer (TOML int64 → JSON number)
 	if c, ok := result["concurrency"]; ok {
 		if i, ok := c.(int64); ok {

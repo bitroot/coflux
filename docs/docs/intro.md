@@ -11,7 +11,7 @@ You can use it to build data pipelines, coordinate background tasks, or orchestr
 ### Why Coflux?
 
 - **Plain Python**: Workflows are regular Python functions with decorators. They remain callable outside of Coflux, making them easy to test and debug.
-- **Self-hosted**: You run the server. Your data stays in your infrastructure.
+- **Self-hosted**: You run the engine. Your data stays in your infrastructure.
 - **Workspace inheritance**: Branch your production environment into development workspaces, re-run specific steps with real data, and experiment without affecting production.
 - **Live observation**: Studio provides a web UI for exploring run graphs, timelines, logs, and results in real time.
 
@@ -20,7 +20,7 @@ You can use it to build data pipelines, coordinate background tasks, or orchestr
 The following guide walks you through defining and running your first workflow:
 
 1. [Installing the CLI](./getting_started/install.md)
-2. [Starting the server](./getting_started/server.md)
+2. [Starting the engine](./getting_started/engine.md)
 3. [Defining a workflow](./getting_started/workflows.md)
 4. [Running a worker](./getting_started/workers.md)
 5. [Submitting a run](./getting_started/runs.md)

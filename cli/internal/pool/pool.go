@@ -13,7 +13,7 @@ import (
 	"github.com/bitroot/coflux/cli/internal/adapter"
 )
 
-// ExecutionHandler is called when an executor needs to interact with the server
+// ExecutionHandler is called when an executor needs to interact with the engine
 type ExecutionHandler interface {
 	// SubmitExecution submits a child execution
 	SubmitExecution(ctx context.Context, params *adapter.SubmitExecutionParams) (map[string]any, error)
@@ -48,13 +48,13 @@ type ExecutionHandler interface {
 	// RecordMetric records a metric data point
 	RecordMetric(ctx context.Context, executionID string, key string, value float64, at *float64) error
 	// SetCheckpoints records a checkpoint delta. Writes are throttled, so this
-	// returns before the delta necessarily reaches the server.
+	// returns before the delta necessarily reaches the engine.
 	SetCheckpoints(ctx context.Context, executionID string, set map[string]*adapter.Value, reset []string) error
 	// FlushCheckpoints delivers anything buffered for the execution and
-	// returns once the server has acknowledged it.
+	// returns once the engine has acknowledged it.
 	FlushCheckpoints(ctx context.Context, executionID string) error
 	// FlushBuffers delivers everything buffered on the execution's behalf —
-	// checkpoints, metrics and logs — and returns once the server has
+	// checkpoints, metrics and logs — and returns once the engine has
 	// acknowledged it.
 	FlushBuffers(ctx context.Context, executionID string) error
 	// ReportResult reports execution completion
@@ -65,16 +65,16 @@ type ExecutionHandler interface {
 	ReportTimeout(ctx context.Context, executionID string) error
 	// SubmitInput creates an input request and returns its external ID
 	SubmitInput(ctx context.Context, params *adapter.SubmitInputParams) (string, error)
-	// NotifyTerminated notifies the server that an execution's process has exited
+	// NotifyTerminated notifies the engine that an execution's process has exited
 	NotifyTerminated(ctx context.Context, executionID string) error
 	// StreamRegister declares an execution's k-th stream (`position`).
-	// The server allocates the stream's index within its step and decides
+	// The engine allocates the stream's index within its step and decides
 	// whether the registration resumes a stream paused by a suspend; the
 	// result carries the stream's id, its index and the head to sequence
 	// from. Buffer is the optional backpressure budget; nil means
 	// unbounded (no flow control). TimeoutMs is the optional idle-timeout
 	// budget (milliseconds); enforced at the worker/CLI, recorded by the
-	// server for display.
+	// engine for display.
 	StreamRegister(ctx context.Context, executionID string, position int, buffer *int, timeoutMs *int) (*adapter.StreamRegisterResult, error)
 	// StreamAppend appends an item to a stream. Sequence is worker-assigned,
 	// monotonic per stream — it identifies the item within its stream.
@@ -108,7 +108,7 @@ type Pool struct {
 	mu       sync.Mutex
 	warm     []*adapter.Executor          // idle, ready executors
 	busy     map[string]*adapter.Executor // executionID -> running executor
-	aborted  map[string]bool              // executions aborted by the server
+	aborted  map[string]bool              // executions aborted by the engine
 	draining bool                         // set during Drain: skip warm spawning, but still accept Execute
 	shutdown bool                         // set during Stop: refuse Execute entirely
 	cancel   context.CancelFunc
@@ -118,7 +118,7 @@ type Pool struct {
 	// Idle-timeout timers for registered streams. Registered when the
 	// adapter sends stream_register with a timeout_ms, reset on each
 	// stream_append, cleared on stream_close or execution end. On fire,
-	// the pool reports a close with reason="timeout" to the server and
+	// the pool reports a close with reason="timeout" to the engine and
 	// pushes stream_force_close to the adapter.
 	streamTimers *streamTimers
 }
@@ -148,7 +148,7 @@ func NewPool(adp adapter.Adapter, concurrency int, handler ExecutionHandler, log
 }
 
 // onStreamTimeout is invoked by the stream-timers registry when a
-// stream's idle deadline elapses. Reports the close to the server with
+// stream's idle deadline elapses. Reports the close to the engine with
 // reason="timeout" and notifies the adapter so its producer thread
 // stops trying to append. Runs on a goroutine owned by time.AfterFunc.
 func (p *Pool) onStreamTimeout(key streamKey) {
@@ -205,7 +205,7 @@ func (p *Pool) spawnExecutor(ctx context.Context) (*adapter.Executor, error) {
 }
 
 // SetStreamTimerPaused stops or restarts a producer stream's idle
-// countdown. The server pauses it while every consumer of the stream is
+// countdown. The engine pauses it while every consumer of the stream is
 // suspended waiting on it, so a consumer's nap can't time out the
 // producer it is waiting for.
 func (p *Pool) SetStreamTimerPaused(executionID string, index int, paused bool) {
@@ -213,7 +213,7 @@ func (p *Pool) SetStreamTimerPaused(executionID string, index int, paused bool) 
 }
 
 // Execute runs a target. Uses a warm executor if available, otherwise spawns
-// one on demand. Returns an error if spawning fails (caller should report to server).
+// one on demand. Returns an error if spawning fails (caller should report to engine).
 // timeoutMs, if > 0, enforces a wall-clock timeout on the execution.
 // streams (if non-nil) is the default stream config — forwarded to the
 // adapter so generator-bodied tasks and cf.stream(...) calls pick it up.
@@ -309,9 +309,9 @@ loop:
 				break
 			}
 
-			// If the execution was aborted by the server (e.g., after suspend),
+			// If the execution was aborted by the engine (e.g., after suspend),
 			// the process was killed intentionally. Don't report an error —
-			// the server already knows the execution state.
+			// the engine already knows the execution state.
 			p.mu.Lock()
 			aborted := p.aborted[executionID]
 			p.mu.Unlock()
@@ -366,15 +366,15 @@ loop:
 
 		case "checkpoint_update":
 			// Handled inline rather than dispatched async like the requests
-			// below, even though the leading-edge write does hit the server:
+			// below, even though the leading-edge write does hit the engine:
 			// deltas are last-write-wins per name, so two goroutines racing
 			// to merge them could leave the older value as the stored one.
-			// The server call is a short-lived orchestration call, and the
+			// The engine call is a short-lived orchestration call, and the
 			// throttle means at most one per window per execution.
 			p.handleCheckpointUpdate(execCtx, executionID, params, logger)
 
 		case "submit_execution", "select", "persist_asset", "get_asset", "catalog_publish", "catalog_get", "suspend", "cancel", "download_blob", "upload_blob", "submit_input", "flush", "stream_register":
-			// Dispatch async: these can block on the server (e.g. a
+			// Dispatch async: these can block on the engine (e.g. a
 			// `select` that waits for a child execution). Blocking the
 			// message loop here would stop us reading the adapter's
 			// subsequent messages — including stream_append from a
@@ -410,7 +410,7 @@ loop:
 		}
 	}
 
-	// Report timeout to the server if the execution timed out. execCtx is
+	// Report timeout to the engine if the execution timed out. execCtx is
 	// already past its deadline, so the flush goes via ctx.
 	if timedOut {
 		p.flushCheckpoints(ctx, executionID, "timeout", logger)
@@ -436,8 +436,8 @@ loop:
 	// be cancelled by a timeout.
 	p.flushCheckpoints(ctx, executionID, "termination", logger)
 
-	// Remove from busy tracking and notify server that the process has
-	// exited. This frees the concurrency slot on the server side.
+	// Remove from busy tracking and notify the engine that the process has
+	// exited. This frees the concurrency slot on the engine side.
 	p.finishExecution(executionID, nil)
 	p.handler.NotifyTerminated(ctx, executionID)
 
@@ -453,7 +453,7 @@ func (p *Pool) finishExecution(executionID string, execToClose *adapter.Executor
 	delete(p.aborted, executionID)
 	p.mu.Unlock()
 
-	// Drop any lingering stream timers for this execution. The server
+	// Drop any lingering stream timers for this execution. The engine
 	// will synthesise :lifecycle closures for streams still open at
 	// this point — we don't want a timer fire racing that.
 	p.streamTimers.ClearExecution(executionID)
@@ -501,7 +501,7 @@ func (p *Pool) handleExecutionResult(ctx context.Context, executionID string, pa
 	}
 
 	// A recurrent step's successor is created off the back of this, so a
-	// trailing write that hasn't reached the server yet would be lost to the
+	// trailing write that hasn't reached the engine yet would be lost to the
 	// next iteration.
 	p.flushCheckpoints(ctx, executionID, "result", logger)
 
@@ -541,7 +541,7 @@ func (p *Pool) handleExecutionError(ctx context.Context, executionID string, par
 // resumption — and the successor reads the checkpoint as it starts, so a
 // delta still sitting in the buffer at that point is one the successor may
 // miss. Where the report also records a completion (a timeout, say) it's worse
-// than a race: the server refuses checkpoint writes against a completed
+// than a race: the engine refuses checkpoint writes against a completed
 // execution, so a later flush is rejected outright and the delta is stranded
 // in a buffer nothing will drain.
 func (p *Pool) flushCheckpoints(ctx context.Context, executionID, before string, logger *slog.Logger) {
@@ -650,7 +650,7 @@ func (p *Pool) handleStreamClose(ctx context.Context, executionID string, params
 
 	// Clear the timer; harmless if none was registered. If the timer
 	// had already fired (Clear returns false), the timeout path has
-	// already reported the close and the server will dedupe this
+	// already reported the close and the engine will dedupe this
 	// forward via ``:already_closed``.
 	p.streamTimers.Clear(streamKey{req.ExecutionID, req.Index})
 
@@ -754,7 +754,7 @@ func (p *Pool) handleRequest(ctx context.Context, exec *adapter.Executor, method
 		if err != nil {
 			errInfo = &adapter.ErrorInfo{Code: "stream_register_error", Message: err.Error()}
 		} else {
-			// The idle timer is keyed by the server-allocated index, which
+			// The idle timer is keyed by the engine-allocated index, which
 			// is what the adapter's appends and closes carry from here on.
 			// It's per execution: a resumed stream's timer starts afresh
 			// with the resuming execution, and a suspension doesn't count
@@ -868,7 +868,7 @@ func (p *Pool) handleRequest(ctx context.Context, exec *adapter.Executor, method
 			errInfo = &adapter.ErrorInfo{Code: "parse_error", Message: err.Error()}
 			break
 		}
-		// The successor may be scheduled the moment the server records the
+		// The successor may be scheduled the moment the engine records the
 		// suspension, so anything still buffered has to land first — otherwise
 		// it resumes from a stale checkpoint.
 		p.flushCheckpoints(ctx, req.ExecutionID, "suspend", logger)
@@ -912,7 +912,7 @@ func (p *Pool) handleRequest(ctx context.Context, exec *adapter.Executor, method
 	}
 	if err := exec.SendResponse(id, result, errInfo); err != nil {
 		if errors.Is(err, adapter.ErrExecutorClosed) {
-			// The process is already gone — typically the server aborted
+			// The process is already gone — typically the engine aborted
 			// the execution after a select suspended, and its null reply
 			// raced the abort — so nobody is waiting for this response.
 			logger.Debug("response dropped, executor closed", "method", method, "id", id)
@@ -923,7 +923,7 @@ func (p *Pool) handleRequest(ctx context.Context, exec *adapter.Executor, method
 }
 
 // requestErrorInfo turns a handler error into the response's error info,
-// keeping a server-assigned code when there is one so the adapter can act
+// keeping an engine-assigned code when there is one so the adapter can act
 // on it rather than parse the message.
 func requestErrorInfo(err error, fallback string) *adapter.ErrorInfo {
 	var reqErr *adapter.RequestError
@@ -950,7 +950,7 @@ func (p *Pool) Abort(executionID string) error {
 	return nil
 }
 
-// PushToExecutor forwards a server-originated notification to the adapter
+// PushToExecutor forwards an engine-originated notification to the adapter
 // process handling the given execution. Used for stream_items / stream_closed
 // pushes and, later, stream_produce_until flow-control signals. Silently
 // no-ops if the execution isn't active — a late push after the adapter exited
@@ -975,7 +975,7 @@ func (p *Pool) PushToExecutor(executionID, method string, params any) error {
 // in-flight executions to finish on their own. A timeout of 0 means
 // wait indefinitely (until ctx is cancelled). Execute calls still
 // succeed during drain — late-arriving assignments (from the race
-// window between signalling the server and the server acting on it)
+// window between signalling the engine and the engine acting on it)
 // will start fresh executor processes and run normally. Returns the
 // number of executions still running when the drain ended (0 if
 // everything finished cleanly). Safe to call multiple times.

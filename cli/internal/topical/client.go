@@ -11,7 +11,7 @@ import (
 	topical "github.com/joefreeman/topical/client_go"
 )
 
-// Connect establishes a Topical WebSocket connection to the Coflux server.
+// Connect establishes a Topical WebSocket connection to the Coflux engine.
 // Authentication uses the bearer token subprotocol convention.
 func Connect(ctx context.Context, host string, secure bool, token string) (*topical.Client, error) {
 	scheme := "ws"

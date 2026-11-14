@@ -306,7 +306,7 @@ export interface ServerConfig {
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 
-// Set when the server is built into a single executable, which has no files of its
+// Set when the engine is built into a single executable, which has no files of its
 // own to read the version from.
 declare const COFLUX_VERSION: string | undefined;
 
@@ -318,7 +318,7 @@ export function config(env: NodeJS.ProcessEnv): ServerConfig {
   const minor = /^0\.(\d+)/.exec(version)?.[1];
   const major = /^(\d+)\./.exec(version)?.[1];
   // With nothing to say which project a request is for, there's one, as
-  // `coflux server` sets up. Otherwise every request would be refused.
+  // `coflux engine` sets up. Otherwise every request would be refused.
   const project =
     env["COFLUX_PROJECT"] ?? (env["COFLUX_PUBLIC_HOST"]?.startsWith("%") ? null : "default");
   // Rather than refusing every request.
@@ -353,8 +353,8 @@ export function config(env: NodeJS.ProcessEnv): ServerConfig {
 }
 
 // What a project's launched workers connect to: the public host, with the
-// project in place of a `%`, or else this server.
-function serverHost(config: ServerConfig, project: string): string {
+// project in place of a `%`, or else this engine.
+function engineHost(config: ServerConfig, project: string): string {
   const { publicHost } = config.routing;
   if (publicHost) return publicHost.replace("%", project);
   return config.port === 80 || config.port === 443 ? "localhost" : `localhost:${config.port}`;
@@ -408,7 +408,7 @@ export function start(config: ServerConfig): Promise<{ server: Server; stop(): v
   const engineConfig = (id: string): EngineConfig => ({
     ...config.engine,
     project: id,
-    serverHost: serverHost(config, id),
+    engineHost: engineHost(config, id),
   });
 
   function project(id: string): Project {

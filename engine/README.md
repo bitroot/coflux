@@ -1,12 +1,12 @@
 # Coflux engine
 
-The Coflux server.
+What workers, the CLI and Studio connect to. It orchestrates runs, and keeps their data.
 
 - `core/`: the orchestration engine. It has no access to Node: everything it needs
   from where it runs goes through `host.ts`.
 - `data/`: logs, metrics and blobs, kept apart from orchestration.
 - `launchers/`: the Kubernetes, ECS and Lambda launchers, which only need `fetch`.
-- `node/`: the self-hosted server, with the process and Docker launchers.
+- `node/`: the self-hosted engine, on Node, with the process and Docker launchers.
 - `bench/`: a load generator, for either host.
 
 ## Running it locally
@@ -14,28 +14,28 @@ The Coflux server.
 The simplest way is through the CLI, with nothing else installed:
 
 ```bash
-coflux server --no-auth
+coflux engine --no-auth
 ```
 
-It downloads the server matching the CLI's version the first time, keeps it in the
+It downloads the engine matching the CLI's version the first time, keeps it in the
 user cache directory, and runs it on port 7777 with its data in `./data`. Workers that
 pools launch with the process launcher run on this machine. With `--docker` the CLI
-runs the server in Docker instead.
+runs the engine in Docker instead.
 
-A development build of the CLI has no released server to match, so build one and
+A development build of the CLI has no released engine to match, so build one and
 point the CLI at it:
 
 ```bash
 npm --prefix engine install
 npm --prefix engine run build:binary
-coflux server --binary engine/dist/coflux-server --no-auth
+coflux engine --binary engine/dist/coflux-engine --no-auth
 ```
 
 Or run it straight from source, with Node 26:
 
 ```bash
 npm --prefix engine install
-COFLUX_REQUIRE_AUTH=false npm --prefix engine run server
+COFLUX_REQUIRE_AUTH=false npm --prefix engine start
 ```
 
 It listens on port 7777, serves one project called `default`, and keeps its data in
@@ -48,7 +48,7 @@ docker build -t coflux .
 docker run -p 7777:7777 -v "$(pwd)/data:/data" -e COFLUX_REQUIRE_AUTH=false coflux
 ```
 
-`coflux server --image <image id>` runs a local image too. Pass the `sha256:` id from
+`coflux engine --image <image id>` runs a local image too. Pass the `sha256:` id from
 `docker image inspect`, because the CLI only skips pulling for those.
 
 ## Settings
@@ -73,7 +73,7 @@ All optional.
 | `COFLUX_ARCHIVE_THRESHOLD` | 6 GB | Database size in bytes beyond which settled runs are archived |
 
 A request's project is the one its host names: the subdomain under a `%.` public host,
-or the `COFLUX_PROJECT` the server is pinned to. Nothing else in a request picks a
+or the `COFLUX_PROJECT` the engine is pinned to. Nothing else in a request picks a
 project, so a Studio sign-in, which is for a host, is for one project.
 
 ## Development
@@ -82,12 +82,12 @@ project, so a Studio sign-in, which is for a host, is for one project.
 npm --prefix engine run typecheck
 npm --prefix engine test
 
-# The e2e suite, which runs the server from source
+# The e2e suite, which runs the engine from source
 go build -C cli -o coflux ./cmd/coflux
 COFLUX_BIN=cli/coflux pytest tests -n auto --timeout=120
 
 # Or against a built executable
-COFLUX_SERVER_COMMAND=engine/dist/coflux-server \
+COFLUX_ENGINE_COMMAND=engine/dist/coflux-engine \
   COFLUX_BIN=cli/coflux pytest tests -n auto --timeout=120
 ```
 

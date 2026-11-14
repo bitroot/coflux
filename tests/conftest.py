@@ -13,7 +13,7 @@ from support.helpers import (
     poll_result,
     workspace_id,
 )
-from support.server import ManagedServer
+from support.engine import ManagedEngine
 
 
 class WorkerContext:
@@ -229,11 +229,11 @@ class WorkerContext:
 
 
 def pytest_configure(config):
-    """Start a shared test server (runs on the controller and in non-xdist mode).
+    """Start a shared test engine (runs on the controller and in non-xdist mode).
 
     The data directory comes from pytest's temp-dir machinery rather than
     `tempfile.mkdtemp`, so that something owns it: the last few runs are
-    kept, which leaves a failed run's server data there to inspect, and
+    kept, which leaves a failed run's engine data there to inspect, and
     older ones are collected. A directory made with `mkdtemp` is never
     anyone's to remove, so it simply accumulates.
 
@@ -243,32 +243,32 @@ def pytest_configure(config):
     """
     if not hasattr(config, "workerinput"):
         factory = TempPathFactory.from_config(config, _ispytest=True)
-        srv = ManagedServer(str(factory.mktemp("shared-server")))
+        srv = ManagedEngine(str(factory.mktemp("shared-engine")))
         srv.start()
-        config._server = srv
+        config._engine = srv
 
 
 def pytest_configure_node(node):
-    """Pass server port to each xdist worker."""
-    node.workerinput["server_port"] = node.config._server.port
+    """Pass engine port to each xdist worker."""
+    node.workerinput["engine_port"] = node.config._engine.port
 
 
 def pytest_unconfigure(config):
-    """Stop the shared test server (runs on the controller and in non-xdist mode)."""
-    srv = getattr(config, "_server", None)
+    """Stop the shared test engine (runs on the controller and in non-xdist mode)."""
+    srv = getattr(config, "_engine", None)
     if srv:
         srv.stop()
 
 
 @pytest.fixture(scope="session")
-def server(request):
+def engine(request):
     if hasattr(request.config, "workerinput"):
-        # xdist worker — server is running on the controller.
-        port = request.config.workerinput["server_port"]
-        return ManagedServer("", port=port)
+        # xdist worker — engine is running on the controller.
+        port = request.config.workerinput["engine_port"]
+        return ManagedEngine("", port=port)
     else:
-        # No xdist — server was started in pytest_configure.
-        return request.config._server
+        # No xdist — engine was started in pytest_configure.
+        return request.config._engine
 
 
 @pytest.fixture
@@ -277,15 +277,15 @@ def project_id():
 
 
 @pytest.fixture
-def isolated_server(tmp_path):
-    """A dedicated server + project for tests that need their own server instance.
+def isolated_engine(tmp_path):
+    """A dedicated engine + project for tests that need their own engine instance.
 
-    Yields ``(server, host, project_id)``.  The default workspace is created
-    automatically.  Tests may call ``server.stop()`` / ``server.start()`` to
+    Yields ``(engine, host, project_id)``.  The default workspace is created
+    automatically.  Tests may call ``engine.stop()`` / ``engine.start()`` to
     simulate restarts — the fixture cleans up on exit.
     """
     pid = f"test-{uuid.uuid4().hex[:12]}"
-    srv = ManagedServer(str(tmp_path / "data"))
+    srv = ManagedEngine(str(tmp_path / "data"))
     srv.start()
     host = f"{pid}.localhost:{srv.port}"
     cli.workspaces_create("default", host=host)
@@ -296,7 +296,7 @@ def isolated_server(tmp_path):
 
 
 @pytest.fixture
-def worker(server, project_id, tmp_path):
+def worker(engine, project_id, tmp_path):
     _worker_count = 0
 
     @contextmanager
@@ -314,7 +314,7 @@ def worker(server, project_id, tmp_path):
             handler = lambda eid, module, target, args: None
         _worker_count += 1
 
-        host = f"{project_id}.localhost:{server.port}"
+        host = f"{project_id}.localhost:{engine.port}"
         worker_dir = tmp_path / f"worker-{_worker_count}"
 
         with managed_worker(

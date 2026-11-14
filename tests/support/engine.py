@@ -1,4 +1,4 @@
-"""Managed server for integration tests."""
+"""Managed engine for integration tests."""
 
 import hashlib
 import os
@@ -20,11 +20,11 @@ def _find_free_port():
 
 
 def _wait_for_ready(port, token=None, timeout=15):
-    """Wait until the server is accepting HTTP requests.
+    """Wait until the engine is accepting HTTP requests.
 
-    When the server has ``COFLUX_REQUIRE_AUTH=true``, the discover endpoint
+    When the engine has ``COFLUX_REQUIRE_AUTH=true``, the discover endpoint
     returns 401 without a token.  We accept any non-connection-error response
-    (including 401) as proof the server is up, but if *token* is supplied we
+    (including 401) as proof the engine is up, but if *token* is supplied we
     send it so we get a clean 200.
     """
     url = f"http://127.0.0.1:{port}/api/discover"
@@ -38,20 +38,20 @@ def _wait_for_ready(port, token=None, timeout=15):
             urllib.request.urlopen(req, timeout=1)
             return
         except urllib.error.HTTPError:
-            # Any HTTP response (including 401/403) means the server is up.
+            # Any HTTP response (including 401/403) means the engine is up.
             return
         except (urllib.error.URLError, OSError):
             time.sleep(0.1)
-    raise TimeoutError(f"server not ready on port {port} within {timeout}s")
+    raise TimeoutError(f"engine not ready on port {port} within {timeout}s")
 
 
 SUPER_TOKEN = "test-super-token"
 
 
-class ManagedServer:
-    """Start/stop a Coflux server for tests.
+class ManagedEngine:
+    """Start/stop a Coflux engine for tests.
 
-    Runs the server from source (``npm --prefix engine install`` first),
+    Runs the engine from source (``npm --prefix engine install`` first),
     or via Docker when COFLUX_IMAGE is set.
     Auth is disabled so tests don't need tokens for normal operations.
     A super token is configured for management endpoints (rotate, etc.).
@@ -94,9 +94,12 @@ class ManagedServer:
             "COFLUX_CLI_PATH": cli_path,
             **self._extra_env,
         }
-        # COFLUX_SERVER_COMMAND runs the suite against another build or host of
-        # the server, from the repository root.
-        command = os.environ.get("COFLUX_SERVER_COMMAND")
+        # COFLUX_ENGINE_COMMAND runs the suite against another build or host of
+        # the engine, from the repository root. COFLUX_SERVER_COMMAND is its
+        # old name, still read for now.
+        command = os.environ.get("COFLUX_ENGINE_COMMAND") or os.environ.get(
+            "COFLUX_SERVER_COMMAND"
+        )
         self._proc = subprocess.Popen(
             command.split() if command else ["node", "--import", "tsx", "node/src/main.ts"],
             cwd=_REPO_DIR if command else _ENGINE_DIR,

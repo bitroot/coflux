@@ -157,7 +157,7 @@ def send_log(
 ) -> None:
     """Send a log message with optional structured values.
 
-    Level values (matching server convention):
+    Level values (matching engine convention):
         0 = debug
         1 = stdout (captured print statements)
         2 = info
@@ -250,7 +250,7 @@ def request_select(
         execution_id: The calling execution.
         handles: List of handle dicts: ``{"type": "execution"|"input", "id": "..."}``.
         timeout_ms: Maximum wait time in ms. None means no timeout.
-        suspend: If True, the server may suspend the caller while waiting.
+        suspend: If True, the engine may suspend the caller while waiting.
         cancel_remaining: If True, cancel non-winner execution handles atomically
             once a handle resolves.
     """
@@ -410,7 +410,7 @@ def submit_input(
 ) -> int:
     """Submit an input request, returning a request ID.
 
-    The server creates or finds the input and returns its external ID.
+    The engine creates or finds the input and returns its external ID.
 
     Args:
         execution_id: The execution creating the input.
@@ -483,7 +483,7 @@ def send_define_metric(
     key: str,
     definition: dict[str, Any],
 ) -> None:
-    """Send a metric definition to the server.
+    """Send a metric definition to the engine.
 
     Args:
         execution_id: The execution this metric belongs to.
@@ -533,7 +533,7 @@ def send_checkpoint_update(
 
     ``set_`` maps names to serialized values; ``reset`` lists names to clear
     back to their declared default. Delivery is throttled by the worker, so
-    this returning does not mean the delta has reached the server — use
+    this returning does not mean the delta has reached the engine — use
     ``request_flush`` for that.
 
     Args:
@@ -552,7 +552,7 @@ def send_checkpoint_update(
 def request_flush(execution_id: str) -> int:
     """Request a flush of buffered state — checkpoints, metrics and logs.
 
-    The response is withheld until the buffered state has reached the server,
+    The response is withheld until the buffered state has reached the engine,
     which is what makes this a durability boundary rather than a hint.
     """
     return get_protocol().send_request("flush", {"execution_id": execution_id})
@@ -567,7 +567,7 @@ def request_stream_register(
     """Request registration of this execution's ``position``-th stream.
 
     ``position`` is the order in which this execution registers its
-    streams (0, 1, 2, ...). The server decides what the registration
+    streams (0, 1, 2, ...). The engine decides what the registration
     means: a new stream of the step, or a resumption of one left paused
     by a suspended predecessor at the same position. The response is
     ``{"id", "index", "head"}`` — the stream's id
@@ -577,14 +577,14 @@ def request_stream_register(
     continues from ``head + 1``).
 
     ``buffer`` is the producer-side backpressure budget. ``None`` opts out
-    of backpressure entirely; the server won't issue demand grants and
-    the producer emits freely. Any integer value tells the server to
+    of backpressure entirely; the engine won't issue demand grants and
+    the producer emits freely. Any integer value tells the engine to
     pace the producer — it'll send ``stream_demand`` notifications as
     credits become available.
 
     ``timeout_ms`` is the idle-timeout budget (milliseconds). If set, the
     worker (CLI) force-closes the stream with reason "timeout" when no
-    item has been appended for that long. Recorded by the server for
+    item has been appended for that long. Recorded by the engine for
     display; enforcement happens in the worker.
     """
     params: dict[str, Any] = {"execution_id": execution_id, "position": position}
@@ -654,7 +654,7 @@ def send_stream_subscribe(
 ) -> None:
     """Open a consumer subscription to a stream.
 
-    ``execution_id`` is the consumer's own execution — the server uses it
+    ``execution_id`` is the consumer's own execution — the engine uses it
     to track who's subscribed and where to push items. ``stream_id`` is
     the stream's opaque id from its handle. ``stride`` is an optional
     ``{"start": int, "stop": int|None, "step": int}`` dict restricting
@@ -662,7 +662,7 @@ def send_stream_subscribe(
     slice/partition/stride calls on the handle composes into a single
     stride before reaching here.
 
-    ``prefetch`` is the delivery window: the server won't push more than
+    ``prefetch`` is the delivery window: the engine won't push more than
     this many items beyond what we've acknowledged via
     ``send_stream_ack``. It's what bounds the iterator's queue.
     """

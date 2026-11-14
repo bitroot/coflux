@@ -12,7 +12,7 @@ import (
 	"golang.org/x/term"
 )
 
-// watchTopics connects to the topical server, subscribes to the given topics,
+// watchTopics connects to the engine, subscribes to the given topics,
 // and calls render whenever any topic updates. The render function receives
 // the current data for each topic (by index) and returns lines to display.
 // Return nil from render to skip drawing (e.g. when waiting for all topics).

@@ -1292,7 +1292,7 @@ test("an execution reads the catalog as it was when it was assigned, and its run
 
 // Access
 
-const SECURE = { secret: "server-secret", project: "p1" };
+const SECURE = { secret: "engine-secret", project: "p1" };
 
 // A request made with a token, as a client would make it.
 function as(harness: Harness, token: string, method: string, path: string, body?: unknown) {
@@ -1391,7 +1391,7 @@ test("a service token works until it's revoked, across losing memory", () => {
   assert.equal(Object.keys(as(harness, "super-token", "GET", "/topics/tokens").body).length, 1);
 });
 
-test("a secret is stored as AES-GCM under a key derived from the server's secret", async () => {
+test("a secret is stored as AES-GCM under a key derived from the engine's secret", async () => {
   const { createDecipheriv, hkdfSync } = await import("node:crypto");
   const { harness, post } = secured();
   const set = post("set_secret", {
@@ -1411,7 +1411,7 @@ test("a secret is stored as AES-GCM under a key derived from the server's secret
     nonce: Uint8Array;
     ciphertext: Uint8Array;
   }>("SELECT scope, version, nonce, ciphertext FROM secrets ORDER BY scope");
-  const key = Buffer.from(hkdfSync("sha256", "server-secret", "coflux-secrets", "aes-256-gcm", 32));
+  const key = Buffer.from(hkdfSync("sha256", "engine-secret", "coflux-secrets", "aes-256-gcm", 32));
   const plain = rows.map((row) => {
     const sealed = Buffer.from(row.ciphertext);
     assert.ok(!sealed.toString().includes("s3cr3t"));
@@ -2048,6 +2048,57 @@ test("a pool launches for waiting work, which its worker takes once the launch h
   assert.ok(worker.startedAt);
   assert.equal(worker.connected, true);
   assert.equal(worker.executions, 1);
+});
+
+test("a pool's engine host is what its workers connect to, and is accepted by its old name", () => {
+  const { harness, workspace } = fleet({
+    launcher: { type: "process", directory: "/tmp", serverHost: "old:7777", serverSecure: true },
+  });
+  const { launcher } = harness.get(`workspaces/${workspace}/pools/p`).pool;
+  assert.equal(launcher.engineHost, "old:7777");
+  assert.equal(launcher.engineSecure, true);
+  assert.ok(!("serverHost" in launcher) && !("serverSecure" in launcher));
+  harness.submit(workspace);
+  const [launch] = calls(harness, "launch");
+  assert.equal(launch.env.COFLUX_HOST, "old:7777");
+  assert.equal(launch.env.COFLUX_SECURE, "true");
+
+  // In a patch, the new name wins over the old, and the old one can unset.
+  const update = (launcherPatch: unknown) =>
+    harness.post("update_pool", {
+      workspaceId: workspace,
+      poolName: "p",
+      pool: { launcher: launcherPatch },
+    });
+  update({ engineHost: "new:7777", serverHost: "ignored:7777" });
+  update({ serverSecure: null });
+  const patched = harness.get(`workspaces/${workspace}/pools/p`).pool.launcher;
+  assert.equal(patched.engineHost, "new:7777");
+  assert.ok(!("engineSecure" in patched) && !("serverHost" in patched));
+});
+
+test("a pool stored with the old engine host names reads with the new ones", () => {
+  const { harness, workspace } = fleet();
+  harness.sql.run(
+    "UPDATE pools SET definition = ?",
+    JSON.stringify({
+      modules: ["test"],
+      launcher: { type: "process", directory: "/tmp", serverHost: "stored:7777", serverSecure: false },
+    }),
+  );
+  harness.restart();
+  const expected = {
+    type: "process",
+    directory: "/tmp",
+    engineHost: "stored:7777",
+    engineSecure: false,
+  };
+  assert.deepEqual(harness.get(`workspaces/${workspace}/pools/p`).pool.launcher, expected);
+  assert.deepEqual(harness.post("get_pools", { workspaceId: workspace }).p.launcher, expected);
+  harness.submit(workspace);
+  const [launch] = calls(harness, "launch");
+  assert.equal(launch.env.COFLUX_HOST, "stored:7777");
+  assert.equal(launch.env.COFLUX_SECURE, "false");
 });
 
 test("an idle worker is asked to leave, then stopped through its launcher, with memory lost before every wake", () => {

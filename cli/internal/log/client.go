@@ -11,7 +11,7 @@ import (
 	"time"
 )
 
-// LogEntry represents a log entry returned from the server
+// LogEntry represents a log entry returned from the engine
 type LogEntry struct {
 	ExecutionID string         `json:"executionId"`
 	WorkspaceID string         `json:"workspaceId"`
@@ -27,7 +27,7 @@ type QueryResult struct {
 	Cursor string     `json:"cursor"`
 }
 
-// Client reads logs from the server's GET /logs endpoint
+// Client reads logs from the engine's GET /logs endpoint
 type Client struct {
 	baseURL string
 	token   string

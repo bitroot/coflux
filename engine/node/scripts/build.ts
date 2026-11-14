@@ -1,4 +1,4 @@
-// Builds the server into a single executable, with nothing else to install.
+// Builds the engine into a single executable, with nothing else to install.
 //
 //   npm --prefix engine run build:binary [-- --node <path> --output <path>]
 //
@@ -16,14 +16,14 @@ const root = resolve(import.meta.dirname, "../..");
 const { values } = parseArgs({
   options: {
     node: { type: "string", default: process.execPath },
-    output: { type: "string", default: join(root, "dist", "coflux-server") },
+    output: { type: "string", default: join(root, "dist", "coflux-engine") },
   },
 });
 
 const version = readFileSync(join(root, "..", "VERSION"), "utf8").trim();
 const work = join(root, "dist", "build");
 mkdirSync(work, { recursive: true });
-const bundle = join(work, "server.mjs");
+const bundle = join(work, "engine.mjs");
 
 await build({
   entryPoints: [join(root, "node", "src", "main.ts")],

@@ -8,8 +8,8 @@ from support import cli
 
 
 class TestSecrets:
-    def test_set_list_delete(self, server, project_id):
-        host = f"{project_id}.localhost:{server.port}"
+    def test_set_list_delete(self, engine, project_id):
+        host = f"{project_id}.localhost:{engine.port}"
 
         cli.secrets_set("api-key", "first", workspaces="default", host=host)
         [secret] = cli.secrets_list(host=host)
@@ -43,10 +43,10 @@ class TestSecrets:
         with pytest.raises(subprocess.CalledProcessError):
             cli.secrets_delete("api-key", workspaces="default", host=host)
 
-    def test_one_value_can_be_set_for_several_workspaces(self, server, project_id):
+    def test_one_value_can_be_set_for_several_workspaces(self, engine, project_id):
         """Commas set the same value once per pattern: each is listed,
         rotated and deleted on its own."""
-        host = f"{project_id}.localhost:{server.port}"
+        host = f"{project_id}.localhost:{engine.port}"
 
         cli.secrets_set("api-key", "shared", workspaces="staging,production/*", host=host)
         listed = {(s["workspaces"], s["version"]) for s in cli.secrets_list(host=host)}
@@ -61,8 +61,8 @@ class TestSecrets:
         cli.secrets_delete("api-key", workspaces="staging,production/*", host=host)
         assert cli.secrets_list(host=host) == []
 
-    def test_names_and_workspaces_are_validated(self, server, project_id):
-        host = f"{project_id}.localhost:{server.port}"
+    def test_names_and_workspaces_are_validated(self, engine, project_id):
+        host = f"{project_id}.localhost:{engine.port}"
 
         with pytest.raises(subprocess.CalledProcessError) as exc_info:
             cli.secrets_set("not valid!", "v", workspaces="default", host=host)

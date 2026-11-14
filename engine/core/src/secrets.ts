@@ -1,5 +1,5 @@
 // Secrets: values a pool needs that mustn't appear in its configuration. Each is
-// encrypted with a key derived from the server's secret, and bound to its name,
+// encrypted with a key derived from the engine's secret, and bound to its name,
 // scope, version and project, so a ciphertext moved to another row won't decrypt.
 //
 // A secret is set for a scope. Seen from a workspace, the nearest scope that
@@ -118,7 +118,7 @@ function nearest(state: State, workspace: string, name: string): SecretRow | und
 export const secretExists = (state: State, workspace: string, name: string) =>
   nearest(state, workspace, name) !== undefined;
 
-// The value as a workspace sees it. Undecryptable means the server's secret isn't
+// The value as a workspace sees it. Undecryptable means the engine's secret isn't
 // the one it was encrypted with, or the row has been tampered with.
 export function resolveSecret(
   state: State,

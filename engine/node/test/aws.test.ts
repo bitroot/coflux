@@ -1,4 +1,4 @@
-// AWS credentials: from a pool, from the server's surroundings, and through a
+// AWS credentials: from a pool, from the engine's surroundings, and through a
 // role the pool names.
 
 import assert from "node:assert/strict";
@@ -167,7 +167,7 @@ test("a refusal from STS isn't cached", async () => {
   assert.equal((await credentialsOf(aws, pool({ roleArn: ROLE_ARN }))).accessKeyId, "ASIAASSUMED");
 });
 
-// A server whose surroundings are a web identity token, as on EKS.
+// An engine whose surroundings are a web identity token, as on EKS.
 function webIdentity(http: HttpClient, env: { [name: string]: string } = {}) {
   const dir = mkdtempSync(join(tmpdir(), "coflux-aws-"));
   const tokenFile = join(dir, "token");
@@ -203,12 +203,12 @@ test("a web identity in the surroundings is exchanged with STS, unsigned", async
   assert.equal(requests[0]!.headers!["authorization"], undefined);
 });
 
-test("a web identity is named by AWS_ROLE_SESSION_NAME, and uses the server's own region without the pool's", async () => {
+test("a web identity is named by AWS_ROLE_SESSION_NAME, and uses the engine's own region without the pool's", async () => {
   const { http, requests } = stub(200, credentialsXml(3600));
-  const { aws } = webIdentity(http, { AWS_ROLE_SESSION_NAME: "coflux-server", AWS_REGION: "us-east-2" });
+  const { aws } = webIdentity(http, { AWS_ROLE_SESSION_NAME: "coflux-engine", AWS_REGION: "us-east-2" });
   await credentialsOf(aws, fromSurroundings({ region: "" }));
   assert.equal(requests[0]!.url, "https://sts.us-east-2.amazonaws.com/");
-  assert.equal(params(requests[0]!)["RoleSessionName"], "coflux-server");
+  assert.equal(params(requests[0]!)["RoleSessionName"], "coflux-engine");
 });
 
 test("a web identity is then what a pool's role is assumed with", async () => {

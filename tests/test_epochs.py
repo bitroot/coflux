@@ -13,9 +13,9 @@ def _rotate_epoch(port, project_id):
     api_post(port, project_id, "rotate_epoch")
 
 
-def test_epoch_rotation_creates_new_epoch(isolated_server, tmp_path):
-    """Rotation creates a new epoch file and server remains functional."""
-    server, host, project_id = isolated_server
+def test_epoch_rotation_creates_new_epoch(isolated_engine, tmp_path):
+    """Rotation creates a new epoch file and engine remains functional."""
+    engine, host, project_id = isolated_engine
     targets = [workflow("test", "my_workflow")]
 
     with managed_worker(targets, host, tmp_path) as executor:
@@ -32,9 +32,9 @@ def test_epoch_rotation_creates_new_epoch(isolated_server, tmp_path):
         assert result["value"]["data"] == 42
 
         # Force rotation
-        _rotate_epoch(server.port, project_id)
+        _rotate_epoch(engine.port, project_id)
 
-        # Server still works after rotation — submit another workflow
+        # Engine still works after rotation — submit another workflow
         resp2 = cli.submit("test/my_workflow", host=host)
         run_id2 = resp2["runId"]
 
@@ -47,9 +47,9 @@ def test_epoch_rotation_creates_new_epoch(isolated_server, tmp_path):
         assert result2["value"]["data"] == 99
 
 
-def test_rerun_across_epoch_boundary(isolated_server, tmp_path):
+def test_rerun_across_epoch_boundary(isolated_engine, tmp_path):
     """Re-running a step whose data is in an old epoch works (copy-on-reference)."""
-    server, host, project_id = isolated_server
+    engine, host, project_id = isolated_engine
     targets = [workflow("test", "my_workflow")]
 
     with managed_worker(targets, host, tmp_path) as executor:
@@ -66,7 +66,7 @@ def test_rerun_across_epoch_boundary(isolated_server, tmp_path):
         assert result["value"]["data"] == 42
 
         # Force rotation — original run is now in old epoch
-        _rotate_epoch(server.port, project_id)
+        _rotate_epoch(engine.port, project_id)
 
         # Re-run the step (this triggers copy-on-reference from old epoch)
         rerun_resp = cli.runs_rerun(step_id, host=host)
@@ -82,9 +82,9 @@ def test_rerun_across_epoch_boundary(isolated_server, tmp_path):
         assert result2["value"]["data"] == 99
 
 
-def test_cache_hit_across_epoch_boundary(isolated_server, tmp_path):
+def test_cache_hit_across_epoch_boundary(isolated_engine, tmp_path):
     """Cached task result from old epoch is found after rotation."""
-    server, host, project_id = isolated_server
+    engine, host, project_id = isolated_engine
     targets = [
         workflow("test", "main"),
         task("test", "expensive", parameters=["x"]),
@@ -116,7 +116,7 @@ def test_cache_hit_across_epoch_boundary(isolated_server, tmp_path):
         assert result1["value"]["data"] == "done1"
 
         # Force rotation — cached execution is now in old epoch
-        _rotate_epoch(server.port, project_id)
+        _rotate_epoch(engine.port, project_id)
 
         # Second workflow: submit same cached task — should hit cache.
         resp2 = cli.submit("test/main", host=host)
@@ -141,9 +141,9 @@ def test_cache_hit_across_epoch_boundary(isolated_server, tmp_path):
         assert result2["value"]["data"] == "done2"
 
 
-def test_parent_child_run_across_epoch_boundary(isolated_server, tmp_path):
+def test_parent_child_run_across_epoch_boundary(isolated_engine, tmp_path):
     """Rerunning a child step copies its parent run from an old epoch (recursive copy)."""
-    server, host, project_id = isolated_server
+    engine, host, project_id = isolated_engine
     targets = [
         workflow("test", "main"),
         workflow("test", "child"),
@@ -178,7 +178,7 @@ def test_parent_child_run_across_epoch_boundary(isolated_server, tmp_path):
         child_step_id = f"{parts[0]}:{parts[1]}"  # "abc:1"
 
         # Rotate epoch — both parent and child runs now in old epoch
-        _rotate_epoch(server.port, project_id)
+        _rotate_epoch(engine.port, project_id)
 
         # Rerun the child step — triggers copy_run on child, which recursively copies parent
         rerun_resp = cli.runs_rerun(child_step_id, host=host)
@@ -191,9 +191,9 @@ def test_parent_child_run_across_epoch_boundary(isolated_server, tmp_path):
         ex.conn.complete(ex.execution_id, value=99)
 
 
-def test_resolve_execution_reference_from_old_epoch(isolated_server, tmp_path):
+def test_resolve_execution_reference_from_old_epoch(isolated_engine, tmp_path):
     """Resolving an execution reference from an old epoch finds and copies the run."""
-    server, host, project_id = isolated_server
+    engine, host, project_id = isolated_engine
     targets = [
         workflow("test", "main"),
         task("test", "producer", parameters=["x"]),
@@ -224,7 +224,7 @@ def test_resolve_execution_reference_from_old_epoch(isolated_server, tmp_path):
         assert result1["value"]["data"] == "done1"
 
         # Rotate epoch — first run with task is now in old epoch
-        _rotate_epoch(server.port, project_id)
+        _rotate_epoch(engine.port, project_id)
 
         # Second workflow: resolve the OLD producer reference
         resp2 = cli.submit("test/main", host=host)
@@ -233,7 +233,7 @@ def test_resolve_execution_reference_from_old_epoch(isolated_server, tmp_path):
         ex = executor.next_execute()
         assert ex.target == "main"
 
-        # Resolve the old execution reference — server must find it in archived epoch
+        # Resolve the old execution reference — engine must find it in archived epoch
         resolved = ex.conn.resolve(ex.execution_id, producer_ref)
         assert resolved["value"] == 84
 
@@ -243,9 +243,9 @@ def test_resolve_execution_reference_from_old_epoch(isolated_server, tmp_path):
         assert result2["value"]["data"] == "done2"
 
 
-def test_multiple_rotations_cache_hit_from_oldest_epoch(isolated_server, tmp_path):
+def test_multiple_rotations_cache_hit_from_oldest_epoch(isolated_engine, tmp_path):
     """Cache lookup across 3 epochs finds the match in the oldest one via bloom filter."""
-    server, host, project_id = isolated_server
+    engine, host, project_id = isolated_engine
     targets = [
         workflow("test", "main"),
         task("test", "expensive", parameters=["x"]),
@@ -274,7 +274,7 @@ def test_multiple_rotations_cache_hit_from_oldest_epoch(isolated_server, tmp_pat
         assert result1["value"]["data"] == "done1"
 
         # Rotate → epoch 2
-        _rotate_epoch(server.port, project_id)
+        _rotate_epoch(engine.port, project_id)
 
         # --- Epoch 2: cached task with args(99) → value 198 (different args) ---
         resp2 = cli.submit("test/main", host=host)
@@ -299,7 +299,7 @@ def test_multiple_rotations_cache_hit_from_oldest_epoch(isolated_server, tmp_pat
         assert result2["value"]["data"] == "done2"
 
         # Rotate → epoch 3
-        _rotate_epoch(server.port, project_id)
+        _rotate_epoch(engine.port, project_id)
 
         # --- Epoch 3: cached task with args(42) again — should hit epoch 1's cache ---
         resp3 = cli.submit("test/main", host=host)
@@ -324,9 +324,9 @@ def test_multiple_rotations_cache_hit_from_oldest_epoch(isolated_server, tmp_pat
         assert result3["value"]["data"] == "done3"
 
 
-def test_asset_reference_across_epoch_boundary(isolated_server, tmp_path):
+def test_asset_reference_across_epoch_boundary(isolated_engine, tmp_path):
     """Assets are preserved when a run is copied from an old epoch via rerun."""
-    server, host, project_id = isolated_server
+    engine, host, project_id = isolated_engine
     targets = [
         workflow("test", "main"),
         task("test", "producer"),
@@ -388,7 +388,7 @@ def test_asset_reference_across_epoch_boundary(isolated_server, tmp_path):
         cons_step_id = f"{parts[0]}:{parts[1]}"
 
         # Rotate epoch — run with asset is now in old epoch
-        _rotate_epoch(server.port, project_id)
+        _rotate_epoch(engine.port, project_id)
 
         # Rerun the consumer step — copy_run copies run + assets to active epoch
         rerun_resp = cli.runs_rerun(cons_step_id, host=host)
@@ -412,9 +412,9 @@ def test_asset_reference_across_epoch_boundary(isolated_server, tmp_path):
         ex.conn.complete(ex.execution_id, value="consumed again")
 
 
-def test_idempotency_across_epoch_boundary(isolated_server, tmp_path):
+def test_idempotency_across_epoch_boundary(isolated_engine, tmp_path):
     """Idempotency key is found in archived epoch after rotation."""
-    server, host, project_id = isolated_server
+    engine, host, project_id = isolated_engine
     targets = [workflow("test", "my_workflow")]
 
     with managed_worker(targets, host, tmp_path) as executor:
@@ -430,7 +430,7 @@ def test_idempotency_across_epoch_boundary(isolated_server, tmp_path):
         assert result["type"] == "value"
 
         # Force epoch rotation
-        _rotate_epoch(server.port, project_id)
+        _rotate_epoch(engine.port, project_id)
 
         # Submit again with the same idempotency key — should return existing run
         resp2 = cli.submit("test/my_workflow", idempotency_key="epoch-key", host=host)
@@ -439,13 +439,13 @@ def test_idempotency_across_epoch_boundary(isolated_server, tmp_path):
         assert run_id1 == run_id2
 
 
-def test_stream_readable_across_epoch_boundary(isolated_server, tmp_path):
+def test_stream_readable_across_epoch_boundary(isolated_engine, tmp_path):
     """A stream produced before rotation can still be read after it.
 
     Resolving the stream id copies its run forward — streams, items and
     closure included — so a late consumer replays the backlog.
     """
-    server, host, project_id = isolated_server
+    engine, host, project_id = isolated_engine
     targets = [workflow("test", "producer"), workflow("test", "consumer")]
 
     with managed_worker(targets, host, tmp_path, concurrency=2) as executor:
@@ -458,7 +458,7 @@ def test_stream_readable_across_epoch_boundary(isolated_server, tmp_path):
         prod.conn.complete(prod.execution_id, value="done")
         assert poll_result(resp["runId"], host)["value"]["data"] == "done"
 
-        _rotate_epoch(server.port, project_id)
+        _rotate_epoch(engine.port, project_id)
 
         cli.submit("test/consumer", host=host)
         cons = executor.next_execute()
@@ -471,14 +471,14 @@ def test_stream_readable_across_epoch_boundary(isolated_server, tmp_path):
         cons.conn.complete(cons.execution_id)
 
 
-def test_live_subscription_survives_epoch_rotation(isolated_server, tmp_path):
+def test_live_subscription_survives_epoch_rotation(isolated_engine, tmp_path):
     """A consumer mid-iteration keeps receiving after the epoch rotates.
 
     Rotation gives every in-flight run new internal ids; the live
     subscription and producer state have to follow them, or the producer's
     next append finds nobody to push to and the consumer waits forever.
     """
-    server, host, project_id = isolated_server
+    engine, host, project_id = isolated_engine
     targets = [workflow("test", "producer"), workflow("test", "consumer")]
 
     with managed_worker(targets, host, tmp_path, concurrency=2) as executor:
@@ -506,7 +506,7 @@ def test_live_subscription_survives_epoch_rotation(isolated_server, tmp_path):
         items = cons.conn.recv_push("stream_items", subscription_id=1, timeout=2)
         assert [item[1]["value"] for item in items["items"]] == ["a"]
 
-        _rotate_epoch(server.port, project_id)
+        _rotate_epoch(engine.port, project_id)
 
         prod.conn.stream_append(prod.execution_id, 0, 1, "b")
         items = cons.conn.recv_push("stream_items", subscription_id=1, timeout=2)
@@ -519,13 +519,13 @@ def test_live_subscription_survives_epoch_rotation(isolated_server, tmp_path):
         cons.conn.complete(cons.execution_id)
 
 
-def test_paused_stream_continued_across_epoch_boundary(isolated_server, tmp_path):
+def test_paused_stream_continued_across_epoch_boundary(isolated_engine, tmp_path):
     """A stream left paused by a suspend survives rotation as paused.
 
     Its registrations and the suspended completion are carried forward, so
     a re-run in the new epoch continues the same stream from its head.
     """
-    server, host, project_id = isolated_server
+    engine, host, project_id = isolated_engine
     targets = [workflow("test", "producer"), workflow("test", "consumer")]
 
     with managed_worker(targets, host, tmp_path, concurrency=2) as executor:
@@ -538,7 +538,7 @@ def test_paused_stream_continued_across_epoch_boundary(isolated_server, tmp_path
             prod.execution_id, execute_after=int(time.time() * 1000) + 3_600_000
         )
 
-        _rotate_epoch(server.port, project_id)
+        _rotate_epoch(engine.port, project_id)
 
         cli.runs_rerun(resp["stepId"], host=host)
         prod2 = executor.next_execute()

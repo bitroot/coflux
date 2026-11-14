@@ -1,9 +1,9 @@
 // Package checkpoint buffers and coalesces checkpoint writes on their way
-// from an adapter to the server.
+// from an adapter to the engine.
 //
 // Unlike metrics, checkpoints are semantic state rather than telemetry: the
 // last write before an execution suspends or terminates has to reach the
-// server before the successor starts, or the successor resumes from a stale
+// engine before the successor starts, or the successor resumes from a stale
 // value. Buffering therefore comes with synchronous, acknowledged flush
 // points rather than a best-effort background drain.
 package checkpoint
@@ -17,7 +17,7 @@ import (
 )
 
 // DefaultInterval is the minimum gap between checkpoint deltas reaching the
-// server for a given execution. Writes arriving within a window are coalesced
+// engine for a given execution. Writes arriving within a window are coalesced
 // (last write wins per name) and delivered when it closes.
 //
 // Slower than the metric default because a checkpoint value can be
@@ -25,7 +25,7 @@ import (
 // read it is never uploaded at all.
 const DefaultInterval = 500 * time.Millisecond
 
-// Sink delivers a coalesced delta to the server.
+// Sink delivers a coalesced delta to the engine.
 type Sink interface {
 	SetCheckpoints(ctx context.Context, executionID string, set map[string]*adapter.Value, reset []string) error
 }
@@ -106,7 +106,7 @@ func (t *Throttle) Record(ctx context.Context, executionID string, set map[strin
 }
 
 // Flush delivers anything buffered for the execution and returns once the
-// server has acknowledged it. Safe to call when nothing is pending.
+// engine has acknowledged it. Safe to call when nothing is pending.
 func (t *Throttle) Flush(ctx context.Context, executionID string) error {
 	t.mu.Lock()
 	st, ok := t.execs[executionID]
@@ -120,7 +120,7 @@ func (t *Throttle) Flush(ctx context.Context, executionID string) error {
 
 // Remove drops buffered state for a finished execution. Callers are expected
 // to have flushed first — anything still pending here can no longer be read
-// by the server, since the execution has terminated.
+// by the engine, since the execution has terminated.
 func (t *Throttle) Remove(executionID string) {
 	t.mu.Lock()
 	st, ok := t.execs[executionID]

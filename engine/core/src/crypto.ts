@@ -3,7 +3,7 @@
 // AES-256-GCM for secrets at rest, and Ed25519 verification for Studio's tokens.
 //
 // None of this is constant-time: JavaScript gives no way to make it so. That's
-// acceptable for what it's used for. AES only ever runs on the server's own data,
+// acceptable for what it's used for. AES only ever runs on the engine's own data,
 // when a secret is written or read, and Ed25519 verification handles nothing
 // secret. Each is checked against Node's implementation in the tests.
 

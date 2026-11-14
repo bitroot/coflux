@@ -736,7 +736,12 @@ export class Engine {
   private checkVersion(expected: string | undefined): HttpResponse | null {
     const { config } = this.state;
     if (expected === undefined || expected === config.apiVersion) return null;
-    return failure(409, "version_mismatch", { server: config.version, expected });
+    // `server` is the old name of `engine`, still read by older CLIs.
+    return failure(409, "version_mismatch", {
+      engine: config.version,
+      server: config.version,
+      expected,
+    });
   }
 
   // For the data plane, which workers reach with their session's token. Blobs
@@ -803,7 +808,7 @@ export class Engine {
 
   http(request: HttpRequest): HttpResponse {
     const { state } = this;
-    // Someone who opens the server in a browser wants their project, which is
+    // Someone who opens the engine in a browser wants their project, which is
     // in Studio. Studio finds it from the host, which names one project.
     // Clients never ask for the root.
     const { studioUrl } = state.config;

@@ -39,15 +39,15 @@ jobs:
           cache: npm
           cache-dependency-path: engine/package-lock.json
 
-      - name: Install server dependencies
+      - name: Install engine dependencies
         working-directory: engine
         run: npm ci --no-audit --no-fund
 
-      - name: Type-check server
+      - name: Type-check engine
         working-directory: engine
         run: npm run typecheck
 
-      - name: Run server tests
+      - name: Run engine tests
         working-directory: engine
         run: npm test
 
@@ -143,10 +143,10 @@ jobs:
           name: coflux-${{ matrix.goos }}-${{ matrix.goarch }}
           path: cli/coflux-*
 
-  build-server:
+  build-engine-image:
     runs-on: ubuntu-latest
     concurrency:
-      group: ci-build-server-${{ github.ref }}
+      group: ci-build-engine-image-${{ github.ref }}
       cancel-in-progress: true
     steps:
       - uses: actions/checkout@v4
@@ -210,7 +210,7 @@ jobs:
           cache: npm
           cache-dependency-path: engine/package-lock.json
 
-      - name: Install server dependencies
+      - name: Install engine dependencies
         working-directory: engine
         run: npm ci --no-audit --no-fund
 
@@ -238,7 +238,7 @@ jobs:
           COFLUX_BIN: cli/coflux-linux-amd64
         run: pytest tests/ -n auto --timeout=120
 
-  build-server-binary:
+  build-engine-binary:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -258,7 +258,7 @@ jobs:
 
       - name: Check it starts
         run: |
-          PORT=7777 COFLUX_REQUIRE_AUTH=false COFLUX_DATA_DIR="$RUNNER_TEMP/data" engine/dist/coflux-server &
+          PORT=7777 COFLUX_REQUIRE_AUTH=false COFLUX_DATA_DIR="$RUNNER_TEMP/data" engine/dist/coflux-engine &
           for _ in $(seq 50); do
             curl -s -o /dev/null http://localhost:7777/api/discover && exit 0
             sleep 0.2

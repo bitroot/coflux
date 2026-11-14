@@ -1,11 +1,11 @@
-// Load against a running server, over the real worker protocol. Usage:
+// Load against a running engine, over the real worker protocol. Usage:
 //   npm run bench -- <port or URL> <project> <scenario> ...
 // The project is a subdomain of the URL's host, or of localhost for a port, as a
-// server knows a project only by its host. COFLUX_TOKEN is sent as the bearer
-// token, for a server that requires one.
+// engine knows a project only by its host. COFLUX_TOKEN is sent as the bearer
+// token, for an engine that requires one.
 //
 // Workers here do no work: they answer as soon as they're told to run something,
-// which leaves the server as the only thing being measured.
+// which leaves the engine as the only thing being measured.
 
 import http from "node:http";
 import https from "node:https";
@@ -50,7 +50,7 @@ async function api(path: string, body?: unknown) {
 }
 
 // Not `fetch`: over HTTP/2 it sends one POST at a time on a single connection,
-// which limits a remote server to one write per round trip, whatever it can do.
+// which limits a remote engine to one write per round trip, whatever it can do.
 function request(path: string, payload: string | undefined) {
   const url = new URL(path, base);
   return new Promise<{

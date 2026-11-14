@@ -37,7 +37,7 @@ url = "http://localhost:7777/blobs"
 
 | Key | Default | Description |
 |-----|---------|-------------|
-| `host` | `localhost:7777` | Server host |
+| `host` | `localhost:7777` | Engine host |
 | `token` | _(none)_ | Authentication token |
 | `workspace` | `default` | Workspace name |
 | `secure` | _(auto)_ | Use TLS (defaults to `true` for non-localhost hosts) |
@@ -99,7 +99,7 @@ These flags are available on all commands:
 | Flag | Description |
 |------|-------------|
 | `--config`, `-c` | Path to configuration file (default: `coflux.toml`) |
-| `--host` | Server host |
+| `--host` | Engine host |
 | `--token` | Authentication token |
 | `--workspace`, `-w` | Workspace name |
 | `--team`, `-t` | Team ID |

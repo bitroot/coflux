@@ -1,7 +1,7 @@
-"""Tests for server authentication mechanisms.
+"""Tests for engine authentication mechanisms.
 
 Covers Studio JWT auth, super token auth, and unauthenticated access
-control. A dedicated server instance is started with authentication
+control. A dedicated engine instance is started with authentication
 enabled so these tests don't interfere with the rest of the suite.
 """
 
@@ -14,7 +14,7 @@ import uuid
 import jwt as pyjwt
 import pytest
 from support.jwks import JWKSServer, generate_keypair, mint_jwt
-from support.server import SUPER_TOKEN, ManagedServer
+from support.engine import SUPER_TOKEN, ManagedEngine
 
 TEAM_ID = "test-team-1"
 KID = "test-key-1"
@@ -42,10 +42,10 @@ def jwks_server(keypair):
 
 
 @pytest.fixture(scope="module")
-def auth_server(jwks_server, tmp_path_factory):
-    """A Coflux server with authentication enabled."""
-    srv = ManagedServer(
-        str(tmp_path_factory.mktemp("auth-server")),
+def auth_engine(jwks_server, tmp_path_factory):
+    """A Coflux engine with authentication enabled."""
+    srv = ManagedEngine(
+        str(tmp_path_factory.mktemp("auth-engine")),
         extra_env={
             "COFLUX_REQUIRE_AUTH": "true",
             "COFLUX_STUDIO_TEAMS": TEAM_ID,
@@ -63,13 +63,13 @@ def auth_server(jwks_server, tmp_path_factory):
 # ---------------------------------------------------------------------------
 
 
-def _api_request(server_port, project_id, path, *, token=None, body=None):
-    """Make an HTTP request to the server API.
+def _api_request(engine_port, project_id, path, *, token=None, body=None):
+    """Make an HTTP request to the engine API.
 
     Returns ``(status, parsed_json_or_None)``.
     """
-    url = f"http://127.0.0.1:{server_port}/api/{path}"
-    headers = {"Host": f"{project_id}.localhost:{server_port}"}
+    url = f"http://127.0.0.1:{engine_port}/api/{path}"
+    headers = {"Host": f"{project_id}.localhost:{engine_port}"}
     if token:
         headers["Authorization"] = f"Bearer {token}"
     data = None
@@ -90,23 +90,23 @@ def _api_request(server_port, project_id, path, *, token=None, body=None):
         return e.code, resp_body
 
 
-def _discover(server_port, project_id, token=None):
+def _discover(engine_port, project_id, token=None):
     """Call the discover endpoint."""
-    return _api_request(server_port, project_id, "discover", token=token)
+    return _api_request(engine_port, project_id, "discover", token=token)
 
 
 def _make_host(project_id, port):
     return f"{project_id}.localhost:{port}"
 
 
-def _mint(keypair, auth_server, project_id, **kwargs):
-    """Convenience: mint a JWT for the given project against the test server."""
+def _mint(keypair, auth_engine, project_id, **kwargs):
+    """Convenience: mint a JWT for the given project against the test engine."""
     private_key, _jwk = keypair
     defaults = {
         "kid": KID,
-        "issuer": auth_server._extra_env["COFLUX_STUDIO_URL"],
+        "issuer": auth_engine._extra_env["COFLUX_STUDIO_URL"],
         "team_id": TEAM_ID,
-        "host": _make_host(project_id, auth_server.port),
+        "host": _make_host(project_id, auth_engine.port),
     }
     defaults.update(kwargs)
     return mint_jwt(private_key, **defaults)
@@ -118,37 +118,37 @@ def _mint(keypair, auth_server, project_id, **kwargs):
 
 
 class TestJWTHappyPath:
-    def test_valid_jwt_accepted(self, keypair, auth_server):
+    def test_valid_jwt_accepted(self, keypair, auth_engine):
         """A correctly signed JWT with valid claims is accepted."""
         project_id = f"auth-{uuid.uuid4().hex[:8]}"
-        token = _mint(keypair, auth_server, project_id)
-        status, body = _discover(auth_server.port, project_id, token=token)
+        token = _mint(keypair, auth_engine, project_id)
+        status, body = _discover(auth_engine.port, project_id, token=token)
         assert status == 200
         assert "version" in body
         assert body["access"]["workspaces"] == ["*"]
 
-    def test_jwt_workspace_restriction(self, keypair, auth_server):
+    def test_jwt_workspace_restriction(self, keypair, auth_engine):
         """The ``workspaces`` claim limits the reported access."""
         project_id = f"auth-{uuid.uuid4().hex[:8]}"
-        token = _mint(keypair, auth_server, project_id, workspaces=["staging", "dev/*"])
-        status, body = _discover(auth_server.port, project_id, token=token)
+        token = _mint(keypair, auth_engine, project_id, workspaces=["staging", "dev/*"])
+        status, body = _discover(auth_engine.port, project_id, token=token)
         assert status == 200
         assert set(body["access"]["workspaces"]) == {"staging", "dev/*"}
 
-    def test_jwt_creates_principal(self, keypair, auth_server):
+    def test_jwt_creates_principal(self, keypair, auth_engine):
         """Repeated requests with the same ``sub`` claim are idempotent."""
         project_id = f"auth-{uuid.uuid4().hex[:8]}"
         subject = f"user-{uuid.uuid4().hex[:8]}"
         for _ in range(2):
-            token = _mint(keypair, auth_server, project_id, subject=subject)
-            status, _body = _discover(auth_server.port, project_id, token=token)
+            token = _mint(keypair, auth_engine, project_id, subject=subject)
+            status, _body = _discover(auth_engine.port, project_id, token=token)
             assert status == 200
 
-    def test_jwt_default_workspaces(self, keypair, auth_server):
+    def test_jwt_default_workspaces(self, keypair, auth_engine):
         """When the ``workspaces`` claim is absent, all workspaces are accessible."""
         project_id = f"auth-{uuid.uuid4().hex[:8]}"
-        token = _mint(keypair, auth_server, project_id)
-        status, body = _discover(auth_server.port, project_id, token=token)
+        token = _mint(keypair, auth_engine, project_id)
+        status, body = _discover(auth_engine.port, project_id, token=token)
         assert status == 200
         assert body["access"]["workspaces"] == ["*"]
 
@@ -159,87 +159,87 @@ class TestJWTHappyPath:
 
 
 class TestJWTRejection:
-    def test_expired_jwt(self, keypair, auth_server):
+    def test_expired_jwt(self, keypair, auth_engine):
         """A JWT whose ``exp`` is in the past is rejected."""
         project_id = f"auth-{uuid.uuid4().hex[:8]}"
-        token = _mint(keypair, auth_server, project_id, expires_in=-60)
-        status, body = _discover(auth_server.port, project_id, token=token)
+        token = _mint(keypair, auth_engine, project_id, expires_in=-60)
+        status, body = _discover(auth_engine.port, project_id, token=token)
         assert status == 401
         assert body["error"] == "unauthorized"
 
-    def test_not_yet_valid_jwt(self, keypair, auth_server):
+    def test_not_yet_valid_jwt(self, keypair, auth_engine):
         """A JWT whose ``nbf`` is in the future is rejected."""
         project_id = f"auth-{uuid.uuid4().hex[:8]}"
         token = _mint(
             keypair,
-            auth_server,
+            auth_engine,
             project_id,
             not_before=int(time.time()) + 3600,
         )
-        status, _body = _discover(auth_server.port, project_id, token=token)
+        status, _body = _discover(auth_engine.port, project_id, token=token)
         assert status == 401
 
-    def test_wrong_issuer(self, keypair, auth_server):
+    def test_wrong_issuer(self, keypair, auth_engine):
         """A JWT with a non-matching ``iss`` is rejected."""
         project_id = f"auth-{uuid.uuid4().hex[:8]}"
         token = _mint(
             keypair,
-            auth_server,
+            auth_engine,
             project_id,
             issuer="https://evil.example.com",
         )
-        status, _body = _discover(auth_server.port, project_id, token=token)
+        status, _body = _discover(auth_engine.port, project_id, token=token)
         assert status == 401
 
-    def test_wrong_team(self, keypair, auth_server):
+    def test_wrong_team(self, keypair, auth_engine):
         """A JWT with a team ID not in COFLUX_STUDIO_TEAMS is rejected."""
         project_id = f"auth-{uuid.uuid4().hex[:8]}"
-        token = _mint(keypair, auth_server, project_id, team_id="unknown-team")
-        status, _body = _discover(auth_server.port, project_id, token=token)
+        token = _mint(keypair, auth_engine, project_id, team_id="unknown-team")
+        status, _body = _discover(auth_engine.port, project_id, token=token)
         assert status == 401
 
-    def test_wrong_host(self, keypair, auth_server):
+    def test_wrong_host(self, keypair, auth_engine):
         """A JWT whose ``aud`` host doesn't match the request host is rejected."""
         project_id = f"auth-{uuid.uuid4().hex[:8]}"
         private_key, _jwk = keypair
         token = mint_jwt(
             private_key,
             kid=KID,
-            issuer=auth_server._extra_env["COFLUX_STUDIO_URL"],
+            issuer=auth_engine._extra_env["COFLUX_STUDIO_URL"],
             team_id=TEAM_ID,
             host="wrong-project.localhost:9999",
         )
-        status, _body = _discover(auth_server.port, project_id, token=token)
+        status, _body = _discover(auth_engine.port, project_id, token=token)
         assert status == 401
 
-    def test_wrong_signature(self, keypair, auth_server):
+    def test_wrong_signature(self, keypair, auth_engine):
         """A JWT signed with a different key is rejected."""
         project_id = f"auth-{uuid.uuid4().hex[:8]}"
         other_private_key, _other_jwk = generate_keypair(kid=KID)
         token = mint_jwt(
             other_private_key,
             kid=KID,
-            issuer=auth_server._extra_env["COFLUX_STUDIO_URL"],
+            issuer=auth_engine._extra_env["COFLUX_STUDIO_URL"],
             team_id=TEAM_ID,
-            host=_make_host(project_id, auth_server.port),
+            host=_make_host(project_id, auth_engine.port),
         )
-        status, _body = _discover(auth_server.port, project_id, token=token)
+        status, _body = _discover(auth_engine.port, project_id, token=token)
         assert status == 401
 
-    def test_unknown_kid(self, keypair, auth_server):
+    def test_unknown_kid(self, keypair, auth_engine):
         """A JWT with an unknown ``kid`` header is rejected."""
         project_id = f"auth-{uuid.uuid4().hex[:8]}"
-        token = _mint(keypair, auth_server, project_id, kid="nonexistent-key")
-        status, _body = _discover(auth_server.port, project_id, token=token)
+        token = _mint(keypair, auth_engine, project_id, kid="nonexistent-key")
+        status, _body = _discover(auth_engine.port, project_id, token=token)
         assert status == 401
 
-    def test_missing_audience(self, keypair, auth_server):
+    def test_missing_audience(self, keypair, auth_engine):
         """A JWT without an ``aud`` claim is rejected."""
         project_id = f"auth-{uuid.uuid4().hex[:8]}"
         private_key, _jwk = keypair
         now = int(time.time())
         claims = {
-            "iss": auth_server._extra_env["COFLUX_STUDIO_URL"],
+            "iss": auth_engine._extra_env["COFLUX_STUDIO_URL"],
             "sub": "test-user",
             "exp": now + 3600,
             "iat": now,
@@ -247,7 +247,7 @@ class TestJWTRejection:
         token = pyjwt.encode(
             claims, private_key, algorithm="EdDSA", headers={"kid": KID}
         )
-        status, _body = _discover(auth_server.port, project_id, token=token)
+        status, _body = _discover(auth_engine.port, project_id, token=token)
         assert status == 401
 
 
@@ -257,29 +257,29 @@ class TestJWTRejection:
 
 
 class TestSuperToken:
-    def test_super_token_accepted(self, auth_server):
+    def test_super_token_accepted(self, auth_engine):
         """The super token still works when Studio auth is also enabled."""
         project_id = f"auth-{uuid.uuid4().hex[:8]}"
-        status, body = _discover(auth_server.port, project_id, token=SUPER_TOKEN)
+        status, body = _discover(auth_engine.port, project_id, token=SUPER_TOKEN)
         assert status == 200
         assert body["access"]["workspaces"] == ["*"]
 
-    def test_invalid_super_token_rejected(self, auth_server):
+    def test_invalid_super_token_rejected(self, auth_engine):
         """A token that isn't the super token and isn't a JWT is rejected."""
         project_id = f"auth-{uuid.uuid4().hex[:8]}"
         status, _body = _discover(
-            auth_server.port, project_id, token="not-the-right-token"
+            auth_engine.port, project_id, token="not-the-right-token"
         )
         assert status == 401
 
-    def test_super_token_required_for_rotate_epoch(self, keypair, auth_server):
+    def test_super_token_required_for_rotate_epoch(self, keypair, auth_engine):
         """Admin endpoints reject non-super tokens (including valid JWTs)."""
         project_id = f"auth-{uuid.uuid4().hex[:8]}"
 
         # JWT should be forbidden
-        jwt_token = _mint(keypair, auth_server, project_id)
+        jwt_token = _mint(keypair, auth_engine, project_id)
         status, _body = _api_request(
-            auth_server.port,
+            auth_engine.port,
             project_id,
             "rotate_epoch",
             token=jwt_token,
@@ -289,7 +289,7 @@ class TestSuperToken:
 
         # Super token should work
         status, _body = _api_request(
-            auth_server.port,
+            auth_engine.port,
             project_id,
             "rotate_epoch",
             token=SUPER_TOKEN,
@@ -304,10 +304,10 @@ class TestSuperToken:
 
 
 class TestUnauthenticated:
-    def test_no_token_rejected(self, auth_server):
+    def test_no_token_rejected(self, auth_engine):
         """Without a token, ``COFLUX_REQUIRE_AUTH=true`` returns 401."""
         project_id = f"auth-{uuid.uuid4().hex[:8]}"
-        status, body = _discover(auth_server.port, project_id)
+        status, body = _discover(auth_engine.port, project_id)
         assert status == 401
         assert body["error"] == "unauthorized"
 
@@ -318,9 +318,9 @@ class TestUnauthenticated:
 
 
 class TestKeyRotation:
-    def test_new_key_accepted_after_rotation(self, keypair, auth_server, jwks_server):
+    def test_new_key_accepted_after_rotation(self, keypair, auth_engine, jwks_server):
         """When the JWKS is updated with a new key, JWTs signed with
-        the new key are accepted (the server re-fetches on cache miss)."""
+        the new key are accepted (the engine re-fetches on cache miss)."""
         project_id = f"auth-{uuid.uuid4().hex[:8]}"
         new_kid = "rotated-key-1"
         new_private_key, new_jwk = generate_keypair(kid=new_kid)
@@ -332,11 +332,11 @@ class TestKeyRotation:
         token = mint_jwt(
             new_private_key,
             kid=new_kid,
-            issuer=auth_server._extra_env["COFLUX_STUDIO_URL"],
+            issuer=auth_engine._extra_env["COFLUX_STUDIO_URL"],
             team_id=TEAM_ID,
-            host=_make_host(project_id, auth_server.port),
+            host=_make_host(project_id, auth_engine.port),
         )
-        status, _body = _discover(auth_server.port, project_id, token=token)
+        status, _body = _discover(auth_engine.port, project_id, token=token)
         assert status == 200
 
         # Restore original keys for other tests

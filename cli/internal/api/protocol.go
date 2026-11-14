@@ -7,7 +7,7 @@ import (
 	"strings"
 )
 
-// Server message types (server -> client)
+// Engine message types (engine -> client)
 const (
 	MsgTypeSession = 0 // [0, session_id, [execution_ids...]]
 	MsgTypeCommand = 1 // [1, {command: string, params: []}]
@@ -15,30 +15,30 @@ const (
 	MsgTypeError   = 3 // [3, request_id, error]
 )
 
-// SessionMessage represents a session message from the server
+// SessionMessage represents a session message from the engine
 type SessionMessage struct {
 	SessionID    string
 	ExecutionIDs []string
 }
 
-// Request represents an outgoing request to the server
+// Request represents an outgoing request to the engine
 type Request struct {
 	Request string `json:"request"`
 	Params  []any  `json:"params,omitempty"`
 	ID      *int   `json:"id,omitempty"`
 }
 
-// CommandMessage represents a command from the server
+// CommandMessage represents a command from the engine
 type CommandMessage struct {
 	Command string `json:"command"`
 	Params  []any  `json:"params,omitempty"`
 }
 
-// ParseServerMessage parses a message from the server
-func ParseServerMessage(data []byte) (msgType int, payload any, err error) {
+// ParseEngineMessage parses a message from the engine
+func ParseEngineMessage(data []byte) (msgType int, payload any, err error) {
 	var msg []json.RawMessage
 	if err := json.Unmarshal(data, &msg); err != nil {
-		return 0, nil, fmt.Errorf("failed to parse server message: %w", err)
+		return 0, nil, fmt.Errorf("failed to parse engine message: %w", err)
 	}
 
 	if len(msg) < 2 {
@@ -103,13 +103,13 @@ func ParseServerMessage(data []byte) (msgType int, payload any, err error) {
 	}
 }
 
-// SuccessResponse represents a successful response from the server
+// SuccessResponse represents a successful response from the engine
 type SuccessResponse struct {
 	RequestID int
 	Result    any
 }
 
-// ErrorResponse represents an error response from the server
+// ErrorResponse represents an error response from the engine
 type ErrorResponse struct {
 	RequestID int
 	Error     any
@@ -123,7 +123,7 @@ const (
 	ValueTypeBlob ValueType = "blob"
 )
 
-// Value represents a serialized value from the server
+// Value represents a serialized value from the engine
 type Value struct {
 	Type ValueType
 	// For raw values
@@ -179,7 +179,7 @@ func ParseExecutionID(executionID string) (runID string, stepID string, attempt 
 	return
 }
 
-// ParseValue parses a value from server format
+// ParseValue parses a value from engine format
 func ParseValue(data []any) (*Value, error) {
 	if len(data) < 1 {
 		return nil, fmt.Errorf("empty value")
@@ -244,7 +244,7 @@ func parseReferences(data any) ([]Reference, error) {
 	return refs, nil
 }
 
-// ParseReference parses a reference from server format
+// ParseReference parses a reference from engine format
 func ParseReference(data []any) (*Reference, error) {
 	if len(data) < 2 {
 		return nil, fmt.Errorf("invalid reference: too short")

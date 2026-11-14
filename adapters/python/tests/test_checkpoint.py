@@ -1,7 +1,7 @@
 """What a ``Checkpoint`` handle itself decides.
 
 The storage semantics — what survives an attempt, when a delta is cut —
-are the server's and the context's, and are covered by the e2e suite and
+are the engine's and the context's, and are covered by the e2e suite and
 by ``test_checkpoint_publication``. This is the reserved namespace, the
 read-modify-write of ``update``, and what a typed handle adds on either
 side.
@@ -48,7 +48,7 @@ def test_the_prefix_is_what_the_adapter_uses():
 
 class _FakeContext:
     """Just enough context for get/set — the storage semantics are the
-    server's business and are covered by the e2e suite."""
+    engine's business and are covered by the e2e suite."""
 
     def __init__(self, values=None):
         self.values = dict(values or {})

@@ -8,7 +8,7 @@ const sidebars: SidebarsConfig = {
       label: "Getting started",
       items: [
         "getting_started/install",
-        "getting_started/server",
+        "getting_started/engine",
         "getting_started/workflows",
         "getting_started/workers",
         "getting_started/runs",
@@ -61,7 +61,7 @@ const sidebars: SidebarsConfig = {
       type: "category",
       label: "Configuration",
       items: [
-        "server_config",
+        "engine_config",
         "cli_config",
         "authentication",
         "pools",

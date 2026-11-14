@@ -163,7 +163,7 @@ export function writeSeen(state: State, session: Session, at: number): void {
 
 // How long a worker with something running can stay silent. It heartbeats every
 // 5s while it has work. A socket can't be relied on to report this: one whose
-// client vanishes without closing stays open, and nothing tells the server.
+// client vanishes without closing stays open, and nothing tells the engine.
 export const LIVENESS_TIMEOUT_MS = 30_000;
 
 // Long enough for an execution sent to a worker to have reached it, and so to

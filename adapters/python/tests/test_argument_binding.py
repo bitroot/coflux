@@ -2,7 +2,7 @@
 
 Cache, memo and defer keys are derived from the arguments a call was
 submitted with, so ``expensive(5)`` and ``expensive(5, 1)`` — the same call,
-one of them spelling out the default — have to reach the server as the same
+one of them spelling out the default — have to reach the engine as the same
 list or they key differently and never share a cached result.
 
 Binding against the signature rather than reconstructing defaults from the

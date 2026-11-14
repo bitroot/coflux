@@ -2,9 +2,9 @@
 
 Blob stores are used to store non-trivial amounts of data - this includes execution results, arguments passed to other executions, and asset data.
 
-Separating the storage of data means that the Coflux server doesn't need to have access to your data, which can be beneficial both in terms of scalability and in terms of privacy.
+Separating the storage of data means that the Coflux engine doesn't need to have access to your data, which can be beneficial both in terms of scalability and in terms of privacy.
 
-By default Coflux will use a blob store embedded in the Coflux server, which saves blobs to the filesystem.
+By default Coflux will use a blob store embedded in the Coflux engine, which saves blobs to the filesystem.
 
 This can be configured explicitly in the CLI configuration file (which is used by workers; the configuration file can be initialized with the CLI using `coflux setup`):
 
@@ -17,7 +17,7 @@ protocol = "http"
 
 ## Blob threshold
 
-To determine when to store data in the blob store, a blob 'threshold' is used. If the serialized data takes more than this number of bytes, the blob store will be used, and a reference to the blob is substituted - otherwise the raw data is sent to the Coflux server. The default threshold is 100 bytes. This can be specified in the configuration file:
+To determine when to store data in the blob store, a blob 'threshold' is used. If the serialized data takes more than this number of bytes, the blob store will be used, and a reference to the blob is substituted - otherwise the raw data is sent to the Coflux engine. The default threshold is 100 bytes. This can be specified in the configuration file:
 
 ```toml
 [blobs]

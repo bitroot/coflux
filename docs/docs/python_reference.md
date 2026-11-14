@@ -484,7 +484,7 @@ Explicitly suspends the current execution. It will be re-run after the specified
 
 ### `flush()`
 
-Blocks until buffered state (checkpoints, metrics, logs) has reached the server. Not needed before suspending, returning or raising — those flush automatically. See [checkpoints](./checkpoints.md).
+Blocks until buffered state (checkpoints, metrics, logs) has reached the engine. Not needed before suspending, returning or raising — those flush automatically. See [checkpoints](./checkpoints.md).
 
 ### `select(handles, *, cancel_remaining=False)`
 
@@ -558,5 +558,5 @@ Suspends the execution until the path has a version newer than the execution can
 | `ExecutionCrashed` | The child execution's process ended without reporting a result. |
 | `StreamSuperseded` | A stream ended because its recurrent producer finished an iteration. Not a failure: the next iteration produces its own stream. |
 | `InputDismissed` | A requested input was dismissed by the responder. |
-| `RequestError` | The server refused a request the execution made — reading a catalog version it can't see, say. The refusal's code is `.code`. |
+| `RequestError` | The engine refused a request the execution made — reading a catalog version it can't see, say. The refusal's code is `.code`. |
 | `TimeoutError` (built-in) | A `cf.suspense(timeout=...)` wait expired before a handle resolved. |

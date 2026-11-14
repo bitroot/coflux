@@ -9,7 +9,7 @@ import (
 // The registry is driven entirely by in-process timers, so these use real
 // durations — but a short one against a much longer observation window,
 // with nothing but the Go scheduler able to get in the way. That is a
-// different proposition from racing the same behaviour across a server,
+// different proposition from racing the same behaviour across an engine,
 // a worker and four round trips.
 const (
 	tick = 30 * time.Millisecond
@@ -148,7 +148,7 @@ func TestPausingAnUnknownStreamIsHarmless(t *testing.T) {
 	s.Reset(key)
 }
 
-// The pool's entry point is what the worker calls when the server sends
+// The pool's entry point is what the worker calls when the engine sends
 // `stream_timer_pause`; covered here so the wiring from that command to
 // the right stream's countdown is not left to an end-to-end test.
 func TestPoolSetStreamTimerPausedAddressesTheRightStream(t *testing.T) {

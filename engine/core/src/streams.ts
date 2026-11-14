@@ -27,7 +27,7 @@
 //   what's been produced, and can run ahead of `buffer` by that much, once.
 //
 // A dropped connection is different: the CLI re-subscribes with its own
-// counts, which are exact, and they replace the server's.
+// counts, which are exact, and they replace the engine's.
 
 import type { Key } from "./lifecycle.ts";
 import { executionKey, recordDependency, resolved } from "./lifecycle.ts";

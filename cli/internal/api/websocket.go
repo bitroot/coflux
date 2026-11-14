@@ -32,7 +32,7 @@ type Callbacks struct {
 	OnError   func(err any)
 }
 
-// Connection manages a WebSocket connection to the server
+// Connection manages a WebSocket connection to the engine
 type Connection struct {
 	host      string
 	secure    bool
@@ -52,18 +52,18 @@ type Connection struct {
 
 	// Channels
 	sendCh      chan any
-	recvCh      chan serverMessage
+	recvCh      chan engineMessage
 	doneCh      chan struct{}
 	reconnectCh chan struct{}
 }
 
-type serverMessage struct {
+type engineMessage struct {
 	msgType int
 	payload any
 	err     error
 }
 
-// NewConnection creates a new connection to the server
+// NewConnection creates a new connection to the engine
 func NewConnection(host string, secure bool, workspace, sessionID string, logger *slog.Logger) *Connection {
 	if logger == nil {
 		logger = slog.Default()
@@ -77,7 +77,7 @@ func NewConnection(host string, secure bool, workspace, sessionID string, logger
 		requests:    make(map[int]Callbacks),
 		handlers:    make(map[string]func(params []any) error),
 		sendCh:      make(chan any, 100),
-		recvCh:      make(chan serverMessage, 100),
+		recvCh:      make(chan engineMessage, 100),
 		doneCh:      make(chan struct{}),
 		reconnectCh: make(chan struct{}, 1),
 	}
@@ -90,7 +90,7 @@ func (c *Connection) SetOnSession(handler func(executionIDs []string)) {
 	c.onSession = handler
 }
 
-// RegisterHandler registers a handler for a command from the server
+// RegisterHandler registers a handler for a command from the engine
 func (c *Connection) RegisterHandler(command string, handler func(params []any) error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -125,7 +125,7 @@ func (c *Connection) Connect(ctx context.Context) error {
 		Subprotocols: subprotocols,
 	}
 
-	c.logger.Debug("connecting to server", "url", u.String())
+	c.logger.Debug("connecting to the engine", "url", u.String())
 
 	conn, resp, err := dialer.DialContext(ctx, u.String(), nil)
 	if err != nil {
@@ -148,7 +148,7 @@ func (c *Connection) Connect(ctx context.Context) error {
 	c.connected = true
 	c.mu.Unlock()
 
-	c.logger.Debug("connected to server")
+	c.logger.Debug("connected to the engine")
 
 	return nil
 }
@@ -203,20 +203,20 @@ func (c *Connection) readLoop(ctx context.Context) {
 		_, message, err := conn.ReadMessage()
 		if err != nil {
 			select {
-			case c.recvCh <- serverMessage{err: err}:
+			case c.recvCh <- engineMessage{err: err}:
 			case <-ctx.Done():
 			}
 			return
 		}
 
-		msgType, payload, err := ParseServerMessage(message)
+		msgType, payload, err := ParseEngineMessage(message)
 		if err != nil {
 			c.logger.Error("failed to parse message", "error", err)
 			continue
 		}
 
 		select {
-		case c.recvCh <- serverMessage{msgType: msgType, payload: payload}:
+		case c.recvCh <- engineMessage{msgType: msgType, payload: payload}:
 		case <-ctx.Done():
 			return
 		}
@@ -350,7 +350,7 @@ func (c *Connection) handleMessage(msgType int, payload any) error {
 	}
 }
 
-// Notify sends a notification to the server (no response expected)
+// Notify sends a notification to the engine (no response expected)
 func (c *Connection) Notify(request string, params ...any) error {
 	req := Request{
 		Request: request,
@@ -389,7 +389,7 @@ func (c *Connection) NotifyWithCallback(onSent func(), request string, params ..
 	}
 }
 
-// Request sends a request to the server and waits for a response
+// Request sends a request to the engine and waits for a response
 func (c *Connection) Request(ctx context.Context, request string, params ...any) (any, error) {
 	c.mu.Lock()
 	c.lastID++
@@ -432,9 +432,9 @@ func (c *Connection) Request(ctx context.Context, request string, params ...any)
 		return result, nil
 	case err := <-errCh:
 		if e, ok := err.(error); ok {
-			return nil, fmt.Errorf("server error: %w", e)
+			return nil, fmt.Errorf("engine error: %w", e)
 		}
-		return nil, fmt.Errorf("server error: %v", err)
+		return nil, fmt.Errorf("engine error: %v", err)
 	case <-ctx.Done():
 		c.mu.Lock()
 		delete(c.requests, id)

@@ -14,7 +14,7 @@
   "scripts": {
     "typecheck": "tsc -p core && tsc -p data && tsc -p launchers && tsc -p node",
     "test": "npm run test --workspaces --if-present",
-    "server": "tsx node/src/main.ts",
+    "start": "tsx node/src/main.ts",
     "bench": "tsx bench/bench.ts",
     "build:binary": "tsx node/scripts/build.ts"
   },

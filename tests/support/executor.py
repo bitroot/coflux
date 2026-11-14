@@ -266,7 +266,7 @@ class ExecutorConnection:
         self.send(protocol.checkpoint_update_notification(execution_id, reset=names))
 
     def flush(self, execution_id):
-        """Flush buffered state, returning once the server has acknowledged it."""
+        """Flush buffered state, returning once the engine has acknowledged it."""
         return self._request(protocol.flush_request(None, execution_id))
 
     def persist_asset(self, execution_id, paths, metadata=None):
@@ -309,7 +309,7 @@ class ExecutorConnection:
         """The latest version at ``path`` as of the execution's snapshot, or
         the version numbered ``number``: ``{"number": n, "value": <wire
         value>}``. ``None`` when there is nothing there; an error dict when
-        the server refuses."""
+        the engine refuses."""
         msg = protocol.catalog_get_request(None, execution_id, path, number)
         resp = self._request(msg)
         if "error" in resp:
@@ -351,7 +351,7 @@ class ExecutorConnection:
           - value: the raw value dict
           - dismissed: {"status": "dismissed"}
           - timeout: None
-        Raises RuntimeError if the server returned a protocol-level error.
+        Raises RuntimeError if the engine returned a protocol-level error.
         """
         msg = protocol.select_request(
             None,
@@ -369,7 +369,7 @@ class ExecutorConnection:
 
     def stream_register(self, execution_id, position, buffer=None, timeout_ms=None):
         """Register the execution's ``position``-th stream and return the
-        server's reply: ``{"id", "index", "head"}``. ``buffer`` enables
+        engine's reply: ``{"id", "index", "head"}``. ``buffer`` enables
         backpressure; ``timeout_ms`` enables idle-timeout enforcement at
         the worker.
 
@@ -418,7 +418,7 @@ class ExecutorConnection:
         ``protocol.stride`` / ``slice_stride`` / ``partition_stride``.
         ``None`` means no filtering (identity stride).
 
-        ``prefetch`` is the delivery window — the server pushes at most
+        ``prefetch`` is the delivery window — the engine pushes at most
         this many items beyond what's been acknowledged. The default is
         large enough to be invisible; lower it to exercise credit-gated
         delivery."""
@@ -534,7 +534,7 @@ class ExecutorConnection:
         Stream acks are cumulative for the life of the subscription, so
         every helper that consumes items has to contribute — a count
         local to one ``drain_stream`` call would go backwards and the
-        server would (correctly) ignore it, stalling delivery.
+        engine would (correctly) ignore it, stalling delivery.
         """
         count, sequence = self._sub_received.get(subscription_id, (0, -1))
         if batch:

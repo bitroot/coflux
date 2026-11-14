@@ -2,7 +2,7 @@
 // an engine to ask.
 
 export interface RoutingConfig {
-  // COFLUX_PROJECT: restricts the server to one project.
+  // COFLUX_PROJECT: restricts the engine to one project.
   project: string | null;
   // COFLUX_PUBLIC_HOST, with `%` standing for the project.
   publicHost: string | null;

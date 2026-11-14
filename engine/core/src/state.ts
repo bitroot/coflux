@@ -24,7 +24,7 @@ export interface EngineConfig {
   // The launcher types pools may be configured with.
   launcherTypes?: string[];
   // What launched workers connect to, as `host[:port]`, unless their pool says.
-  serverHost?: string;
+  engineHost?: string;
   // The database size, in bytes, past which settled runs go to cold storage.
   archiveThreshold?: number;
 }

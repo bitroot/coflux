@@ -96,7 +96,7 @@ test("a secret's ciphertext is bound to its row and its project", () => {
   assert.equal(resolve(other, "x", "a"), "undecryptable");
 });
 
-test("without a server secret no secret can be stored or read", () => {
+test("without an engine secret no secret can be stored or read", () => {
   const s = state({ project: "p" });
   assert.equal(set(s, "*", "x", "v"), "no_secret");
   assert.equal(resolve(s, "dev", "x"), "no_secret");
@@ -106,7 +106,7 @@ test("without a server secret no secret can be stored or read", () => {
 
 function fleet(launcher: Record<string, unknown>, secrets: Record<string, string>) {
   const harness = new Harness(false, {
-    secret: "server-secret",
+    secret: "engine-secret",
     project: "p1",
     launcherTypes: ["kubernetes", "ecs"],
   });
