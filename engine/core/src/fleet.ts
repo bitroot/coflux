@@ -275,6 +275,7 @@ export function openSession(
     DEFAULT_RECONNECTION_TIMEOUT_MS,
     now,
   )!;
+  state.used++;
   const session: Session = {
     id,
     externalId,

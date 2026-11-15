@@ -8,6 +8,7 @@ import { started } from "./reuse.ts";
 import type { Queued, Session, State, StreamsConfig, Tags } from "./state.ts";
 import type { Json } from "./topics.ts";
 import { WORKSPACE_ACTIVE, targetKey } from "./state.ts";
+import { hourOf } from "./usage.ts";
 import type { Stored } from "./values.ts";
 import { wireValue } from "./values.ts";
 
@@ -95,6 +96,7 @@ function assignTo(state: State, queued: Queued, session: Session): void {
   // The catalog it reads is fixed now, for its whole life.
   const pin = resolvePin(state, { runId: queued.runId, run: runExternalId, step, attempt });
   session.executions++;
+  state.used++;
   state.sql.run(
     `UPDATE executions SET session_id = ?, assigned_at = ?, catalog_sequence = ?, ordinal = ?
      WHERE run_id = ? AND step = ? AND attempt = ?`,
@@ -126,6 +128,7 @@ function assignTo(state: State, queued: Queued, session: Session): void {
     "SELECT external_id FROM workspaces WHERE id = ?",
     queued.workspaceId,
   )!;
+  state.topics.touch(`workspaces/${workspace.external_id}/executions`, String(hourOf(now)));
   state.command(session.conn!, "execute", [
     id,
     queued.module,

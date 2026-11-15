@@ -436,4 +436,16 @@ export const migrations: readonly string[] = [
   -- has become of the pool since.
   ALTER TABLE workers ADD COLUMN launcher TEXT;
   `,
+  `
+  -- Why an attempt was made, as its position in CAUSES (see usage.ts): a
+  -- step's first, a retry, and so on. Usage counts attempts by it.
+  ALTER TABLE executions ADD COLUMN cause INTEGER NOT NULL DEFAULT 0;
+
+  -- Attempts by when they were assigned, so that those of a period are counted
+  -- without reading the rest. It has what they're counted by, and the
+  -- workspace each ran in, so the count is read from here alone, for the
+  -- project or for one workspace. Costs a write per attempt assigned.
+  CREATE INDEX executions_assigned ON executions (assigned_at, workspace_id, cause)
+    WHERE assigned_at IS NOT NULL;
+  `,
 ];

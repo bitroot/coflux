@@ -75,6 +75,7 @@ function watch(harness: Harness, workspace: string) {
     `workspaces/${workspace}/workflows/test/ok`,
     `workspaces/${workspace}/manifests`,
     `workspaces/${workspace}/sessions`,
+    `workspaces/${workspace}/executions`,
     `workspaces/${workspace}/catalog`,
     `workspaces/${workspace}/inputs`,
     "workspaces",

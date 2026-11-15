@@ -17,6 +17,7 @@ import { parseCache, parseConcurrency } from "./steps.ts";
 import { isStreamWait, streamTopic, streamWorkspace, waitGate } from "./streams.ts";
 import { tokensTopic } from "./tokens.ts";
 import type { Json, TopicSource } from "./topics.ts";
+import { executionsTopic } from "./usage.ts";
 import type { Stored } from "./values.ts";
 import { normaliseRetries } from "./worker.ts";
 import { runWorkspace } from "./workspaces.ts";
@@ -78,6 +79,8 @@ export function route(
     if (!reaches(state, scopes, readInput(state, input[1]!)?.workspaceId)) return "forbidden";
     return { root: [], full: () => inputValue(state, input[1]!, true), part: () => undefined };
   }
+  const executions = /^workspaces\/([^/]+)\/executions$/.exec(path);
+  if (executions) return executionsTopic(state, executions[1]!);
   const sessions = /^workspaces\/([^/]+)\/sessions$/.exec(path);
   if (sessions) return { root: [], full: () => sessionsValue(state, sessions[1]!) };
   const modules = /^workspaces\/([^/]+)\/modules$/.exec(path);

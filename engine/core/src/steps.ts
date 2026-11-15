@@ -221,6 +221,7 @@ export function createRun(
     spec.target,
     state.now(),
   )!;
+  state.used++;
   state.topics.touchGroup(QUEUE_GROUP, "");
   const memoKey = spec.memo
     ? buildKey(spec.memo, spec.arguments, `${spec.module}:${spec.target}`)

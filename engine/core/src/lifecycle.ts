@@ -37,6 +37,7 @@ import {
   waitsDropped,
 } from "./streams.ts";
 import type { Json } from "./topics.ts";
+import { CAUSES, type Cause } from "./usage.ts";
 import {
   type Stored,
   argumentReferences,
@@ -163,17 +164,19 @@ export function schedule(
   executeAfter: number | null,
   dependencies: string[],
   anyOf: boolean,
+  cause: Cause = "first",
 ): void {
   const now = state.now();
   state.sql.run(
-    `INSERT INTO executions (run_id, step, attempt, workspace_id, execute_after, created_at)
-     VALUES (?, ?, ?, ?, ?, ?)`,
+    `INSERT INTO executions (run_id, step, attempt, workspace_id, execute_after, created_at, cause)
+     VALUES (?, ?, ?, ?, ?, ?, ?)`,
     key.runId,
     key.step,
     attempt,
     workspaceId,
     executeAfter,
     now,
+    CAUSES.indexOf(cause),
   );
   const queued = queuedFrom(key, attempt, workspaceId, step, executeAfter, now);
   const id = executionId(key, attempt);
@@ -369,10 +372,12 @@ function loadStep(state: State, key: Key): StepRow {
   )!;
 }
 
-// A new attempt at a step. Whoever was waiting for the last one waits for this one.
+// A new attempt at a step, and why. Whoever was waiting for the last one waits
+// for this one.
 export function successor(
   state: State,
   key: Key,
+  cause: Cause,
   executeAfter: number | null,
   dependencies: string[] = [],
   anyOf = false,
@@ -383,7 +388,8 @@ export function successor(
     key.runId,
     key.step,
   )!;
-  schedule(state, key, attempt, workspaceId, loadStep(state, key), executeAfter, dependencies, anyOf);
+  const step = loadStep(state, key);
+  schedule(state, key, attempt, workspaceId, step, executeAfter, dependencies, anyOf, cause);
   const from = executionId(key);
   const to = executionId(key, attempt);
   state.sql.run(
@@ -435,7 +441,7 @@ function retryAttempt(
   const fraction =
     limit === null ? Math.random() : failures / Math.max(limit - 1, 1);
   const delay = backoffMinMs + fraction * (backoffMaxMs - backoffMinMs);
-  return successor(state, key, state.now() + delay);
+  return successor(state, key, "retry", state.now() + delay);
 }
 
 // Records an execution's result, once. Whether it's finished comes separately,
@@ -478,7 +484,7 @@ export function recordResult(state: State, id: string, result: Stored): void {
 // Returning nothing is how a recurrent step asks to go again. Like any other
 // finish, the worker keeps its slot until it says it's let go.
 function recur(state: State, key: Key, { delayMs }: StepOptions): void {
-  const attempt = successor(state, key, delayMs ? state.now() + delayMs : null);
+  const attempt = successor(state, key, "recurrence", delayMs ? state.now() + delayMs : null);
   state.sql.run(
     `UPDATE executions SET result = ?, result_at = ?, successor = ?
      WHERE run_id = ? AND step = ? AND attempt = ?`,
@@ -762,7 +768,7 @@ export function suspend(
     key.attempt,
   );
   if (row?.result !== null) return abort(state, id);
-  const attempt = successor(state, key, executeAfter, dependencies, anyOf);
+  const attempt = successor(state, key, "resume", executeAfter, dependencies, anyOf);
   for (const dependency of dependencies) {
     recordWaitDependency(state, { ...key, attempt }, dependency);
   }
@@ -977,7 +983,7 @@ export function rerun(
     key.runId,
     key.step,
   )!;
-  const next = successor(state, { ...key, attempt }, null, [], false, workspaceId);
+  const next = successor(state, { ...key, attempt }, "rerun", null, [], false, workspaceId);
   touch(state, key);
   return { executionId: executionId(key, next), attempt: next };
 }

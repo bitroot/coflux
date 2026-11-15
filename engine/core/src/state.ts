@@ -299,6 +299,9 @@ export class State {
   topics!: Topics;
   // Who the operation in progress is being done for, if anyone.
   actor: Principal | null = null;
+  // Goes up whenever something that usage counts happens (see usage.ts), to
+  // tell that there's more to count. Safe to lose.
+  used = 0;
   // Studio's keys, read from SQL when they're first needed. Undefined until
   // then. When a fetch was last tried, and the tokens already verified, are
   // only to save work, and safe to lose.

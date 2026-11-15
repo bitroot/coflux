@@ -49,6 +49,7 @@ import { migrate } from "./sql/migrate.ts";
 import { type EngineConfig, type Session, State, type Tags } from "./state.ts";
 import { loadStreams } from "./streams.ts";
 import { type Json, Topics } from "./topics.ts";
+import { type Usage, usage } from "./usage.ts";
 import { route } from "./views.ts";
 import { type WorkerMessage, namedRuns, workerMessage } from "./worker.ts";
 import { loadWorkspaces } from "./workspaces.ts";
@@ -770,6 +771,23 @@ export class Engine {
         .map((row) => row.external_id),
       ...until,
     };
+  }
+
+  // What the project did in a period, or what was done in one of its
+  // workspaces, by external id (see usage.ts). With it, a number that goes up
+  // whenever something that's counted happens, so that what's keeping track
+  // can tell there's more without counting again, and how many workers are
+  // connected now.
+  usage(from: number, to: number, workspace?: string): Usage {
+    return usage(this.state, from, to, workspace);
+  }
+
+  get used(): number {
+    return this.state.used;
+  }
+
+  get connected(): number {
+    return this.state.workers.size;
   }
 
   // What the engine needs fetched before it can answer this request, since it
