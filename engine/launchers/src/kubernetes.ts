@@ -3,20 +3,21 @@
 // A launched worker is identified by its job's name and namespace. How to
 // reach the cluster comes from the pool on every call, with the token from the
 // secret it names, so nothing that could open the cluster is kept with the
-// worker. A pool that names no API server is for a cluster the host itself is
-// in, which only the host knows how to reach (a service account's files, on
-// Node), or else `kubectl proxy` on localhost.
+// worker. A pool that names no API server is for a cluster the host itself
+// knows how to reach (a service account's files, or `kubectl proxy`, on Node),
+// and fails to launch on a host that knows of none.
 
-import type {
-  HttpClient,
-  HttpRequest,
-  LaunchData,
-  LaunchRequest,
-  LaunchResult,
-  Launcher,
-  PollResult,
-  StopResult,
-  WorkerLauncher,
+import {
+  type HttpClient,
+  type HttpRequest,
+  type LaunchData,
+  type LaunchRequest,
+  type LaunchResult,
+  type Launcher,
+  type PollResult,
+  type StopResult,
+  TlsUnsupported,
+  type WorkerLauncher,
 } from "./types.ts";
 import { LOG_MAX_BYTES, LOG_TAIL_LINES, isObject, parseJson, truncateBytes } from "./util.ts";
 
@@ -74,12 +75,19 @@ const LAUNCH_ERRORS: { [reason: string]: string } = {
   unauthorized: "launch_unauthorized",
   forbidden: "launch_forbidden",
   request_failed: "launch_request_failed",
+  tls_unsupported: "launch_tls_unsupported",
+  cluster_missing: "launch_cluster_missing",
+};
+
+const LAUNCH_DETAILS: { [reason: string]: string } = {
+  tls_unsupported: "caCert and insecure aren't supported by this engine",
+  cluster_missing: "the pool names no apiServer, and the engine knows of no cluster",
 };
 
 export class KubernetesLauncher implements WorkerLauncher {
   constructor(
     private readonly http: HttpClient,
-    // The cluster the host is in, for a pool that names no API server.
+    // The cluster the host can reach, for a pool that names no API server.
     private readonly local: () => Promise<Cluster | null> = async () => null,
   ) {}
 
@@ -92,9 +100,9 @@ export class KubernetesLauncher implements WorkerLauncher {
         insecure: launcher["insecure"] === true,
       };
     }
-    return (
-      (await this.local()) ?? { url: "http://localhost:8001", token: null, ca: null, insecure: false }
-    );
+    const local = await this.local();
+    if (!local) throw new ApiError("cluster_missing");
+    return local;
   }
 
   private async request(cluster: Cluster, method: string, path: string, body?: unknown) {
@@ -115,8 +123,9 @@ export class KubernetesLauncher implements WorkerLauncher {
     let response;
     try {
       response = await this.http(request);
-    } catch {
-      throw new ApiError("request_failed");
+    } catch (error) {
+      // A cluster the host can't trust as the pool says won't be reached at all.
+      throw new ApiError(error instanceof TlsUnsupported ? "tls_unsupported" : "request_failed");
     }
     const { status } = response;
     if (status >= 200 && status < 300) return response.body;
@@ -200,7 +209,9 @@ export class KubernetesLauncher implements WorkerLauncher {
       return { ok: true, data };
     } catch (error) {
       const reason = error instanceof ApiError ? error.reason : "api_error";
-      return { ok: false, error: LAUNCH_ERRORS[reason] ?? "launch_api_error" };
+      const code = LAUNCH_ERRORS[reason] ?? "launch_api_error";
+      const detail = LAUNCH_DETAILS[reason];
+      return detail ? { ok: false, error: code, detail } : { ok: false, error: code };
     }
   }
 

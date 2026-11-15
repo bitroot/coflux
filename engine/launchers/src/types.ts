@@ -58,11 +58,20 @@ export class HttpError extends Error {
   }
 }
 
+// A request that asks for trust (`tls`) the client can't give. Refused rather
+// than sent without it, so the setting isn't silently ignored.
+export class TlsUnsupported extends HttpError {
+  constructor() {
+    super("a custom CA, or skipping TLS verification, isn't supported here", true);
+  }
+}
+
 export type HttpClient = (request: HttpRequest) => Promise<HttpResponse>;
 
 // HTTP through `fetch`, for hosts with nothing else. It can't be told whom to trust, or
 // when a request wasn't sent.
 export const fetchClient: HttpClient = async (request) => {
+  if (request.tls?.ca || request.tls?.insecure) throw new TlsUnsupported();
   let response: Response;
   try {
     response = await fetch(request.url, {

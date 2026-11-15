@@ -15,7 +15,8 @@ export function truncateBytes(text: string, maxBytes: number): string | null {
   let start = bytes.length - maxBytes;
   while (start < bytes.length && (bytes[start]! & 0xc0) === 0x80) start++;
   try {
-    const tail = new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(start));
+    // `ignoreBOM` is the default, but Workers' types insist on it.
+    const tail = new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(bytes.subarray(start));
     return tail.replace(/^[^\n]*\n/, "");
   } catch {
     return null;

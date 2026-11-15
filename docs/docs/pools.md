@@ -16,6 +16,10 @@ coflux pools create mypool --type process \
 
 Each pool has a _launcher_ that determines how workers are started. The engine must be configured to allow the relevant launcher type (`COFLUX_LAUNCHER_TYPES`).
 
+:::note[Coflux Cloud]
+On Coflux Cloud, pools can use the Kubernetes, ECS and Lambda launchers (not Docker or process, which need a machine of the engine's own), and launched workers connect back to the project's own host unless `engineHost` says otherwise. The engine has no credentials of its own there, so an ECS or Lambda pool needs `credentialsSecret`, optionally with `roleArn` to assume a role with those credentials. A Kubernetes pool needs `apiServer`, and the API server needs a publicly trusted certificate: `caCert` and `insecure` aren't supported, and a launch with either fails as `launch_tls_unsupported`.
+:::
+
 #### Docker launcher
 
 Launches workers as Docker containers:

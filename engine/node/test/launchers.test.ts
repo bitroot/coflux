@@ -16,6 +16,7 @@ import {
   HttpError,
   KubernetesLauncher,
   LambdaLauncher,
+  fetchClient,
   sign,
   truncateBytes,
 } from "@coflux/launchers";
@@ -178,6 +179,9 @@ test("a role named by a pool is assumed through STS, once until it nears expiry"
   const call = requests.find((r) => r.url.startsWith("https://ecs."))!;
   assert.match(call.headers!["authorization"]!, /^AWS4-HMAC-SHA256 Credential=ASIAROLE\//);
   assert.equal(call.headers!["x-amz-security-token"], "t&k");
+  // The same key ID with another secret doesn't get the cached credentials.
+  await ecs.poll(data, { ...launcher, credentials: { ...CREDENTIALS, secretAccessKey: "other" } });
+  assert.equal(requests.filter((r) => r.url.startsWith("https://sts.")).length, 2);
 });
 
 test("a Kubernetes job is created from the pool, and read back for how its pod ended", async () => {
@@ -235,6 +239,33 @@ test("a Kubernetes job is created from the pool, and read back for how its pod e
     status: "exited",
     error: "oom_killed",
     logs: "out of memory\n",
+  });
+});
+
+test("a cluster that needs trust `fetch` can't give fails to launch, without a request", async () => {
+  const k8s = new KubernetesLauncher(fetchClient);
+  const pool = { type: "kubernetes", image: "worker:1", apiServer: "https://127.0.0.1:1" };
+  for (const trust of [{ insecure: true }, { caCert: "-----BEGIN CERTIFICATE-----" }]) {
+    const launcher = { ...pool, ...trust };
+    const launch = await k8s.launch({ worker: "w", pool: "p", launcher, env: {}, args: [] });
+    assert.deepEqual(launch, {
+      ok: false,
+      error: "launch_tls_unsupported",
+      detail: "caCert and insecure aren't supported by this engine",
+    });
+    const data = { jobName: "coflux-p-abc", namespace: "default" };
+    assert.deepEqual(await k8s.poll(data, launcher), { status: "failed", reason: "tls_unsupported" });
+    assert.deepEqual(await k8s.stop(data, launcher), { ok: false, error: "tls_unsupported" });
+  }
+});
+
+test("a pool that names no API server fails to launch on a host that knows of no cluster", async () => {
+  const k8s = new KubernetesLauncher(fetchClient);
+  const launcher = { type: "kubernetes", image: "worker:1" };
+  assert.deepEqual(await k8s.launch({ worker: "w", pool: "p", launcher, env: {}, args: [] }), {
+    ok: false,
+    error: "launch_cluster_missing",
+    detail: "the pool names no apiServer, and the engine knows of no cluster",
   });
 });
 

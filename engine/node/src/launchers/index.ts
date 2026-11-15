@@ -20,9 +20,12 @@ import { ProcessLauncher } from "./process.ts";
 
 const SERVICE_ACCOUNT = "/var/run/secrets/kubernetes.io/serviceaccount";
 
-// The cluster the engine itself runs in, through its service account.
-async function inCluster(): Promise<Cluster | null> {
-  if (!existsSync(`${SERVICE_ACCOUNT}/token`)) return null;
+// The cluster the engine itself runs in, through its service account, or else
+// `kubectl proxy` on localhost.
+async function localCluster(): Promise<Cluster> {
+  if (!existsSync(`${SERVICE_ACCOUNT}/token`)) {
+    return { url: "http://localhost:8001", token: null, ca: null, insecure: false };
+  }
   const token = (await readFile(`${SERVICE_ACCOUNT}/token`, "utf8")).trim();
   return {
     url: "https://kubernetes.default.svc",
@@ -59,7 +62,7 @@ export class Launchers {
           this.launchers.set(type, new DockerLauncher());
           break;
         case "kubernetes":
-          this.launchers.set(type, new KubernetesLauncher(nodeHttp, inCluster));
+          this.launchers.set(type, new KubernetesLauncher(nodeHttp, localCluster));
           break;
         case "ecs":
           this.launchers.set(type, new EcsLauncher(awsClient()));

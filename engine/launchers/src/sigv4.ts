@@ -13,7 +13,7 @@ const encoder = new TextEncoder();
 const hex = (buffer: ArrayBuffer) =>
   Array.from(new Uint8Array(buffer), (b) => b.toString(16).padStart(2, "0")).join("");
 
-const sha256 = async (text: string) =>
+export const sha256 = async (text: string) =>
   hex(await crypto.subtle.digest("SHA-256", encoder.encode(text)));
 
 async function hmac(key: Uint8Array<ArrayBuffer>, text: string): Promise<Uint8Array<ArrayBuffer>> {
@@ -77,7 +77,8 @@ export async function sign(
 
   const scope = `${date}/${region}/${service}/aws4_request`;
   const toSign = ["AWS4-HMAC-SHA256", timestamp, scope, await sha256(canonical)].join("\n");
-  let key = await hmac(encoder.encode(`AWS4${credentials.secretAccessKey}`), date);
+  // Copied, as some runtimes' types don't promise `encode` an `ArrayBuffer`.
+  let key = await hmac(new Uint8Array(encoder.encode(`AWS4${credentials.secretAccessKey}`)), date);
   key = await hmac(key, region);
   key = await hmac(key, service);
   key = await hmac(key, "aws4_request");

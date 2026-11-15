@@ -10,7 +10,7 @@
 // only reachable from the machine itself. A host that has none
 // passes nothing, and a pool there has to name a secret.
 
-import { type Credentials, sign } from "./sigv4.ts";
+import { type Credentials, sha256, sign } from "./sigv4.ts";
 import { type HttpClient, HttpError, type HttpResponse, type Launcher } from "./types.ts";
 import { parseJson } from "./util.ts";
 
@@ -118,8 +118,13 @@ export class Aws {
     if (roleArn === null) return base();
     const externalId = typeof launcher["roleExternalId"] === "string" ? launcher["roleExternalId"] : null;
     // Keyed by what the role is assumed with too: another identity may not be
-    // allowed to, or be given less.
-    const source = configured ? `static:${configured.accessKeyId}` : "surroundings";
+    // allowed to, or be given less. The whole secret, not just its key ID, so
+    // naming another pool's key ID doesn't get its credentials.
+    const source = configured
+      ? `static:${await sha256(
+          [configured.accessKeyId, configured.secretAccessKey, configured.sessionToken ?? ""].join("\0"),
+        )}`
+      : "surroundings";
     return this.cached(`role\0${roleArn}\0${externalId ?? ""}\0${source}`, async () => {
       const params: [string, string][] = [
         ["Action", "AssumeRole"],
@@ -323,7 +328,10 @@ export function describe(error: AwsError): string {
 export function commonLaunchError(error: AwsError): { error: string; detail: string | null } | null {
   switch (error.kind) {
     case "credentials_missing":
-      return { error: "launch_credentials_missing", detail: null };
+      return {
+        error: "launch_credentials_missing",
+        detail: "the pool names no credentialsSecret, and the engine has no credentials of its own",
+      };
     case "assume_role":
       return {
         error: "launch_assume_role_failed",

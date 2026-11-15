@@ -5,7 +5,7 @@ export { KubernetesLauncher } from "./kubernetes.ts";
 export type { Cluster } from "./kubernetes.ts";
 export { LambdaLauncher } from "./lambda.ts";
 export { sign } from "./sigv4.ts";
-export { HttpError, fetchClient } from "./types.ts";
+export { HttpError, TlsUnsupported, fetchClient } from "./types.ts";
 export type {
   HttpClient,
   HttpRequest,
