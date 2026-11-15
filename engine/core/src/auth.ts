@@ -191,9 +191,12 @@ function parseJwt(token: string): Jwt | null {
 
 export const isJwt = (token: string) => token.split(".").length === 3;
 
+// Whether Studio's JWTs are accepted at all.
+const takesStudio = ({ config }: State) => Boolean(config.studioTeams || config.studioHost);
+
 export function studioKeysUrl(state: State, token: string | null): string | null {
-  const { studioTeams, studioUrl } = state.config;
-  if (!studioTeams || !token || !isJwt(token)) return null;
+  const { studioUrl } = state.config;
+  if (!takesStudio(state) || !token || !isJwt(token)) return null;
   const jwt = parseJwt(token);
   if (!jwt) return null;
   const now = state.now();
@@ -246,10 +249,21 @@ function verified(state: State, jwt: Jwt, key: string): boolean {
   return true;
 }
 
+// Whether a token is for this engine: for its host, and either for a team it
+// accepts (`<team>:<host>`), or for the host alone, if it takes those.
+function intended(state: State, audience: string, host: string | undefined): boolean {
+  const { studioTeams, studioHost } = state.config;
+  if (!host) return false;
+  if (studioHost && audience === host) return true;
+  const separator = audience.indexOf(":");
+  if (separator <= 0 || audience.slice(separator + 1) !== host) return false;
+  return (studioTeams ?? []).includes(audience.slice(0, separator));
+}
+
 function studioAccess(state: State, token: string, host: string | undefined): Access | null {
-  const { studioTeams, studioUrl } = state.config;
+  const { studioUrl } = state.config;
   const jwt = parseJwt(token);
-  if (!studioTeams || !jwt || jwt.alg !== "EdDSA") return null;
+  if (!takesStudio(state) || !jwt || jwt.alg !== "EdDSA") return null;
   const key = studioKeys(state)?.keys[jwt.kid];
   if (!key || !verified(state, jwt, key)) return null;
   const { claims } = jwt;
@@ -258,12 +272,7 @@ function studioAccess(state: State, token: string, host: string | undefined): Ac
   if (typeof claims["exp"] === "number" && claims["exp"] < now) return null;
   if (typeof claims["nbf"] === "number" && claims["nbf"] > now) return null;
   const audience = claims["aud"];
-  if (typeof audience !== "string") return null;
-  const separator = audience.indexOf(":");
-  const team = audience.slice(0, separator);
-  const audienceHost = audience.slice(separator + 1);
-  if (separator <= 0 || audienceHost === "") return null;
-  if (!studioTeams.includes(team) || audienceHost !== host) return null;
+  if (typeof audience !== "string" || !intended(state, audience, host)) return null;
   if (typeof claims["sub"] !== "string") return null;
   return {
     type: "studio",

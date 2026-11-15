@@ -1503,6 +1503,43 @@ test("Studio's keys are fetched through the host, and kept across losing memory"
   assert.equal(harness.engine.http(request(token)).status, 200);
 });
 
+test("a Studio token for the host alone is only taken by an engine set to take them", async () => {
+  const { jwks, mint } = await studio();
+  const url = "https://studio.test/.well-known/jwks.json";
+  const status = (harness: Harness, token: string, host = "p1.localhost:7777") => {
+    const request = {
+      method: "GET",
+      path: "/api/discover",
+      query: {},
+      headers: { authorization: `Bearer ${token}`, host },
+      body: "",
+    };
+    if (harness.engine.prefetch(request).length > 0) harness.engine.fetched(url, 200, jwks);
+    return harness.engine.http(request).status;
+  };
+  const alone = mint({ aud: "p1.localhost:7777" });
+  const withTeam = mint({});
+
+  // With no teams to go by, the host is all there is to match.
+  const hosted = new Harness(true, { ...SECURE, studioUrl: "https://studio.test", studioHost: true });
+  assert.equal(status(hosted, alone), 200);
+  assert.equal(status(hosted, withTeam), 401, "whatever team it names");
+  assert.equal(status(hosted, mint({ aud: "p2.localhost:7777" })), 401);
+  assert.equal(status(hosted, alone, "p2.localhost:7777"), 401, "sent to another host");
+  assert.equal(status(hosted, mint({ aud: "p1.localhost:7777", exp: 999 })), 401);
+
+  // An engine that goes by teams doesn't take one.
+  const teams = new Harness(true, {
+    ...SECURE,
+    studioUrl: "https://studio.test",
+    studioTeams: ["team-1"],
+  });
+  assert.equal(status(teams, withTeam), 200);
+  assert.equal(status(teams, alone), 401);
+  // Not even where the host could be read as a team and a host.
+  assert.equal(status(teams, mint({ aud: "team-1:7777" }), "team-1:7777"), 401);
+});
+
 test("who did something is recorded with it", () => {
   const { harness, post, staging } = secured();
   const { token, externalId } = post("create_token", { name: "ci" });

@@ -21,6 +21,10 @@ export interface EngineConfig {
   // Studio's JWTs are accepted for these teams, signed by keys from this URL.
   studioUrl?: string;
   studioTeams?: string[] | null;
+  // And those that are for the host alone, whatever the team. For an engine
+  // whose host Studio only gives such a token for to those who should have
+  // one, as it does for a project it had made, and can't for any other.
+  studioHost?: boolean;
   // The launcher types pools may be configured with.
   launcherTypes?: string[];
   // What launched workers connect to, as `host[:port]`, unless their pool says.
