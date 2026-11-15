@@ -41,6 +41,10 @@ export type Effect =
   | { type: "send"; conn: ConnId; frame: string }
   | { type: "close"; conn: ConnId; code: number; reason: string }
   | { type: "attach"; conn: ConnId; attachment: Attachment }
+  // A service token, by external id, has been revoked. The engine closes the
+  // connections it knows were opened with it. This is for those a host holds
+  // apart from the engine, as it does for the data plane.
+  | { type: "revoke"; token: string }
   // There's one timer, set for the earliest deadline. Null clears it.
   | { type: "wakeAt"; at: number | null }
   // Cold storage: an object store holding settled runs, one object per run,

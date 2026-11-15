@@ -16,6 +16,11 @@ export interface DataRequest {
 // tokens or workspace names, only this.
 export interface Grant {
   workspaces: "*" | readonly string[];
+  // When the token stops working, in milliseconds, and the service token it
+  // is, by external id, if it's one. A tail opened with it is closed once it's
+  // expired, or been revoked.
+  expiresAt?: number | null;
+  token?: string | null;
 }
 
 export interface Response {
@@ -42,19 +47,34 @@ export interface MetricSubscription {
 
 export type Subscription = LogSubscription | MetricSubscription;
 
-// A server-sent event stream: the frames to send straight away, then whatever
-// the subscription delivers. The host holds the connection. The frames are read
-// a page at a time as they're iterated, so that a host can send each before the
-// next is read, and they stop at what was stored when the reply was made: the
-// host subscribes then, and holds what's delivered until they're sent.
-export interface Stream {
-  type: "stream";
-  headers: { [name: string]: string };
-  frames: Iterable<string>;
+// A tail of a run, over a socket the host holds: its history, a page at a time
+// as the client asks for each, and whatever the subscription delivers from when
+// it was opened. This is all there is to keep for one, and it's plain data, so
+// a host can keep it wherever it keeps the socket.
+export interface Tail {
+  type: "tail";
   subscription: Subscription;
+  // The newest entry its history includes, as the store's `newest` gave it
+  // when the tail was opened. What's stored after that is delivered instead.
+  through: number;
+  // Where the next page of history starts, and whether there is one.
+  cursor: string | null;
+  more: boolean;
+  // From the grant it was opened with. The host closes a tail that's expired
+  // rather than send to it, and all those of a token that's revoked.
+  expiresAt: number | null;
+  token: string | null;
 }
 
-export type Reply = Response | Stream;
+// What a tail's socket is sent: a page of history, saying whether there's
+// another to ask for, or what's arrived since it was opened. The two can
+// interleave, as nothing that arrives is held back.
+export const historyFrame = (entries: Json[], more: boolean) => JSON.stringify([0, entries, more]);
+export const liveFrame = (entries: Json[]) => JSON.stringify([1, entries]);
+
+// What its client sends to ask for the next page of history, so that no more
+// is sent than it's ready for.
+export const NEXT = "next";
 
 export function json(status: number, value: Json): Response {
   return {
@@ -71,20 +91,6 @@ export function failure(status: number, error: string, details?: JsonObject): Re
 
 export const invalid = (field: string, reason: string) =>
   failure(400, "invalid_request", { field, reason });
-
-export const STREAM_HEADERS = {
-  "content-type": "text/event-stream",
-  "cache-control": "no-cache",
-  connection: "keep-alive",
-};
-
-export function frame(entries: Json[]): string {
-  return `data: ${JSON.stringify(entries)}\n\n`;
-}
-
-export function wantsStream(request: DataRequest): boolean {
-  return (request.headers["accept"] ?? "application/json").includes("text/event-stream");
-}
 
 // A comma-separated list, with empty or missing meaning none.
 export function list(value: string | undefined): string[] {

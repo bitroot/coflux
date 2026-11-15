@@ -72,6 +72,7 @@ export function revokeToken(
   state.sql.run("UPDATE tokens SET revoked_at = ? WHERE id = ?", seconds(state), row.id);
   state.topics.touch("tokens", externalId);
   state.topics.revoke(externalId);
+  state.effects.push({ type: "revoke", token: externalId });
   return "ok";
 }
 

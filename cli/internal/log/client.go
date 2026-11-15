@@ -1,14 +1,15 @@
 package log
 
 import (
-	"bufio"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/url"
-	"strings"
 	"time"
+
+	"github.com/gorilla/websocket"
 )
 
 // LogEntry represents a log entry returned from the engine
@@ -74,59 +75,135 @@ func (c *Client) Query(ctx context.Context, params url.Values) (*QueryResult, er
 	return &result, nil
 }
 
-// Stream connects to the SSE endpoint and calls callback for each batch of log entries.
-// It blocks until the context is cancelled or an error occurs.
-func (c *Client) Stream(ctx context.Context, params url.Values, callback func([]LogEntry) error) error {
-	reqURL := c.baseURL + "?" + params.Encode()
+// What a tail's socket sends, as the first item of each frame: a page of the
+// run's history, with whether there's another to ask for, or what's arrived
+// since the tail was opened.
+const (
+	frameHistory = 0
+	frameLive    = 1
+)
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
+// What asks for the next page of history.
+const nextPage = "next"
+
+const (
+	writeWait  = 10 * time.Second
+	pongWait   = 60 * time.Second
+	pingPeriod = (pongWait * 9) / 10
+)
+
+// Stream tails a run's logs over a WebSocket, and calls callback for each batch
+// of entries: the run's history first, a page at a time, and then whatever
+// arrives. It blocks until the context is cancelled or an error occurs.
+func (c *Client) Stream(ctx context.Context, params url.Values, callback func([]LogEntry) error) error {
+	u, err := url.Parse(c.baseURL)
 	if err != nil {
 		return fmt.Errorf("failed to create request: %w", err)
 	}
-	req.Header.Set("Accept", "text/event-stream")
-	if c.token != "" {
-		req.Header.Set("Authorization", "Bearer "+c.token)
+	if u.Scheme == "https" {
+		u.Scheme = "wss"
+	} else {
+		u.Scheme = "ws"
 	}
+	u.RawQuery = params.Encode()
 
-	// Use a client without timeout for streaming
-	streamClient := &http.Client{}
-	resp, err := streamClient.Do(req)
+	// The token is offered as a subprotocol, as it is by a browser, which
+	// can't set a socket's headers.
+	subprotocols := []string{"v1"}
+	if c.token != "" {
+		encoded := base64.RawURLEncoding.EncodeToString([]byte(c.token))
+		subprotocols = []string{"bearer." + encoded, "v1"}
+	}
+	dialer := websocket.Dialer{Subprotocols: subprotocols}
+	conn, resp, err := dialer.DialContext(ctx, u.String(), nil)
 	if err != nil {
+		if resp != nil {
+			_ = resp.Body.Close()
+			return fmt.Errorf("HTTP %d", resp.StatusCode)
+		}
 		return fmt.Errorf("request failed: %w", err)
 	}
-	defer func() { _ = resp.Body.Close() }()
+	defer func() { _ = conn.Close() }()
 
-	if resp.StatusCode >= 400 {
-		return fmt.Errorf("HTTP %d", resp.StatusCode)
-	}
-
-	scanner := bufio.NewScanner(resp.Body)
-	for scanner.Scan() {
-		line := scanner.Text()
-		if !strings.HasPrefix(line, "data: ") {
-			continue
+	// Pings show the connection is still there, and closing it is what
+	// unblocks the read when the context is cancelled.
+	done := make(chan struct{})
+	defer close(done)
+	conn.SetPongHandler(func(string) error {
+		return conn.SetReadDeadline(time.Now().Add(pongWait))
+	})
+	go func() {
+		ticker := time.NewTicker(pingPeriod)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				_ = conn.Close()
+				return
+			case <-done:
+				return
+			case <-ticker.C:
+				_ = conn.WriteControl(websocket.PingMessage, nil, time.Now().Add(writeWait))
+			}
 		}
-		data := line[len("data: "):]
+	}()
 
+	// What arrives while the history is still coming is kept until it's all
+	// here, so that it's shown after it.
+	history := true
+	var held []LogEntry
+	for {
+		_ = conn.SetReadDeadline(time.Now().Add(pongWait))
+		_, data, err := conn.ReadMessage()
+		if err != nil {
+			if ctx.Err() != nil || websocket.IsCloseError(err, websocket.CloseNormalClosure, websocket.CloseGoingAway) {
+				return nil
+			}
+			return fmt.Errorf("stream read error: %w", err)
+		}
+
+		var frame []json.RawMessage
+		var kind int
 		var entries []LogEntry
-		if err := json.Unmarshal([]byte(data), &entries); err != nil {
+		if json.Unmarshal(data, &frame) != nil || len(frame) < 2 ||
+			json.Unmarshal(frame[0], &kind) != nil || json.Unmarshal(frame[1], &entries) != nil {
 			continue
 		}
-		if len(entries) > 0 {
-			if err := callback(entries); err != nil {
-				return err
+
+		var batches [][]LogEntry
+		more := false
+		switch kind {
+		case frameLive:
+			if history {
+				held = append(held, entries...)
+			} else {
+				batches = [][]LogEntry{entries}
+			}
+		case frameHistory:
+			if len(frame) > 2 {
+				_ = json.Unmarshal(frame[2], &more)
+			}
+			batches = [][]LogEntry{entries}
+			if !more {
+				history = false
+				batches = append(batches, held)
+				held = nil
+			}
+		}
+		for _, batch := range batches {
+			if len(batch) > 0 {
+				if err := callback(batch); err != nil {
+					return err
+				}
+			}
+		}
+		// Only asked for once the last has been dealt with.
+		if more {
+			if err := conn.WriteMessage(websocket.TextMessage, []byte(nextPage)); err != nil {
+				return fmt.Errorf("stream write error: %w", err)
 			}
 		}
 	}
-
-	if err := scanner.Err(); err != nil {
-		if ctx.Err() != nil {
-			return nil
-		}
-		return fmt.Errorf("stream read error: %w", err)
-	}
-
-	return nil
 }
 
 // LevelName returns a human-readable name for a log level integer.

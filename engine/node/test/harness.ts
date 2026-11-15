@@ -24,6 +24,8 @@ export class Harness {
   readonly sockets = new Map<string, unknown>();
   readonly sent: { conn: string; frame: any }[] = [];
   readonly closes: { conn: string; reason: string }[] = [];
+  // Service tokens the host has been told were revoked, by external id.
+  readonly revokes: string[] = [];
   timersSet = 0;
   now = 1_000_000;
   wakeAt: number | null = null;
@@ -83,6 +85,8 @@ export class Harness {
         this.puts.push({ key: effect.key, body: effect.body });
       } else if (effect.type === "coldGet") {
         this.gets.push(effect.key);
+      } else if (effect.type === "revoke") {
+        this.revokes.push(effect.token);
       } else {
         this.launcherCalls.push(effect);
       }

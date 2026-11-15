@@ -23,7 +23,7 @@ export interface MetricQuery {
   keys: readonly string[] | null;
   after: string | undefined;
   limit: number;
-  // The newest point to include, by id, for a stream's history.
+  // The newest point to include, by id, for a tail's history.
   through?: number | null;
 }
 

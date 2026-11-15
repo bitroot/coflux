@@ -25,7 +25,7 @@ var logsCmd = &cobra.Command{
 	Long: `Fetch and display log entries for a run.
 
 Optionally filter to a single execution by providing [step-id:attempt].
-Supports a --follow flag for real-time SSE streaming.
+Supports a --follow flag for real-time streaming.
 
 Examples:
   coflux logs abc123

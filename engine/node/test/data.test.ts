@@ -10,9 +10,10 @@ import {
   DataService,
   type Grant,
   Hub,
-  type Reply,
+  type Response,
   type Subscription,
   SqliteStore,
+  type Tail,
   parseRange,
   serveBlob,
 } from "@coflux/data";
@@ -37,18 +38,49 @@ class Data {
     query: DataRequest["query"],
     body: unknown = undefined,
     grant: Grant = ALL,
-    stream = false,
-  ): Reply {
+  ): Response {
     return this.service.handle(
       feed,
       {
         method,
         query,
-        headers: stream ? { accept: "text/event-stream" } : {},
+        headers: {},
         body: body === undefined ? "" : typeof body === "string" ? body : JSON.stringify(body),
       },
       grant,
     );
+  }
+
+  open(feed: "logs" | "metrics", query: DataRequest["query"], grant: Grant = ALL): Tail | Response {
+    return this.service.open(feed, { method: "GET", query, headers: {}, body: "" }, grant);
+  }
+
+  tail(feed: "logs" | "metrics", query: DataRequest["query"], grant: Grant = ALL): Tail {
+    const opened = this.open(feed, query, grant);
+    if (opened.type !== "tail") throw new Error(opened.body);
+    return opened;
+  }
+
+  // The next page of a tail's history: its entries, whether it said there's
+  // more, and the tail to ask for the next with.
+  page(tail: Tail): { entries: any[]; more: boolean; tail: Tail } {
+    const next = this.service.page(tail);
+    assert.ok(next, "the tail has had all of its history");
+    const [kind, entries, more] = JSON.parse(next.frame);
+    assert.equal(kind, 0);
+    return { entries, more, tail: next.tail };
+  }
+
+  // The rest of a tail's history, a page at a time.
+  history(tail: Tail): any[][] {
+    const pages = [];
+    for (let more = true; more; ) {
+      const page = this.page(tail);
+      pages.push(page.entries);
+      ({ more, tail } = page);
+    }
+    assert.equal(this.service.page(tail), null);
+    return pages;
   }
 
   log(messages: unknown[], grant: Grant = ALL) {
@@ -64,8 +96,7 @@ class Data {
   }
 }
 
-function parsed(reply: Reply): { status: number; body: any } {
-  assert.equal(reply.type, "response");
+function parsed(reply: Response): { status: number; body: any } {
   return { status: reply.status, body: JSON.parse(reply.body) };
 }
 
@@ -79,10 +110,12 @@ const message = (template: string, o: Record<string, unknown> = {}) => ({
   ...o,
 });
 
-const frames = (texts: Iterable<string>) =>
-  [...texts].map((text) => {
-    assert.match(text, /^data: .*\n\n$/s);
-    return JSON.parse(text.slice("data: ".length));
+// What a subscription delivered, as each frame's entries.
+const delivered = (texts: string[]) =>
+  texts.map((text) => {
+    const [kind, entries] = JSON.parse(text);
+    assert.equal(kind, 1);
+    return entries;
   });
 
 test("logs are stored and read back in order, a page at a time", () => {
@@ -149,10 +182,9 @@ test("a reader only sees the workspaces its grant covers", () => {
   assert.deepEqual(templates({ run: "R1", workspaces: "W1,W2" }), ["mine"]);
   assert.deepEqual(data.logs({ run: "R1" }, { workspaces: [] }).body, { logs: [], cursor: null });
 
-  const reply = data.request("logs", "GET", { run: "R1", workspaces: "W2" }, undefined, limited, true);
-  assert.equal(reply.type, "stream");
-  assert.deepEqual(frames(reply.frames), [[]]);
-  assert.deepEqual(reply.subscription.workspaces, []);
+  const tail = data.tail("logs", { run: "R1", workspaces: "W2" }, limited);
+  assert.deepEqual(data.history(tail), [[]]);
+  assert.deepEqual(tail.subscription.workspaces, []);
 });
 
 test("a writer can only write to the workspaces its grant covers", () => {
@@ -199,20 +231,18 @@ test("a batch that isn't valid is refused, as before", () => {
   assert.equal(parsed(data.request("logs", "DELETE", {})).status, 405);
 });
 
-test("a log stream starts with what's stored, then delivers what arrives", () => {
+test("a tail of logs has what's stored, and is delivered what arrives", () => {
   const data = new Data();
   data.log([message("before")]);
-  const reply = data.request("logs", "GET", { run: "R1", execution: "R1:1:1" }, undefined, ALL, true);
-  assert.equal(reply.type, "stream");
-  assert.equal(reply.headers["content-type"], "text/event-stream");
-  assert.deepEqual(frames(reply.frames).map((f) => f.map((l: any) => l.template)), [["before"]]);
+  const tail = data.tail("logs", { run: "R1", execution: "R1:1:1" });
+  assert.deepEqual(data.history(tail).map((f) => f.map((l: any) => l.template)), [["before"]]);
 
   const received: string[] = [];
-  const unsubscribe = data.hub.subscribe(reply.subscription, (text) => received.push(text));
+  const unsubscribe = data.hub.subscribe(tail.subscription, (text) => received.push(text));
   data.log([message("after"), message("elsewhere", { executionId: "R1:2:1" })]);
   data.log([message("other run", { runId: "R2" })]);
   data.log([message("not this execution", { executionId: "R1:2:1" })]);
-  assert.deepEqual(frames(received), [
+  assert.deepEqual(delivered(received), [
     [
       {
         executionId: "R1:1:1",
@@ -230,41 +260,53 @@ test("a log stream starts with what's stored, then delivers what arrives", () =>
   assert.equal(data.hub.size, 0);
 });
 
-test("an empty stream still starts with a frame, and a long one with every page", () => {
+test("an empty tail still has a page of history, and a long one has every page", () => {
   const data = new Data();
-  const empty = data.request("logs", "GET", { run: "R1" }, undefined, ALL, true);
-  assert.equal(empty.type, "stream");
-  assert.deepEqual([...empty.frames], ["data: []\n\n"]);
+  const empty = data.service.page(data.tail("logs", { run: "R1" }));
+  assert.equal(empty?.frame, "[0,[],false]");
+  assert.equal(data.service.page(empty!.tail), null, "and then no more");
 
   data.log(Array.from({ length: 2500 }, (_, i) => message(`m${i}`, { timestamp: i })));
-  const full = data.request("logs", "GET", { run: "R1" }, undefined, ALL, true);
-  assert.equal(full.type, "stream");
-  const pages = frames(full.frames);
+  const pages = data.history(data.tail("logs", { run: "R1" }));
   assert.deepEqual(pages.map((p) => p.length), [1000, 1000, 500]);
   assert.equal(pages[2]!.at(-1).template, "m2499");
   assert.equal(data.logs({ run: "R1" }).body.logs.length, 1000, "JSON is a page");
+
+  // A last page that's full can't say there's nothing after it.
+  data.log(Array.from({ length: 1000 }, (_, i) => message(`n${i}`, { runId: "R2" })));
+  assert.deepEqual(data.history(data.tail("logs", { run: "R2" })).map((p) => p.length), [1000, 0]);
 });
 
-test("a stream's history is read a page at a time, up to what was stored when it was asked for", () => {
+test("a tail's history is read a page at a time, up to what was stored when it was opened", () => {
   const data = new Data();
   data.log(Array.from({ length: 1500 }, (_, i) => message(`m${i}`, { timestamp: i })));
-  const reply = data.request("logs", "GET", { run: "R1" }, undefined, ALL, true);
-  assert.equal(reply.type, "stream");
-  const iterator = reply.frames[Symbol.iterator]();
-  assert.equal(frames([iterator.next().value!])[0].length, 1000);
-  // Arriving meanwhile, which the subscription delivers instead.
-  data.log([message("late", { timestamp: 2000 })]);
-  const rest = [];
-  for (let next = iterator.next(); !next.done; next = iterator.next()) rest.push(next.value);
-  assert.deepEqual(frames(rest).map((p) => p.length), [500]);
+  const first = data.page(data.tail("logs", { run: "R1" }));
+  assert.equal(first.entries.length, 1000);
+  assert.equal(first.more, true);
+  // Arriving meanwhile, which the subscription delivers instead, wherever its
+  // timestamp would have put it.
+  data.log([message("late", { timestamp: 2000 }), message("early", { timestamp: 0 })]);
+  assert.deepEqual(data.history(first.tail).map((p) => p.length), [500]);
 
   // Nothing past the first page has been read before it's asked for.
-  const lazy = data.request("logs", "GET", { run: "R1" }, undefined, ALL, true);
-  assert.equal(lazy.type, "stream");
-  const pages = lazy.frames[Symbol.iterator]();
-  pages.next();
-  data.sql.run("DELETE FROM messages WHERE timestamp >= 1000");
-  assert.equal(pages.next().done, true);
+  const lazy = data.page(data.tail("logs", { run: "R1" }));
+  assert.equal(lazy.entries.at(-1).template, "m998");
+  data.sql.run("DELETE FROM messages WHERE timestamp >= 999");
+  assert.deepEqual(data.history(lazy.tail), [[]]);
+});
+
+test("a tail has expired once the token it was opened with has", () => {
+  const data = new Data();
+  const lasting = data.tail("logs", { run: "R1" });
+  assert.deepEqual([lasting.expiresAt, lasting.token], [null, null]);
+  const grant: Grant = { workspaces: "*", expiresAt: data.now + 1000, token: "T1" };
+  const tail = data.tail("logs", { run: "R1" }, grant);
+  assert.equal(tail.token, "T1");
+  assert.equal(data.service.expired(tail), false);
+  data.now += 1000;
+  assert.equal(data.service.expired(tail), true);
+  assert.equal(data.service.expired(data.page(tail).tail), true, "and stays so as it's paged");
+  assert.equal(data.service.expired(lasting), false);
 });
 
 test("metrics are stored and read by run or execution, by key, and live", () => {
@@ -308,16 +350,15 @@ test("metrics are stored and read by run or execution, by key, and live", () => 
   });
   assert.equal(post([metric("x", 1, 1, { workspaceId: "W2" })], { workspaces: ["W1"] }).status, 403);
 
-  const stream = data.request("metrics", "GET", { run: "R1", keys: "loss" }, undefined, ALL, true);
-  assert.equal(stream.type, "stream");
-  assert.deepEqual(frames(stream.frames)[0].map((m: any) => m.value), [0.9, 0.5]);
+  const tail = data.tail("metrics", { run: "R1", keys: "loss" });
+  assert.deepEqual(data.history(tail)[0]!.map((m: any) => m.value), [0.9, 0.5]);
   const received: string[] = [];
-  data.hub.subscribe(stream.subscription, (text) => received.push(text));
+  data.hub.subscribe(tail.subscription, (text) => received.push(text));
   post([metric("loss", 0.2, 3), metric("acc", 0.3, 3)]);
-  assert.deepEqual(frames(received).map((f) => f.map((m: any) => m.key)), [["loss"]]);
+  assert.deepEqual(delivered(received).map((f) => f.map((m: any) => m.key)), [["loss"]]);
 
-  const once = data.request("metrics", "GET", { execution: "R1:1:1" }, undefined, ALL, true);
-  assert.equal(once.type, "response", "a stream needs a run");
+  const refused = data.open("metrics", { execution: "R1:1:1" });
+  assert.equal(refused.type, "response", "a tail needs a run");
 });
 
 test("retention deletes what's past its age, a batch at a time, and rotating finishes it", () => {

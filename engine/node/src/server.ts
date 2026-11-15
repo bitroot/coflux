@@ -20,6 +20,7 @@ import {
   corsHeaders,
   resolveProject,
   type RoutingConfig,
+  socketToken,
   validProject,
 } from "@coflux/core";
 import type { DataConfig } from "@coflux/data";
@@ -178,6 +179,9 @@ class Project {
           if (socket) socket.attachment = effect.attachment;
           break;
         }
+        case "revoke":
+          this.dataStore?.revoke(effect.token);
+          break;
         case "wakeAt":
           if (this.timer) clearTimeout(this.timer);
           this.timer = null;
@@ -444,9 +448,10 @@ export function start(config: ServerConfig): Promise<{ server: Server; stop(): v
       );
       const probe = toRequest(request, "");
       await prefetch({ engine, coldGet: async () => {} }, probe);
-      const admitted = upgrade
-        ? probe.path !== "/worker" && engine.upgrade(probe).ok
-        : engine.authorizedForData(bearer(request), request.headers.host);
+      const admitted =
+        upgrade && !feedOf(probe.path)
+          ? probe.path !== "/worker" && engine.upgrade(probe).ok
+          : engine.authorizedForData(bearer(request), request.headers.host);
       return admitted ? project(id) : null;
     } finally {
       sql.close();
@@ -531,13 +536,14 @@ export function start(config: ServerConfig): Promise<{ server: Server; stop(): v
       }
       const engineRequest = toRequest(request, body);
       await prefetch(target, engineRequest);
-      if (url.pathname === "/logs" || url.pathname === "/metrics") {
+      const feed = feedOf(url.pathname);
+      if (feed) {
         const grant = engine.dataGrant(token, request.headers.host);
         if (!grant) {
           unauthorized(response);
           return;
         }
-        target.data.handle(url.pathname === "/logs" ? "logs" : "metrics", engineRequest, grant, response);
+        target.data.handle(feed, engineRequest, grant, response);
         return;
       }
       const before = new Set(target.puts);
@@ -573,14 +579,35 @@ export function start(config: ServerConfig): Promise<{ server: Server; stop(): v
     socket.end("HTTP/1.1 401 Unauthorized\r\nconnection: close\r\n\r\n");
     return;
   }
-  await prefetch(target, toRequest(request, ""));
-  const upgrade = target.engine.upgrade(toRequest(request, ""));
-  if (!upgrade.ok) {
-    const { status, body = "" } = upgrade.response;
+  const engineRequest = toRequest(request, "");
+  await prefetch(target, engineRequest);
+  const refuse = (status: number, body = "") =>
     socket.end(
       `HTTP/1.1 ${status} Error\r\ncontent-type: application/json\r\n` +
         `content-length: ${Buffer.byteLength(body)}\r\nconnection: close\r\n\r\n${body}`,
     );
+  // A tail of a run's logs or metrics: authorized by the engine, like the
+  // rest of the data plane, and held outside it.
+  const feed = feedOf(engineRequest.path);
+  if (feed) {
+    const grant = target.engine.dataGrant(bearer(request), request.headers.host);
+    if (!grant) {
+      refuse(401, JSON.stringify({ error: "unauthorized" }));
+      return;
+    }
+    const opened = target.data.service.open(feed, engineRequest, grant);
+    if (opened.type === "response") {
+      refuse(opened.status, opened.body);
+      return;
+    }
+    // The socket is handed over before this returns, so the tail is
+    // subscribed before anything more can be written.
+    sockets.handleUpgrade(request, socket, head, (ws) => target.data.tail(ws, opened));
+    return;
+  }
+  const upgrade = target.engine.upgrade(engineRequest);
+  if (!upgrade.ok) {
+    refuse(upgrade.response.status, upgrade.response.body);
     return;
   }
   sockets.handleUpgrade(request, socket, head, (ws) => {
@@ -627,8 +654,15 @@ export function start(config: ServerConfig): Promise<{ server: Server; stop(): v
   });
 }
 
+// A request's token. A socket's is offered as a subprotocol, as a browser
+// can't set its headers.
 const bearer = (request: IncomingMessage) =>
-  /^Bearer (.+)$/.exec(request.headers.authorization ?? "")?.[1]?.trim() ?? null;
+  /^Bearer (.+)$/.exec(request.headers.authorization ?? "")?.[1]?.trim() ??
+  socketToken(request.headers["sec-websocket-protocol"]);
+
+// Which of the data plane's feeds a path is for, if either.
+const feedOf = (path: string) =>
+  path === "/logs" ? "logs" : path === "/metrics" ? "metrics" : null;
 
 // What a request may send, which is far more than any API request or batch of
 // logs needs. Blobs are streamed to the store, and don't count.

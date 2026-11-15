@@ -5,7 +5,12 @@
 // subscribers in memory, as callbacks it gives frames to, for a host where
 // ingest and the connections are in the same process.
 
-import { type LogSubscription, type MetricSubscription, type Subscription, frame } from "./http.ts";
+import {
+  type LogSubscription,
+  type MetricSubscription,
+  type Subscription,
+  liveFrame,
+} from "./http.ts";
 import { type LogEntry, logJson } from "./logs.ts";
 import { type MetricEntry, metricJson } from "./metrics.ts";
 
@@ -27,13 +32,13 @@ export function deliverable(subscription: Subscription, published: Published): s
     (workspaces === null || workspaces.includes(entry.workspaceId));
   if (published.feed === "logs") {
     const entries = published.entries.filter(matches);
-    return entries.length > 0 ? frame(entries.map(logJson)) : null;
+    return entries.length > 0 ? liveFrame(entries.map(logJson)) : null;
   }
   const { keys } = subscription as MetricSubscription;
   const entries = published.entries.filter(
     (entry) => matches(entry) && (keys === null || keys.includes(entry.key)),
   );
-  return entries.length > 0 ? frame(entries.map(metricJson)) : null;
+  return entries.length > 0 ? liveFrame(entries.map(metricJson)) : null;
 }
 
 interface Subscriber {

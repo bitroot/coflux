@@ -10,6 +10,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { resolveProject, validProject } from "@coflux/core";
+import WebSocket from "ws";
 import { config, start } from "../src/server.ts";
 
 const TOKEN = "super-secret";
@@ -72,6 +73,7 @@ async function server() {
       apiVersion: "0.1",
       requireAuth: true,
       superTokenHash: createHash("sha256").update(TOKEN).digest("hex"),
+      secret: "a-secret",
     },
     data: { retentionMs: null },
     allowOrigins: [],
@@ -154,6 +156,110 @@ test("a request body over the limit is refused, whether or not it says how big i
     // Under it, it reaches the engine.
     const fine = await send(port, "/api/submit_workflow", { method: "POST", headers, body: Buffer.from("{}") });
     assert.notEqual(fine.status, 413);
+  } finally {
+    stop();
+  }
+});
+
+test("a run's logs are tailed over a socket, a page of history at a time, with what arrives since", async () => {
+  const { port, stop } = await server();
+  try {
+    const headers = { host: "p1.localhost", authorization: `Bearer ${TOKEN}`, "content-type": "application/json" };
+    const log = (templates: string[]) =>
+      send(port, "/logs", {
+        method: "POST",
+        headers,
+        body: Buffer.from(
+          JSON.stringify({
+            messages: templates.map((template, timestamp) => ({
+              runId: "R1",
+              executionId: "R1:1:1",
+              workspaceId: "W1",
+              timestamp,
+              level: 2,
+              template,
+            })),
+          }),
+        ),
+      });
+    assert.equal((await log(Array.from({ length: 1500 }, (_, i) => `m${i}`))).status, 200);
+
+    const open = (path: string, token: string) =>
+      new WebSocket(`ws://127.0.0.1:${port}${path}`, [`bearer.${Buffer.from(token).toString("base64url")}`, "v1"], {
+        headers: { host: "p1.localhost" },
+      });
+    const refusal = (ws: WebSocket) =>
+      new Promise<number>((resolve, reject) => {
+        ws.on("unexpected-response", (_request, response) => resolve(response.statusCode!));
+        ws.on("open", () => reject(new Error("opened")));
+      });
+    assert.equal(await refusal(open("/logs?run=R1", "wrong")), 401);
+    assert.equal(await refusal(open("/logs", TOKEN)), 400);
+
+    const ws = open("/logs?run=R1", TOKEN);
+    const frames: any[] = [];
+    let waiting: (() => void) | null = null;
+    ws.on("message", (data) => {
+      frames.push(JSON.parse(data.toString()));
+      waiting?.();
+    });
+    const next = async () => {
+      while (frames.length === 0) await new Promise<void>((resolve) => (waiting = resolve));
+      return frames.shift();
+    };
+    const templates = (entries: any[]) => entries.map((entry) => entry.template);
+
+    // The first page comes unasked.
+    const [kind, first, more] = await next();
+    assert.deepEqual([kind, first.length, more], [0, 1000, true]);
+    assert.equal(ws.protocol, "v1");
+
+    // What arrives isn't held back for the history, or included in it.
+    assert.equal((await log(["late"])).status, 200);
+    const live = await next();
+    assert.deepEqual([live[0], templates(live[1])], [1, ["late"]]);
+
+    ws.send("next");
+    const rest = await next();
+    assert.deepEqual([rest[0], rest[1].length, rest[2]], [0, 500, false]);
+    assert.equal(rest[1].at(-1).template, "m1499");
+
+    // Anything else it says is a mistake.
+    const closed = new Promise<number>((resolve) => ws.on("close", resolve));
+    ws.send("more");
+    assert.equal(await closed, 4000);
+  } finally {
+    stop();
+  }
+});
+
+test("a tail opened with a service token is closed when the token is revoked", async () => {
+  const { port, stop } = await server();
+  try {
+    const headers = { host: "p1.localhost", authorization: `Bearer ${TOKEN}`, "content-type": "application/json" };
+    const post = (path: string, body: unknown) =>
+      send(port, path, { method: "POST", headers, body: Buffer.from(JSON.stringify(body)) });
+    const created = JSON.parse((await post("/api/create_token", { name: "reader" })).body);
+    const open = () =>
+      new WebSocket(
+        `ws://127.0.0.1:${port}/logs?run=R1`,
+        [`bearer.${Buffer.from(created.token).toString("base64url")}`, "v1"],
+        { headers: { host: "p1.localhost" } },
+      );
+
+    const ws = open();
+    await new Promise((resolve) => ws.once("message", resolve));
+    const closed = new Promise<[number, string]>((resolve) => {
+      ws.on("close", (code, reason) => resolve([code, reason.toString()]));
+    });
+    assert.equal((await post("/api/revoke_token", { externalId: created.externalId })).status, 204);
+    assert.deepEqual(await closed, [4000, "token_revoked"]);
+
+    const again = open();
+    const status = await new Promise<number>((resolve) => {
+      again.on("unexpected-response", (_request, response) => resolve(response.statusCode!));
+    });
+    assert.equal(status, 401);
   } finally {
     stop();
   }

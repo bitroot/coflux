@@ -1,4 +1,4 @@
-export { Engine } from "./engine.ts";
+export { Engine, socketToken } from "./engine.ts";
 export { sha256 } from "./hash.ts";
 export type {
   EngineConfig,

@@ -473,16 +473,11 @@ export class Engine {
   // Sockets
 
   upgrade(request: HttpRequest): Upgrade {
-    const protocols = (request.headers["sec-websocket-protocol"] ?? "")
-      .split(",")
-      .map((p) => p.trim());
     const version = this.checkVersion(request.query["version"]);
     if (version) return { ok: false, response: version };
 
-    const token = (prefix: string) => {
-      const found = protocols.find((p) => p.startsWith(prefix));
-      return found ? decodeBase64Url(found.slice(prefix.length)) : null;
-    };
+    const token = (prefix: string) =>
+      socketToken(request.headers["sec-websocket-protocol"], prefix);
 
     if (request.path === "/worker") {
       return {
@@ -752,11 +747,20 @@ export class Engine {
 
   // For logs and metrics, which are kept by workspace: the workspaces, by
   // external id, whose entries a token may write and read. A session's token
-  // reaches only its own workspace. Null for a token that isn't let in.
-  dataGrant(token: string | null, host?: string): { workspaces: "*" | string[] } | null {
+  // reaches only its own workspace. Null for a token that isn't let in. With
+  // them, when the token stops working, and the service token it is, if it's
+  // one, so that a socket opened with it can be closed when it does.
+  dataGrant(
+    token: string | null,
+    host?: string,
+  ): { workspaces: "*" | string[]; expiresAt: number | null; token: string | null } | null {
     const access = authenticate(this.state, token, host);
     if (!access) return null;
-    if (access.workspaces.includes("*")) return { workspaces: "*" };
+    const until = {
+      expiresAt: access.expiresAt ?? null,
+      token: access.type === "service" ? access.principal!.externalId : null,
+    };
+    if (access.workspaces.includes("*")) return { workspaces: "*", ...until };
     const rows = this.state.sql.all<{ external_id: string; name: string }>(
       "SELECT external_id, name FROM workspaces",
     );
@@ -764,6 +768,7 @@ export class Engine {
       workspaces: rows
         .filter((row) => coversAny(access.workspaces, row.name))
         .map((row) => row.external_id),
+      ...until,
     };
   }
 
@@ -776,13 +781,7 @@ export class Engine {
   prefetch(request: HttpRequest): Need[] {
     const { state } = this;
     const bearer =
-      bearerToken(request) ??
-      (request.headers["sec-websocket-protocol"] ?? "")
-        .split(",")
-        .map((p) => p.trim())
-        .filter((p) => p.startsWith("bearer."))
-        .map((p) => decodeBase64Url(p.slice("bearer.".length)))[0] ??
-      null;
+      bearerToken(request) ?? socketToken(request.headers["sec-websocket-protocol"]);
     const url = studioKeysUrl(state, bearer);
     if (url !== null) return [{ type: "url", url }];
     if (!authenticate(state, bearer, request.headers["host"])) return [];
@@ -953,4 +952,14 @@ function subscribedRun(text: string): string[] {
 
 function bearerToken(request: HttpRequest): string | null {
   return /^Bearer (.+)$/.exec(request.headers["authorization"] ?? "")?.[1]?.trim() ?? null;
+}
+
+// The token a socket's client offered as a subprotocol, in base64url after the
+// prefix, as a browser can't set a socket's headers.
+export function socketToken(protocols: string | undefined, prefix = "bearer."): string | null {
+  const found = (protocols ?? "")
+    .split(",")
+    .map((p) => p.trim())
+    .find((p) => p.startsWith(prefix));
+  return found ? decodeBase64Url(found.slice(prefix.length)) : null;
 }

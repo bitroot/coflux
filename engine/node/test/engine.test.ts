@@ -1961,19 +1961,26 @@ test("a forced pass examines a bounded number of runs at a time, each once", () 
   assert.equal(harness.wakeAt, null);
 });
 
-test("the data plane's grant is a token's workspaces, by id", () => {
+test("the data plane's grant is a token's workspaces, by id, and what a socket opened with it is closed by", () => {
   const { harness, post, staging, production } = secured();
   const grant = (token: string | null) => harness.engine.dataGrant(token, "p1.localhost:7777");
-  const { token } = post("create_token", { name: "ci", workspaces: ["staging"] });
+  const { token, externalId } = post("create_token", { name: "ci", workspaces: ["staging"] });
   const { sessionId } = post("create_session", { workspaceId: production });
+  const lasting = { expiresAt: null, token: null };
 
-  assert.deepEqual(grant("super-token"), { workspaces: "*" });
-  assert.deepEqual(grant(token), { workspaces: [staging] });
-  assert.deepEqual(grant(sessionId), { workspaces: [production] });
+  assert.deepEqual(grant("super-token"), { workspaces: "*", ...lasting });
+  assert.deepEqual(grant(token), { workspaces: [staging], expiresAt: null, token: externalId });
+  assert.deepEqual(grant(sessionId), { workspaces: [production], ...lasting });
   assert.equal(grant(null), null);
   assert.equal(grant("wrong"), null);
   harness.restart();
-  assert.deepEqual(grant(sessionId), { workspaces: [production] }, "after losing memory");
+  assert.deepEqual(grant(sessionId), { workspaces: [production], ...lasting }, "after losing memory");
+
+  // The host is told of a revoked token, for the sockets it holds itself.
+  assert.deepEqual(harness.revokes, []);
+  post("revoke_token", { externalId });
+  assert.deepEqual(harness.revokes, [externalId]);
+  assert.equal(grant(token), null);
 });
 
 // Launchers. The harness keeps launches, polls and stops for the test to

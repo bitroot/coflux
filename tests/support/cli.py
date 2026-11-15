@@ -261,6 +261,19 @@ def logs_get(
     return result.stdout
 
 
+def logs_follow(run_id, host=None, workspace="default"):
+    """Follow a run's logs, as a process that writes an entry a line as JSON."""
+    cmd = [_COFLUX_BIN]
+    if host:
+        cmd.extend(["--host", host])
+    if workspace:
+        cmd.extend(["--workspace", workspace])
+    cmd.extend(["--output", "json", "logs", "--follow", run_id])
+    return subprocess.Popen(
+        cmd, env=_build_env(), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+    )
+
+
 def _pools_set_args(
     modules=None,
     provides=None,

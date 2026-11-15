@@ -1,5 +1,5 @@
 // Where logs and metrics are kept. `DataService` handles requests, grants and
-// streams, and leaves storage to a `DataStore`, so a host can keep entries
+// tails, and leaves storage to a `DataStore`, so a host can keep entries
 // however suits it. `SqliteStore` keeps a row per entry.
 
 import { type Sql, migrate } from "@coflux/core";
@@ -32,7 +32,7 @@ export interface DataStore {
   // stored after the position `newest` gave.
   queryLogs(query: LogQuery): Page<LogEntry>;
   queryMetrics(query: MetricQuery): Page<MetricEntry>;
-  // The position of the newest entry, which a stream's history stops at.
+  // The position of the newest entry, which a tail's history stops at.
   newest(feed: "logs" | "metrics"): number;
   // Deletes up to `limit` steps' worth of what arrived more than `maxAgeMs`
   // ago, oldest first, and returns whether there's more to do.

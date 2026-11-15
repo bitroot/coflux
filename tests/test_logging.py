@@ -1,7 +1,9 @@
 """Tests for logging and execution groups."""
 
+import json
 import time
 
+from support import cli
 from support.helpers import api_post
 from support.manifest import task, workflow
 from support.protocol import json_args, log_message, register_group_notification
@@ -121,6 +123,35 @@ def test_log_retrieval_via_cli(worker):
         assert "hello from cli" in templates
         assert "a warning" in templates
         assert "an error" in templates
+
+
+def test_log_follow_via_cli(worker):
+    """Following a run's logs gives what's there already, then what arrives."""
+    targets = [workflow("test", "log_follow")]
+
+    with worker(targets) as ctx:
+        resp = ctx.submit("test", "log_follow")
+        run_id = resp["runId"]
+
+        ex = ctx.executor.next_execute()
+
+        # Stored before anything follows the run
+        ex.conn.send(log_message(ex.execution_id, "info", "before"))
+        assert len(ctx.logs(run_id, min_entries=1)["logs"]) == 1
+
+        proc = cli.logs_follow(run_id, host=ctx.host, workspace=ctx.workspace)
+        try:
+            assert json.loads(proc.stdout.readline())["template"] == "before"
+
+            # And sent while it's being followed
+            ex.conn.send(log_message(ex.execution_id, "warning", "after"))
+            assert json.loads(proc.stdout.readline())["template"] == "after"
+        finally:
+            proc.kill()
+            proc.wait()
+
+        ex.conn.complete(ex.execution_id, value="done")
+        assert ctx.result(run_id)["value"]["data"] == "done"
 
 
 def test_log_filter_by_execution(worker):

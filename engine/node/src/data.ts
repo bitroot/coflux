@@ -1,5 +1,5 @@
 // The data plane on Node: logs and metrics in a SQLite database per project,
-// blobs on the filesystem, and server-sent events held as open responses.
+// blobs on the filesystem, and tails held as open sockets.
 
 import { createHash, randomUUID } from "node:crypto";
 import { createWriteStream, mkdirSync } from "node:fs";
@@ -15,10 +15,12 @@ import {
   DataService,
   type Grant,
   Hub,
-  type Reply,
+  NEXT,
   SqliteStore,
+  type Tail,
   serveBlob,
 } from "@coflux/data";
+import type { WebSocket } from "ws";
 import { NodeSql } from "./sql.ts";
 
 // Laid out as the previous server did, `<aa>/<bb>/<rest>`, so that a data
@@ -70,75 +72,25 @@ export class FsBlobStore implements BlobStore<Readable> {
   }
 }
 
-// How much a stream may have waiting to be sent before it's dropped.
-const STREAM_BUFFER_BYTES = 8 * 1024 * 1024;
+// How much a tail may have waiting to be sent before it's dropped.
+const TAIL_SEND_LIMIT = 8 * 1024 * 1024;
 
-// Once a response can take more, or has closed.
-function drained(response: ServerResponse): Promise<void> {
-  return new Promise((resolve) => {
-    const done = () => {
-      response.off("drain", done);
-      response.off("close", done);
-      resolve();
-    };
-    response.on("drain", done);
-    response.on("close", done);
-  });
-}
-
-// A project's logs and metrics, and the responses streaming them.
+// A project's logs and metrics, and the sockets tailing them.
 export class ProjectData {
   readonly hub = new Hub();
   readonly service: DataService;
   private readonly sql: NodeSql;
-  private readonly streams = new Set<ServerResponse>();
+  // Each with the service token it was opened with, if it was, and what ends
+  // it.
+  private readonly tails = new Map<
+    WebSocket,
+    { token: string | null; end: (reason: string) => void }
+  >();
 
   constructor(path: string, config: DataConfig) {
     mkdirSync(dirname(path), { recursive: true });
     this.sql = new NodeSql(path);
     this.service = new DataService(new SqliteStore(this.sql), this.hub, () => Date.now(), config);
-  }
-
-  respond(reply: Reply, response: ServerResponse): void {
-    if (reply.type === "response") {
-      response.writeHead(reply.status, reply.headers).end(reply.body);
-      return;
-    }
-    response.writeHead(200, reply.headers);
-    // What arrives while the history is being sent waits behind it. Subscribed
-    // straight away, as the history stops at what was there when it was asked
-    // for.
-    let held: string[] | null = [];
-    let heldBytes = 0;
-    const unsubscribe = this.hub.subscribe(reply.subscription, (frame) => {
-      // A client that can't keep up isn't kept waiting on for ever.
-      if (heldBytes + response.writableLength > STREAM_BUFFER_BYTES) {
-        response.destroy();
-      } else if (held) {
-        held.push(frame);
-        heldBytes += frame.length;
-      } else {
-        response.write(frame);
-      }
-    });
-    this.streams.add(response);
-    response.on("close", () => {
-      unsubscribe();
-      this.streams.delete(response);
-    });
-    void (async () => {
-      // A page at a time, each read once the last has gone.
-      for (const frame of reply.frames) {
-        if (response.destroyed) return;
-        if (!response.write(frame)) await drained(response);
-      }
-      for (const frame of held) response.write(frame);
-      held = null;
-      heldBytes = 0;
-    })().catch((error: unknown) => {
-      console.error(error);
-      response.destroy();
-    });
   }
 
   handle(
@@ -147,11 +99,65 @@ export class ProjectData {
     grant: Grant,
     response: ServerResponse,
   ): void {
-    this.respond(this.service.handle(feed, request, grant), response);
+    const reply = this.service.handle(feed, request, grant);
+    response.writeHead(reply.status, reply.headers).end(reply.body);
+  }
+
+  // Holds a tail's socket: the first page of its history goes straight away,
+  // and each one after as it's asked for. Subscribed in the same turn as the
+  // tail was opened, as its history stops at what was stored then. Its token
+  // expiring is noticed when there's something to send, as for a topic's
+  // connection.
+  tail(ws: WebSocket, opened: Tail): void {
+    let tail = opened;
+    const end = (reason: string) => {
+      unsubscribe();
+      ws.close(4000, reason);
+    };
+    const expired = () => {
+      if (!this.service.expired(tail)) return false;
+      end("token_expired");
+      return true;
+    };
+    const page = () => {
+      if (expired()) return;
+      const next = this.service.page(tail);
+      if (!next) return;
+      tail = next.tail;
+      ws.send(next.frame);
+    };
+    const unsubscribe = this.hub.subscribe(tail.subscription, (frame) => {
+      if (expired()) return;
+      // A client that can't keep up isn't kept waiting on for ever.
+      if (ws.bufferedAmount > TAIL_SEND_LIMIT) ws.terminate();
+      else ws.send(frame);
+    });
+    this.tails.set(ws, { token: tail.token, end });
+    ws.on("message", (data) => {
+      try {
+        if (data.toString() !== NEXT) ws.close(4000, "protocol_error");
+        else page();
+      } catch (error) {
+        console.error(error);
+        ws.terminate();
+      }
+    });
+    ws.on("close", () => {
+      unsubscribe();
+      this.tails.delete(ws);
+    });
+    page();
+  }
+
+  // Ends the tails opened with a service token that's been revoked.
+  revoke(token: string): void {
+    for (const tail of [...this.tails.values()]) {
+      if (tail.token === token) tail.end("token_revoked");
+    }
   }
 
   stop(): void {
-    for (const response of this.streams) response.end();
+    for (const ws of this.tails.keys()) ws.terminate();
     this.sql.close();
   }
 }

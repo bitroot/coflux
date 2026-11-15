@@ -4,16 +4,16 @@ export type {
   Grant,
   LogSubscription,
   MetricSubscription,
-  Reply,
   Response,
-  Stream,
   Subscription,
+  Tail,
 } from "./http.ts";
 export { Hub, type Published, type Publisher, deliverable } from "./live.ts";
 export {
   INTEGER,
   type Json,
   type JsonObject,
+  NEXT,
   formatCursor,
   parseCursor,
 } from "./http.ts";

@@ -1,9 +1,10 @@
 // The log and metric endpoints, over a store of their own.
 //
 // - POST /logs, POST /metrics: a worker writes a batch.
-// - GET /logs?run=..., GET /metrics?run=...: a page of what's stored, as JSON,
-//   or with `Accept: text/event-stream`, everything stored and then whatever
-//   arrives, as server-sent events.
+// - GET /logs?run=..., GET /metrics?run=...: a page of what's stored, as JSON.
+// - The same, as a WebSocket: a tail, which is everything stored and then
+//   whatever arrives. The host holds the socket, and asks here for the tail and
+//   each page of it.
 //
 // Authentication is the caller's business: it passes the grant the engine gave
 // the request's token, and that limits which workspaces' entries are written
@@ -13,16 +14,16 @@ import {
   type DataRequest,
   type Grant,
   type Json,
-  type Reply,
-  STREAM_HEADERS,
+  type Response,
+  type Subscription,
+  type Tail,
   failure,
-  frame,
+  historyFrame,
   invalid,
   json,
   list,
   parseBody,
   visible,
-  wantsStream,
   writable,
 } from "./http.ts";
 import type { Published, Publisher } from "./live.ts";
@@ -51,12 +52,70 @@ export class DataService {
     private readonly config: DataConfig,
   ) {}
 
-  handle(feed: "logs" | "metrics", request: DataRequest, grant: Grant): Reply {
+  handle(feed: "logs" | "metrics", request: DataRequest, grant: Grant): Response {
     if (request.method === "POST") return this.write(feed, request, grant);
     if (request.method === "GET") {
       return feed === "logs" ? this.readLogs(request, grant) : this.readMetrics(request, grant);
     }
     return failure(405, "method_not_allowed");
+  }
+
+  // A tail of the run the request names, or the response refusing it. Its
+  // history stops at what's stored now, and what's stored after that is the
+  // subscription's to deliver, so the host subscribes before anything else can
+  // be written.
+  open(feed: "logs" | "metrics", request: DataRequest, grant: Grant): Tail | Response {
+    const { query } = request;
+    const run = query["run"];
+    if (run === undefined) return failure(400, "run_required");
+    const filter = {
+      run,
+      execution: query["execution"] ?? null,
+      workspaces: visible(grant, list(query["workspaces"])),
+    };
+    const subscription: Subscription =
+      feed === "logs" ? { feed, ...filter } : { feed, ...filter, keys: keysOf(query["keys"]) };
+    return {
+      type: "tail",
+      subscription,
+      through: this.store.newest(feed),
+      cursor: null,
+      more: true,
+      expiresAt: grant.expiresAt ?? null,
+      token: grant.token ?? null,
+    };
+  }
+
+  // Whether the token a tail was opened with has stopped working. Nothing
+  // watches for it: it's looked at when there's something to send.
+  expired(tail: Tail): boolean {
+    return tail.expiresAt !== null && tail.expiresAt <= this.now();
+  }
+
+  // The next page of a tail's history, as a frame, and the tail as it is once
+  // that's sent. Null if it's had it all. Each page is read as it's asked for,
+  // so a run's whole history is never held at once, and there's always a first,
+  // which is how a client knows there's nothing stored.
+  page(tail: Tail): { frame: string; tail: Tail } | null {
+    if (!tail.more) return null;
+    const { subscription, through } = tail;
+    const range = { after: tail.cursor ?? undefined, limit: PAGE, through };
+    let entries: Json[];
+    let cursor: string | null;
+    if (subscription.feed === "logs") {
+      const page = this.store.queryLogs({ ...subscription, ...range });
+      entries = page.entries.map(logJson);
+      cursor = page.cursor;
+    } else {
+      const page = this.store.queryMetrics({ ...subscription, ...range });
+      entries = page.entries.map(metricJson);
+      cursor = page.cursor;
+    }
+    const more = entries.length === PAGE && cursor !== null;
+    return {
+      frame: historyFrame(entries, more),
+      tail: { ...tail, cursor: cursor ?? tail.cursor, more },
+    };
   }
 
   // Deletes what's past retention. Writes do this as they go, a little at a
@@ -69,7 +128,7 @@ export class DataService {
     this.retainAt = more ? now : now + RETAIN_INTERVAL_MS;
   }
 
-  private write(feed: "logs" | "metrics", request: DataRequest, grant: Grant): Reply {
+  private write(feed: "logs" | "metrics", request: DataRequest, grant: Grant): Response {
     const body = parseBody(request.body);
     if (body === "invalid_json") return failure(400, "invalid_json");
     const field = feed === "logs" ? "messages" : "entries";
@@ -92,83 +151,45 @@ export class DataService {
     return json(200, { ok: true });
   }
 
-  private readLogs(request: DataRequest, grant: Grant): Reply {
+  private readLogs(request: DataRequest, grant: Grant): Response {
     const { query } = request;
     const run = query["run"];
     if (run === undefined) return failure(400, "run_required");
     // `from` let the previous store skip whole partitions. With one indexed
     // table there's nothing to skip, so it's accepted and has no effect.
-    const filter = {
+    const { entries, cursor } = this.store.queryLogs({
       run,
       execution: query["execution"] ?? null,
       workspaces: visible(grant, list(query["workspaces"])),
-    };
-    if (!wantsStream(request)) {
-      const { entries, cursor } = this.store.queryLogs({
-        ...filter,
-        after: query["after"],
-        limit: PAGE,
-      });
-      return json(200, { logs: entries.map(logJson), cursor });
-    }
-    const through = this.store.newest("logs");
-    const frames = pages((after) => {
-      const page = this.store.queryLogs({ ...filter, after, limit: PAGE, through });
-      return { entries: page.entries.map(logJson), cursor: page.cursor };
+      after: query["after"],
+      limit: PAGE,
     });
-    return { type: "stream", headers: STREAM_HEADERS, frames, subscription: { feed: "logs", ...filter } };
+    return json(200, { logs: entries.map(logJson), cursor });
   }
 
-  private readMetrics(request: DataRequest, grant: Grant): Reply {
+  private readMetrics(request: DataRequest, grant: Grant): Response {
     const { query } = request;
     const run = query["run"] ?? null;
     const execution = query["execution"] ?? null;
     if (run === null && execution === null) return failure(400, "run_or_execution_required");
-    const keys = list(query["keys"]);
-    const filter = {
+    const { entries, cursor } = this.store.queryMetrics({
+      run,
       execution,
       workspaces: visible(grant, list(query["workspaces"])),
-      keys: keys.length > 0 ? keys : null,
-    };
-    // A stream is of a run, so one for an execution alone is answered once.
-    if (!wantsStream(request) || run === null) {
-      const { entries, cursor } = this.store.queryMetrics({
-        ...filter,
-        run,
-        after: query["after"],
-        limit: PAGE,
-      });
-      return json(200, { metrics: entries.map(metricJson), cursor });
-    }
-    const through = this.store.newest("metrics");
-    const frames = pages((after) => {
-      const page = this.store.queryMetrics({ ...filter, run, after, limit: PAGE, through });
-      return { entries: page.entries.map(metricJson), cursor: page.cursor };
+      keys: keysOf(query["keys"]),
+      after: query["after"],
+      limit: PAGE,
     });
-    return {
-      type: "stream",
-      headers: STREAM_HEADERS,
-      frames,
-      subscription: { feed: "metrics", run, ...filter },
-    };
+    return json(200, { metrics: entries.map(metricJson), cursor });
   }
 }
 
 const isError = (value: unknown[]): value is [string, string] => typeof value[0] === "string";
 
-// A stream starts with everything there is, a frame per page, and always at
-// least one frame, which is how a client knows it's caught up. Each page is
-// read as it's asked for, so a run's whole history is never held at once.
-function* pages(
-  page: (after: string | undefined) => { entries: Json[]; cursor: string | null },
-): Generator<string> {
-  let after: string | undefined;
-  for (let first = true; ; first = false) {
-    const { entries, cursor } = page(after);
-    if (entries.length > 0 || first) yield frame(entries);
-    if (entries.length < PAGE || cursor === null) return;
-    after = cursor;
-  }
+// The metric keys asked for, or null for all of them.
+function keysOf(value: string | undefined): string[] | null {
+  const keys = list(value);
+  return keys.length > 0 ? keys : null;
 }
 
 function byRun(feed: "logs" | "metrics", inputs: LogInput[] | MetricInput[]): Published[] {
