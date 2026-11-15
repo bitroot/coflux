@@ -75,7 +75,7 @@ async function server() {
       superTokenHash: createHash("sha256").update(TOKEN).digest("hex"),
       secret: "a-secret",
     },
-    data: { retentionMs: null },
+    telemetry: { retentionMs: null },
     allowOrigins: [],
     cliPath: "coflux",
   });

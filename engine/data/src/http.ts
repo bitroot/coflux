@@ -4,7 +4,7 @@
 export type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
 export type JsonObject = { [key: string]: Json };
 
-export interface DataRequest {
+export interface TelemetryRequest {
   method: string;
   query: { [name: string]: string | undefined };
   headers: { [name: string]: string | undefined };

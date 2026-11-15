@@ -1961,9 +1961,9 @@ test("a forced pass examines a bounded number of runs at a time, each once", () 
   assert.equal(harness.wakeAt, null);
 });
 
-test("the data plane's grant is a token's workspaces, by id, and what a socket opened with it is closed by", () => {
+test("the telemetry grant is a token's workspaces, by id, and what a socket opened with it is closed by", () => {
   const { harness, post, staging, production } = secured();
-  const grant = (token: string | null) => harness.engine.dataGrant(token, "p1.localhost:7777");
+  const grant = (token: string | null) => harness.engine.telemetryGrant(token, "p1.localhost:7777");
   const { token, externalId } = post("create_token", { name: "ci", workspaces: ["staging"] });
   const { sessionId } = post("create_session", { workspaceId: production });
   const lasting = { expiresAt: null, token: null };

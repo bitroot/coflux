@@ -10,14 +10,14 @@ import type { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import {
   type BlobStore,
-  type DataConfig,
-  type DataRequest,
-  DataService,
   type Grant,
   Hub,
   NEXT,
   SqliteStore,
   type Tail,
+  type TelemetryConfig,
+  type TelemetryRequest,
+  TelemetryService,
   serveBlob,
 } from "@coflux/data";
 import type { WebSocket } from "ws";
@@ -76,9 +76,9 @@ export class FsBlobStore implements BlobStore<Readable> {
 const TAIL_SEND_LIMIT = 8 * 1024 * 1024;
 
 // A project's logs and metrics, and the sockets tailing them.
-export class ProjectData {
+export class ProjectTelemetry {
   readonly hub = new Hub();
-  readonly service: DataService;
+  readonly service: TelemetryService;
   private readonly sql: NodeSql;
   // Each with the service token it was opened with, if it was, and what ends
   // it.
@@ -87,15 +87,15 @@ export class ProjectData {
     { token: string | null; end: (reason: string) => void }
   >();
 
-  constructor(path: string, config: DataConfig) {
+  constructor(path: string, config: TelemetryConfig) {
     mkdirSync(dirname(path), { recursive: true });
     this.sql = new NodeSql(path);
-    this.service = new DataService(new SqliteStore(this.sql), this.hub, () => Date.now(), config);
+    this.service = new TelemetryService(new SqliteStore(this.sql), this.hub, () => Date.now(), config);
   }
 
   handle(
     feed: "logs" | "metrics",
-    request: DataRequest,
+    request: TelemetryRequest,
     grant: Grant,
     response: ServerResponse,
   ): void {

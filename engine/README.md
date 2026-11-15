@@ -69,7 +69,7 @@ All optional.
 | `COFLUX_ALLOW_ORIGINS` | | Origins allowed by CORS, comma-separated, such as a local Studio |
 | `COFLUX_LAUNCHER_TYPES` | | Launchers pools may use: `process`, `docker`, `kubernetes`, `ecs`, `lambda` |
 | `COFLUX_CLI_PATH` | `coflux` | The CLI the process launcher runs |
-| `COFLUX_DATA_RETENTION_DAYS` | `30` | How long logs and metrics are kept, with `0` for ever |
+| `COFLUX_TELEMETRY_RETENTION_DAYS` | `30` | How long logs and metrics are kept, with `0` for ever |
 | `COFLUX_ARCHIVE_THRESHOLD` | 6 GB | Database size in bytes beyond which settled runs are archived |
 
 A request's project is the one its host names: the subdomain under a `%.` public host,

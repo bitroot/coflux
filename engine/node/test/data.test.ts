@@ -6,14 +6,14 @@ import { createHash } from "node:crypto";
 import { test } from "node:test";
 import {
   type BlobStore,
-  type DataRequest,
-  DataService,
   type Grant,
   Hub,
   type Response,
   type Subscription,
   SqliteStore,
   type Tail,
+  type TelemetryRequest,
+  TelemetryService,
   parseRange,
   serveBlob,
 } from "@coflux/data";
@@ -26,16 +26,16 @@ class Data {
   readonly sql = new NodeSql(":memory:");
   readonly hub = new Hub();
   now = 1_000_000_000;
-  readonly service: DataService;
+  readonly service: TelemetryService;
 
   constructor(retentionMs: number | null = 30 * DAY) {
-    this.service = new DataService(new SqliteStore(this.sql), this.hub, () => this.now, { retentionMs });
+    this.service = new TelemetryService(new SqliteStore(this.sql), this.hub, () => this.now, { retentionMs });
   }
 
   request(
     feed: "logs" | "metrics",
     method: string,
-    query: DataRequest["query"],
+    query: TelemetryRequest["query"],
     body: unknown = undefined,
     grant: Grant = ALL,
   ): Response {
@@ -51,11 +51,11 @@ class Data {
     );
   }
 
-  open(feed: "logs" | "metrics", query: DataRequest["query"], grant: Grant = ALL): Tail | Response {
+  open(feed: "logs" | "metrics", query: TelemetryRequest["query"], grant: Grant = ALL): Tail | Response {
     return this.service.open(feed, { method: "GET", query, headers: {}, body: "" }, grant);
   }
 
-  tail(feed: "logs" | "metrics", query: DataRequest["query"], grant: Grant = ALL): Tail {
+  tail(feed: "logs" | "metrics", query: TelemetryRequest["query"], grant: Grant = ALL): Tail {
     const opened = this.open(feed, query, grant);
     if (opened.type !== "tail") throw new Error(opened.body);
     return opened;
@@ -87,7 +87,7 @@ class Data {
     return parsed(this.request("logs", "POST", {}, { messages }, grant));
   }
 
-  logs(query: DataRequest["query"], grant: Grant = ALL) {
+  logs(query: TelemetryRequest["query"], grant: Grant = ALL) {
     return parsed(this.request("logs", "GET", query, undefined, grant));
   }
 
@@ -164,7 +164,7 @@ test("logs can be filtered by execution and workspace", () => {
     message("two", { executionId: "R1:2:1" }),
     message("three", { workspaceId: "W2", executionId: "R1:3:1" }),
   ]);
-  const templates = (query: DataRequest["query"], grant?: Grant) =>
+  const templates = (query: TelemetryRequest["query"], grant?: Grant) =>
     data.logs(query, grant).body.logs.map((l: any) => l.template);
   assert.deepEqual(templates({ run: "R1", execution: "R1:2:1" }), ["two"]);
   assert.deepEqual(templates({ run: "R1", workspaces: "W2" }), ["three"]);
@@ -175,7 +175,7 @@ test("a reader only sees the workspaces its grant covers", () => {
   const data = new Data();
   data.log([message("mine"), message("theirs", { workspaceId: "W2" })]);
   const limited: Grant = { workspaces: ["W1"] };
-  const templates = (query: DataRequest["query"]) =>
+  const templates = (query: TelemetryRequest["query"]) =>
     data.logs(query, limited).body.logs.map((l: any) => l.template);
   assert.deepEqual(templates({ run: "R1" }), ["mine"]);
   assert.deepEqual(templates({ run: "R1", workspaces: "W2" }), []);
@@ -322,7 +322,7 @@ test("metrics are stored and read by run or execution, by key, and live", () => 
   });
   const post = (entries: unknown[], grant: Grant = ALL) =>
     parsed(data.request("metrics", "POST", {}, { entries }, grant));
-  const get = (query: DataRequest["query"], grant: Grant = ALL) =>
+  const get = (query: TelemetryRequest["query"], grant: Grant = ALL) =>
     parsed(data.request("metrics", "GET", query, undefined, grant)).body;
 
   assert.deepEqual(

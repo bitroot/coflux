@@ -750,7 +750,7 @@ export class Engine {
   // reaches only its own workspace. Null for a token that isn't let in. With
   // them, when the token stops working, and the service token it is, if it's
   // one, so that a socket opened with it can be closed when it does.
-  dataGrant(
+  telemetryGrant(
     token: string | null,
     host?: string,
   ): { workspaces: "*" | string[]; expiresAt: number | null; token: string | null } | null {
@@ -840,7 +840,7 @@ export class Engine {
       if (value === "forbidden") return failure(403, "forbidden");
       return value === undefined ? failure(404, "not_found") : json(200, value);
     }
-    // Hosts serve these with `@coflux/data`, asking `dataGrant` first. This
+    // Hosts serve these with `@coflux/data`, asking `telemetryGrant` first. This
     // is for one that doesn't, where workers flush to them regardless.
     if (data) return json(200, { ok: true });
 

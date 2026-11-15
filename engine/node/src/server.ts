@@ -23,9 +23,9 @@ import {
   socketToken,
   validProject,
 } from "@coflux/core";
-import type { DataConfig } from "@coflux/data";
+import type { TelemetryConfig } from "@coflux/data";
 import { type WebSocket, WebSocketServer } from "ws";
-import { FsBlobStore, ProjectData, blobs } from "./data.ts";
+import { FsBlobStore, ProjectTelemetry, blobs } from "./data.ts";
 import { Launchers } from "./launchers/index.ts";
 import { NodeSql } from "./sql.ts";
 
@@ -129,12 +129,12 @@ class Project {
   private readonly dir: string;
   private readonly archive: FsColdStore;
   private timer: NodeJS.Timeout | null = null;
-  private dataStore: ProjectData | null = null;
+  private telemetryStore: ProjectTelemetry | null = null;
 
   constructor(
     path: string,
     config: EngineConfig,
-    private readonly dataConfig: DataConfig,
+    private readonly telemetryConfig: TelemetryConfig,
     private readonly launchers: Launchers,
   ) {
     this.dir = dirname(path);
@@ -180,7 +180,7 @@ class Project {
           break;
         }
         case "revoke":
-          this.dataStore?.revoke(effect.token);
+          this.telemetryStore?.revoke(effect.token);
           break;
         case "wakeAt":
           if (this.timer) clearTimeout(this.timer);
@@ -284,15 +284,18 @@ class Project {
   }
 
   // Logs and metrics, in a database of their own, opened when first used.
-  get data(): ProjectData {
-    this.dataStore ??= new ProjectData(join(this.dir, "data.sqlite"), this.dataConfig);
-    return this.dataStore;
+  get telemetry(): ProjectTelemetry {
+    this.telemetryStore ??= new ProjectTelemetry(
+      join(this.dir, "telemetry.sqlite"),
+      this.telemetryConfig,
+    );
+    return this.telemetryStore;
   }
 
   stop(): void {
     if (this.timer) clearTimeout(this.timer);
     for (const { ws } of this.sockets.values()) ws.terminate();
-    this.dataStore?.stop();
+    this.telemetryStore?.stop();
     this.sql.close();
   }
 }
@@ -302,7 +305,7 @@ export interface ServerConfig {
   dataDir: string;
   routing: RoutingConfig;
   engine: EngineConfig;
-  data: DataConfig;
+  telemetry: TelemetryConfig;
   allowOrigins: string[];
   // What the process launcher runs.
   cliPath: string;
@@ -345,7 +348,7 @@ export function config(env: NodeJS.ProcessEnv): ServerConfig {
         : {}),
     },
     // Days to keep logs and metrics for, with 0 for ever.
-    data: { retentionMs: retention(env["COFLUX_DATA_RETENTION_DAYS"]) },
+    telemetry: { retentionMs: retention(env["COFLUX_TELEMETRY_RETENTION_DAYS"]) },
     // Studio itself by default, so that it works without configuring. Set empty to
     // allow none.
     allowOrigins:
@@ -366,7 +369,7 @@ function engineHost(config: ServerConfig, project: string): string {
 
 function retention(value: string | undefined): number | null {
   const days = Number(value || 30);
-  if (!Number.isFinite(days) || days < 0) throw new Error("invalid COFLUX_DATA_RETENTION_DAYS");
+  if (!Number.isFinite(days) || days < 0) throw new Error("invalid COFLUX_TELEMETRY_RETENTION_DAYS");
   return days === 0 ? null : days * DAY_MS;
 }
 
@@ -419,7 +422,7 @@ export function start(config: ServerConfig): Promise<{ server: Server; stop(): v
     let found = projects.get(id);
     if (!found) {
       const path = join(config.dataDir, "projects", id, "engine.sqlite");
-      found = new Project(path, engineConfig(id), config.data, launchers);
+      found = new Project(path, engineConfig(id), config.telemetry, launchers);
       projects.set(id, found);
     }
     return found;
@@ -538,19 +541,19 @@ export function start(config: ServerConfig): Promise<{ server: Server; stop(): v
       await prefetch(target, engineRequest);
       const feed = feedOf(url.pathname);
       if (feed) {
-        const grant = engine.dataGrant(token, request.headers.host);
+        const grant = engine.telemetryGrant(token, request.headers.host);
         if (!grant) {
           unauthorized(response);
           return;
         }
-        target.data.handle(feed, engineRequest, grant, response);
+        target.telemetry.handle(feed, engineRequest, grant, response);
         return;
       }
       const before = new Set(target.puts);
       const reply = engine.http(engineRequest);
       // The engine authorizes rotating logs, and what it means now is
       // applying retention straight away.
-      if (url.pathname === "/api/rotate_logs" && reply.status === 204) target.data.service.retain(true);
+      if (url.pathname === "/api/rotate_logs" && reply.status === 204) target.telemetry.service.retain(true);
       // Whatever the request put in cold storage is there before it's answered,
       // so that a client sees the effect of, say, `rotate_epoch` straight away.
       // Not for long, though: a put that hangs only leaves its run hot.
@@ -590,19 +593,19 @@ export function start(config: ServerConfig): Promise<{ server: Server; stop(): v
   // rest of the data plane, and held outside it.
   const feed = feedOf(engineRequest.path);
   if (feed) {
-    const grant = target.engine.dataGrant(bearer(request), request.headers.host);
+    const grant = target.engine.telemetryGrant(bearer(request), request.headers.host);
     if (!grant) {
       refuse(401, JSON.stringify({ error: "unauthorized" }));
       return;
     }
-    const opened = target.data.service.open(feed, engineRequest, grant);
+    const opened = target.telemetry.service.open(feed, engineRequest, grant);
     if (opened.type === "response") {
       refuse(opened.status, opened.body);
       return;
     }
     // The socket is handed over before this returns, so the tail is
     // subscribed before anything more can be written.
-    sockets.handleUpgrade(request, socket, head, (ws) => target.data.tail(ws, opened));
+    sockets.handleUpgrade(request, socket, head, (ws) => target.telemetry.tail(ws, opened));
     return;
   }
   const upgrade = target.engine.upgrade(engineRequest);

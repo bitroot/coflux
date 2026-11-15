@@ -77,7 +77,7 @@ The engine is configured via environment variables. When using `coflux engine`, 
 | `COFLUX_ALLOW_ORIGINS` | `https://studio.coflux.com` | Comma-separated CORS origins |
 | `COFLUX_LAUNCHER_TYPES` | _(none)_ | Allowed launcher types (e.g., `docker,process,kubernetes,ecs,lambda`) |
 | `COFLUX_CLI_PATH` | `coflux` | CLI binary path for process launcher |
-| `COFLUX_DATA_RETENTION_DAYS` | `30` | How long logs and metrics are kept (`0` keeps them indefinitely) |
+| `COFLUX_TELEMETRY_RETENTION_DAYS` | `30` | How long logs and metrics are kept (`0` keeps them indefinitely) |
 | `COFLUX_ARCHIVE_THRESHOLD` | 6 GB | Database size, in bytes, beyond which settled runs are archived |
 
 ## Data storage

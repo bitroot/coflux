@@ -11,12 +11,12 @@
 // and read.
 
 import {
-  type DataRequest,
   type Grant,
   type Json,
   type Response,
   type Subscription,
   type Tail,
+  type TelemetryRequest,
   failure,
   historyFrame,
   invalid,
@@ -29,9 +29,9 @@ import {
 import type { Published, Publisher } from "./live.ts";
 import { type LogInput, logJson, parseMessages } from "./logs.ts";
 import { type MetricInput, metricJson, parseEntries } from "./metrics.ts";
-import type { DataStore } from "./store.ts";
+import type { TelemetryStore } from "./store.ts";
 
-export interface DataConfig {
+export interface TelemetryConfig {
   // How long entries are kept after they arrive. Null keeps them forever.
   retentionMs: number | null;
 }
@@ -42,17 +42,17 @@ const PAGE = 1000;
 const RETAIN_INTERVAL_MS = 60 * 60 * 1000;
 const RETAIN_BATCHES = 20;
 
-export class DataService {
+export class TelemetryService {
   private retainAt = 0;
 
   constructor(
-    private readonly store: DataStore,
+    private readonly store: TelemetryStore,
     private readonly publisher: Publisher,
     private readonly now: () => number,
-    private readonly config: DataConfig,
+    private readonly config: TelemetryConfig,
   ) {}
 
-  handle(feed: "logs" | "metrics", request: DataRequest, grant: Grant): Response {
+  handle(feed: "logs" | "metrics", request: TelemetryRequest, grant: Grant): Response {
     if (request.method === "POST") return this.write(feed, request, grant);
     if (request.method === "GET") {
       return feed === "logs" ? this.readLogs(request, grant) : this.readMetrics(request, grant);
@@ -64,7 +64,7 @@ export class DataService {
   // history stops at what's stored now, and what's stored after that is the
   // subscription's to deliver, so the host subscribes before anything else can
   // be written.
-  open(feed: "logs" | "metrics", request: DataRequest, grant: Grant): Tail | Response {
+  open(feed: "logs" | "metrics", request: TelemetryRequest, grant: Grant): Tail | Response {
     const { query } = request;
     const run = query["run"];
     if (run === undefined) return failure(400, "run_required");
@@ -128,7 +128,7 @@ export class DataService {
     this.retainAt = more ? now : now + RETAIN_INTERVAL_MS;
   }
 
-  private write(feed: "logs" | "metrics", request: DataRequest, grant: Grant): Response {
+  private write(feed: "logs" | "metrics", request: TelemetryRequest, grant: Grant): Response {
     const body = parseBody(request.body);
     if (body === "invalid_json") return failure(400, "invalid_json");
     const field = feed === "logs" ? "messages" : "entries";
@@ -151,7 +151,7 @@ export class DataService {
     return json(200, { ok: true });
   }
 
-  private readLogs(request: DataRequest, grant: Grant): Response {
+  private readLogs(request: TelemetryRequest, grant: Grant): Response {
     const { query } = request;
     const run = query["run"];
     if (run === undefined) return failure(400, "run_required");
@@ -167,7 +167,7 @@ export class DataService {
     return json(200, { logs: entries.map(logJson), cursor });
   }
 
-  private readMetrics(request: DataRequest, grant: Grant): Response {
+  private readMetrics(request: TelemetryRequest, grant: Grant): Response {
     const { query } = request;
     const run = query["run"] ?? null;
     const execution = query["execution"] ?? null;

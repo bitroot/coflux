@@ -1,6 +1,6 @@
-// Where logs and metrics are kept. `DataService` handles requests, grants and
-// tails, and leaves storage to a `DataStore`, so a host can keep entries
-// however suits it. `SqliteStore` keeps a row per entry.
+// Where logs and metrics are kept. `TelemetryService` handles requests, grants
+// and tails, and leaves storage to a `TelemetryStore`, so a host can keep
+// entries however suits it. `SqliteStore` keeps a row per entry.
 
 import { type Sql, migrate } from "@coflux/core";
 import { type LogEntry, type LogInput, type LogQuery, insertLogs, queryLogs } from "./logs.ts";
@@ -23,7 +23,7 @@ export interface Page<T> {
 // What's wrong with entries that can't be stored, as `[field, reason]`.
 export type Refusal = [string, string];
 
-export interface DataStore {
+export interface TelemetryStore {
   // Stores a request's entries, which have been checked, and returns them in
   // the order a read gives them back in. All of them are stored, or none.
   insertLogs(inputs: LogInput[], now: number): LogInput[] | Refusal;
@@ -39,7 +39,7 @@ export interface DataStore {
   retain(now: number, maxAgeMs: number, limit: number): boolean;
 }
 
-export class SqliteStore implements DataStore {
+export class SqliteStore implements TelemetryStore {
   constructor(private readonly sql: Sql) {
     migrate(sql, migrations);
   }
