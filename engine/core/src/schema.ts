@@ -448,4 +448,9 @@ export const migrations: readonly string[] = [
   CREATE INDEX executions_assigned ON executions (assigned_at, workspace_id, cause)
     WHERE assigned_at IS NOT NULL;
   `,
+  `
+  -- The metrics an attempt defined, as JSON by key: how each is to be charted.
+  -- Its points are telemetry, kept apart.
+  ALTER TABLE executions ADD COLUMN metrics TEXT;
+  `,
 ];

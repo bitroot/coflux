@@ -480,3 +480,16 @@ def submit_input_request(
     if initial is not None:
         params["initial"] = initial
     return {"id": request_id, "method": "submit_input", "params": params}
+
+
+def define_metric_notification(execution_id, key, definition=None):
+    """``definition`` is as the adapter sends it: snake_case keys, any
+    omitted."""
+    return {
+        "method": "define_metric",
+        "params": {
+            "execution_id": execution_id,
+            "key": key,
+            "definition": definition or {},
+        },
+    }

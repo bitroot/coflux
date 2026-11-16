@@ -44,6 +44,8 @@ export interface ExecutionRow {
   completed_at: number | null;
   successor: number | null;
   assets: string | null;
+  // Absent in bundles archived before metrics were kept.
+  metrics?: string | null;
   published: string | null;
   created_by: string | null;
 }
@@ -224,7 +226,7 @@ class HotRows implements RunRows {
   executions(step?: number) {
     return this.scoped<ExecutionRow>(
       `SELECT step, attempt, workspace_id, checkpoints, result, result_at, completed_at,
-         successor, assets, published, created_by
+         successor, assets, metrics, published, created_by
        FROM executions WHERE run_id = ?`,
       "step",
       step,

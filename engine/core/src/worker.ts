@@ -310,6 +310,13 @@ export function workerMessage(state: State, session: Session, message: WorkerMes
       else state.send(conn, [2, message.id, null]);
       return;
     }
+    case "define_metric": {
+      if (!owns(params[0])) return invalid();
+      const [id, key, definition] = params as [string, Json, Json];
+      if (typeof key !== "string") return state.close(conn, "protocol_error");
+      defineMetric(state, id, key, (definition ?? {}) as Stored);
+      return;
+    }
     case "notify_terminated": {
       for (const id of params[0] as string[]) {
         if (session.running.has(id)) complete(state, id, { type: "crashed" });
@@ -485,6 +492,43 @@ function persistAsset(state: State, session: Session, message: WorkerMessage): v
     message.id!,
     [id, summary.name, summary.totalCount, summary.totalSize],
   ]);
+}
+
+// A metric's definition, as the run topic shows it. A key is defined once per
+// attempt: the adapter only sends it again unchanged, so the first stands.
+function defineMetric(state: State, id: string, metric: string, definition: Stored): void {
+  const string = (name: string) =>
+    typeof definition[name] === "string" ? (definition[name] as string) : null;
+  const number = (name: string) =>
+    typeof definition[name] === "number" ? (definition[name] as number) : null;
+  const key = executionKey(state, id)!;
+  const row = state.sql.get<{ metrics: string | null }>(
+    "SELECT metrics FROM executions WHERE run_id = ? AND step = ? AND attempt = ?",
+    key.runId,
+    key.step,
+    key.attempt,
+  )!;
+  const metrics = row.metrics ? (JSON.parse(row.metrics) as Stored) : {};
+  if (metric in metrics) return;
+  metrics[metric] = {
+    group: string("group"),
+    groupUnits: string("group_units"),
+    groupLower: number("group_lower"),
+    groupUpper: number("group_upper"),
+    scale: string("scale"),
+    units: string("units"),
+    progress: definition["progress"] === true,
+    lower: number("lower"),
+    upper: number("upper"),
+  };
+  state.sql.run(
+    "UPDATE executions SET metrics = ? WHERE run_id = ? AND step = ? AND attempt = ?",
+    JSON.stringify(metrics),
+    key.runId,
+    key.step,
+    key.attempt,
+  );
+  state.touchStep(key.run, key.step);
 }
 
 function readAsset(state: State, session: Session, message: WorkerMessage): void {

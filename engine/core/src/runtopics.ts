@@ -386,7 +386,7 @@ function stepsValue(state: State, projection: Projection, number?: number): { [k
       ),
       groups,
       inputs: asked.get(step.number) ?? {},
-      metrics: {},
+      metrics: row.metrics ? (JSON.parse(row.metrics) as Json) : {},
       published: publishedBy(state, row.published),
       result: row.result ? (JSON.parse(row.result) as Json) : null,
       resultAt: row.result_at,

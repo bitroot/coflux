@@ -10,7 +10,11 @@ lists a group's members.
 import time
 
 from support.manifest import task, workflow
-from support.protocol import json_args, register_group_notification
+from support.protocol import (
+    define_metric_notification,
+    json_args,
+    register_group_notification,
+)
 
 
 def wait_for(fn, timeout=5, interval=0.1):
@@ -201,3 +205,59 @@ def test_run_topics(worker):
             "completed"
         ] * 3
         assert group["members"][key(2)]["attempt"] == 2
+
+
+def test_metric_definitions(worker):
+    targets = [workflow("test", "main")]
+
+    with worker(targets) as ctx:
+        run_id = ctx.submit("test", "main")["runId"]
+        ex = ctx.executor.next_execute()
+        ex.conn.send(
+            define_metric_notification(
+                ex.execution_id,
+                "loss",
+                {"group": "training", "scale": "ratio", "lower": 0, "upper": 1},
+            )
+        )
+        ex.conn.send(
+            define_metric_notification(
+                ex.execution_id, "done", {"units": "items", "progress": True}
+            )
+        )
+        # A key is defined once: a different definition later doesn't replace it
+        ex.conn.send(define_metric_notification(ex.execution_id, "loss"))
+
+        def metrics():
+            steps = ctx.inspect(run_id)["steps"]
+            return steps[f"{run_id}:1"]["executions"]["1"]["metrics"]
+
+        defined = wait_for(lambda: (lambda m: m if len(m) == 2 else None)(metrics()))
+        assert defined == {
+            "loss": {
+                "group": "training",
+                "groupUnits": None,
+                "groupLower": None,
+                "groupUpper": None,
+                "scale": "ratio",
+                "units": None,
+                "progress": False,
+                "lower": 0,
+                "upper": 1,
+            },
+            "done": {
+                "group": None,
+                "groupUnits": None,
+                "groupLower": None,
+                "groupUpper": None,
+                "scale": None,
+                "units": "items",
+                "progress": True,
+                "lower": None,
+                "upper": None,
+            },
+        }
+
+        ex.conn.complete(ex.execution_id, value="ok")
+        assert ctx.result(run_id)["value"]["data"] == "ok"
+        assert metrics() == defined
