@@ -2315,6 +2315,23 @@ test("an idle worker is asked to leave, then stopped through its launcher, with 
   assert.equal(harness.wakeAt, null, "nothing left to watch");
 });
 
+test("a removed pool's topic goes on, with the pool null and its workers followed", () => {
+  const { harness, workspace } = fleet();
+  const path = `workspaces/${workspace}/pools/p`;
+  assert.deepEqual(harness.get(`workspaces/${workspace}/pools/never`), { pool: null, workers: {} });
+  const pool = harness.subscribe("t", 1, path);
+  harness.submit(workspace);
+  const [launch] = calls(harness, "launch");
+  harness.engine.launched(launch.worker, { ok: true, data: { pid: 1 } });
+  connectLaunched(harness, "w", workspace, launch);
+  harness.post("update_pool", { workspaceId: workspace, poolName: "p", pool: null });
+  assert.equal(pool().pool, null);
+  harness.disconnect("w");
+  const [worker] = Object.values(pool().workers) as any[];
+  assert.equal(worker.connected, false);
+  assert.deepEqual(pool(), harness.get(path));
+});
+
 test("a launch whose result never comes is given up on, and its work launched for again", () => {
   const { harness, workspace } = fleet();
   harness.submit(workspace);

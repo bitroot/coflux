@@ -676,14 +676,16 @@ export function poolsTopic(state: State, workspace: string) {
   };
 }
 
-// The pool and the workers launched for it.
+// The pool and the workers launched for it. A pool that's been removed, or not
+// yet defined, is null, and its workers are still followed as they stop.
 export function poolTopic(state: State, workspace: string, name: string) {
   return {
     root: [],
     full: () => {
       const id = liveWorkspace(state, workspace);
-      const row = id === undefined ? undefined : poolRow(state, id, name);
-      return row && { pool: poolValue(row), workers: workersValue(state, id!, name) };
+      if (id === undefined) return undefined;
+      const row = poolRow(state, id, name);
+      return { pool: row ? poolValue(row) : null, workers: workersValue(state, id, name) };
     },
   };
 }
