@@ -251,6 +251,9 @@ function manifestsValue(state: State, workspace: string): Json | undefined {
   return value;
 }
 
+// Archived workspaces are listed too, as Studio names the workspace an old run
+// or catalog version came from. They're shown by the name they had: archiving
+// suffixes it (see `archiveWorkspace`), and `#` can't be in a name otherwise.
 function workspacesValue(state: State, scopes: string[]): { [key: string]: Json } {
   const value: { [key: string]: Json } = {};
   const STATES = ["active", "paused", "archived"];
@@ -261,12 +264,12 @@ function workspacesValue(state: State, scopes: string[]): { [key: string]: Json 
     state: number;
   }>(
     `SELECT w.external_id, w.name, b.external_id AS base, w.state
-     FROM workspaces w LEFT JOIN workspaces b ON b.id = w.base_id
-     WHERE w.state != 2`,
+     FROM workspaces w LEFT JOIN workspaces b ON b.id = w.base_id`,
   )) {
-    if (!coversAny(scopes, row.name)) continue;
+    const name = row.name.split("#")[0]!;
+    if (!coversAny(scopes, name)) continue;
     value[row.external_id] = {
-      name: row.name,
+      name,
       baseId: row.base,
       state: STATES[row.state]!,
     };

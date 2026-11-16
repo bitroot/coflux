@@ -43,9 +43,13 @@ def get_topic(host, *route):
 
 
 def workspace_id(host, name="default"):
-    """The external id of the workspace called ``name``."""
+    """The external id of the live workspace called ``name``."""
     workspaces = get_topic(host, "workspaces")
-    return next(k for k, v in workspaces.items() if v["name"] == name)
+    return next(
+        k
+        for k, v in workspaces.items()
+        if v["name"] == name and v["state"] != "archived"
+    )
 
 
 def api_post(port, project_id, path, token=None, body=None):

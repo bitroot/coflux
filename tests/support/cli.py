@@ -112,6 +112,10 @@ def workspaces_resume(host=None, workspace="default"):
     _coflux("workspaces", "resume", host=host, workspace=workspace, output=None)
 
 
+def workspaces_archive(host=None, workspace="default"):
+    _coflux("workspaces", "archive", host=host, workspace=workspace, output=None)
+
+
 def manifests_register(*modules, adapter=None, host=None, workspace="default"):
     args = ["manifests"]
     if adapter:

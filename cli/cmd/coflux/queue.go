@@ -309,7 +309,7 @@ func runQueue(cmd *cobra.Command, args []string) error {
 		return nil
 	}
 
-	return watchQueue(cmd.Context(), getHost(), isSecure(), token, workspaceID, workspace)
+	return watchQueue(cmd.Context(), getHost(), isSecure(), token, workspaceID)
 }
 
 func printQueueTable(entries []queueEntry, sessions []sessionEntry, workspaceState string) {
@@ -324,7 +324,7 @@ func printQueueTable(entries []queueEntry, sessions []sessionEntry, workspaceSta
 	}
 }
 
-func watchQueue(ctx context.Context, host string, secure bool, token string, workspaceID string, workspaceName string) error {
+func watchQueue(ctx context.Context, host string, secure bool, token string, workspaceID string) error {
 	return watchTopics(ctx, host, secure, token,
 		[]string{
 			"workspaces/" + workspaceID + "/queue",
@@ -341,15 +341,8 @@ func watchQueue(ctx context.Context, host string, secure bool, token string, wor
 			sessions := parseSessionEntriesWithTargets(sessionsData)
 
 			workspaceState := ""
-			if workspacesData != nil {
-				for _, ws := range workspacesData {
-					if wsMap, ok := ws.(map[string]any); ok {
-						if name, _ := wsMap["name"].(string); name == workspaceName {
-							workspaceState, _ = wsMap["state"].(string)
-							break
-						}
-					}
-				}
+			if wsMap, ok := workspacesData[workspaceID].(map[string]any); ok {
+				workspaceState, _ = wsMap["state"].(string)
 			}
 
 			return renderQueueTable(entries, sessions, workspaceState)

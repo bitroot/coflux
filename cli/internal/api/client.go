@@ -195,12 +195,16 @@ func (c *Client) GetAssetByID(ctx context.Context, assetID string) (map[string]a
 
 // Workspaces API
 
-// GetWorkspaces lists all workspaces
+// GetWorkspaces lists the workspaces that haven't been archived. The topic
+// includes archived ones too, which can share a name with a live one.
 func (c *Client) GetWorkspaces(ctx context.Context) (map[string]map[string]any, error) {
 	var result map[string]map[string]any
 	if err := c.get(ctx, "/topics/workspaces", nil, &result); err != nil {
 		return nil, err
 	}
+	maps.DeleteFunc(result, func(_ string, ws map[string]any) bool {
+		return ws["state"] == "archived"
+	})
 	return result, nil
 }
 
