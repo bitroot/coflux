@@ -96,7 +96,7 @@ export function parseTags(value: Json | undefined): Tags {
   );
 }
 
-function buildKey(
+export function buildKey(
   params: Params,
   args: Stored[],
   namespace: string,

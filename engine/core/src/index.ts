@@ -25,4 +25,7 @@ export type {
 export { corsHeaders, resolveProject, validProject } from "./routing.ts";
 export type { Resolved, RoutingConfig } from "./routing.ts";
 export { migrate } from "./sql/migrate.ts";
+export { migrations } from "./schema.ts";
+export { HANDOFF_WAIT } from "./lifecycle.ts";
+export { buildKey } from "./steps.ts";
 export { CAUSES, type Cause, type Usage } from "./usage.ts";

@@ -27,6 +27,7 @@ import type { TelemetryConfig } from "@coflux/data";
 import { type WebSocket, WebSocketServer } from "ws";
 import { FsBlobStore, ProjectTelemetry, blobs } from "./data.ts";
 import { Launchers } from "./launchers/index.ts";
+import { migrateProject, needsMigration } from "./migrate/index.ts";
 import { NodeSql } from "./sql.ts";
 
 const COLD_KEY = /^[A-Za-z0-9_-]{1,100}$/;
@@ -379,6 +380,43 @@ function list(value: string | undefined): string[] | undefined {
   return items.length > 0 ? items : undefined;
 }
 
+// A project's data from the Elixir server, brought over before the engine opens
+// it. A failure stops the engine from starting, rather than starting the project
+// afresh: that would look like its data had gone, and an engine database, once
+// there, means it's not migrated again.
+function migrateFromElixir(id: string, dir: string, telemetry: TelemetryConfig): void {
+  console.log(`Migrating project "${id}" from the Elixir server's data...`);
+  const report = migrateProject(dir, {
+    retentionMs: telemetry.retentionMs,
+    log: (message) => console.log(`  ${message}`),
+  });
+  console.log(
+    `  Done: ${report.runs} runs, ${report.assets} assets, ${report.messages} log messages, ` +
+      `${report.points} metric points.`,
+  );
+  if (report.assigned > 0) {
+    console.log(
+      `  ${report.assigned} executions were running. They'll be treated as abandoned once ` +
+        "their workers' sessions time out, and retried if their steps allow.",
+    );
+  }
+  if (report.stranded > 0) {
+    console.log(
+      `  ${report.stranded} executions were left unfinished in an older epoch, where the Elixir ` +
+        "server no longer ran them. They've been marked as abandoned.",
+    );
+  }
+  if (report.activeWorkers > 0) {
+    console.log(
+      `  ${report.activeWorkers} workers the Elixir server launched for pools may still be ` +
+        "running. This engine doesn't manage them, so stop any that are.",
+    );
+  }
+  for (const { run, error } of report.failed) {
+    console.warn(`  Run ${run} couldn't be migrated: ${error}`);
+  }
+}
+
 type Fetcher = Pick<Project, "engine" | "coldGet">;
 
 // Whatever the engine needs fetched before it can answer, such as Studio's keys
@@ -463,10 +501,14 @@ export function start(config: ServerConfig): Promise<{ server: Server; stop(): v
 
   // Every project there already is, so that workers launched before a restart
   // are watched again without waiting for a request to bring their project up.
+  // One the Elixir server left is brought over first.
   const projectsDir = join(config.dataDir, "projects");
   if (existsSync(projectsDir)) {
     for (const id of readdirSync(projectsDir)) {
-      if (validProject(id) && existsSync(join(projectsDir, id, "engine.sqlite"))) project(id);
+      if (!validProject(id)) continue;
+      const dir = join(projectsDir, id);
+      if (needsMigration(dir)) migrateFromElixir(id, dir, config.telemetry);
+      if (existsSync(join(dir, "engine.sqlite"))) project(id);
     }
   }
 

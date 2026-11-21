@@ -85,3 +85,11 @@ The engine is configured via environment variables. When using `coflux engine`, 
 The engine stores data in the configured data directory. Each project has a directory under `projects/`, holding an SQLite database for orchestration (including service tokens and secrets) and another for logs and metrics. Blobs are stored under `blobs/`, shared between projects.
 
 To keep a project's database from growing without bound, once it passes `COFLUX_ARCHIVE_THRESHOLD`, its oldest settled runs are moved into the project's `archive/` directory. Archived runs are still served from there, and a run is brought back if one of its steps is re-run.
+
+### Upgrading from 0.12
+
+The first time the engine starts on a data directory from 0.12, it migrates each project before serving it: workspaces, manifests, pools, service tokens, run history, and the logs and metrics within the retention period. This happens automatically. The engine doesn't accept connections until it's done, which for a large project can take a while, so allow for it in any health check. If the engine is stopped part way, it starts the migration again next time.
+
+The old files are left where they are, unchanged, so you can go back to 0.12 with them. Anything done since on the new engine won't be there, though, and work that was in progress may run again. Going forward again doesn't migrate a second time: the engine carries on from its own data, without whatever was done in 0.12 meanwhile. Once you're happy with the upgrade, you can delete the old files: `orchestration.sqlite`, `admin.sqlite`, `logs.sqlite` and `metrics.sqlite`, and the `orchestration/`, `logs/` and `metrics/` directories, in each project's directory.
+
+Work that was in progress carries on. Executions that hadn't started are queued again, still waiting for whatever they were waiting for. Ones a worker was running are treated as abandoned once their session times out, and retried if their retry settings allow. Any that 0.12 left unfinished in an older epoch, where it no longer scheduled them, are marked as abandoned. Workers that 0.12 launched for pools aren't managed by the new engine, so stop any that are still running.

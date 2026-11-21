@@ -63,7 +63,7 @@ const HANDOFFS = new Set(["cached", "deferred", "spawned"]);
 
 // In `execution_waits`, alongside any-of and all-of: not holding the execution
 // back, as it's finished, but waiting to be told how what it handed off to ended.
-const HANDOFF_WAIT = 2;
+export const HANDOFF_WAIT = 2;
 
 export interface Key {
   runId: number;
