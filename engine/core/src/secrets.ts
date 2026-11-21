@@ -2,6 +2,9 @@
 // encrypted with a key derived from the engine's secret, and bound to its name,
 // scope, version and project, so a ciphertext moved to another row won't decrypt.
 //
+// Each time one is set is a version (see the schema), and only the latest keeps
+// its value: the one it replaces is cleared, as is the last when it's deleted.
+//
 // A secret is set for a scope. Seen from a workspace, the nearest scope that
 // covers its name wins. This follows the naming hierarchy, not the base-workspace
 // chain: a workspace that inherits from `production` doesn't inherit its secrets.
@@ -44,35 +47,58 @@ export function setSecret(
   if (!grants(access, scopes)) return "forbidden";
   const key = encryptionKey(state);
   if (!key) return "no_secret";
-  const now = seconds(state);
   return scopes.map((scope) => {
-    const existing = state.sql.get<{ version: number }>(
-      "SELECT version FROM secrets WHERE name = ? AND scope = ?",
-      name,
-      scope,
-    );
-    const version = (existing?.version ?? 0) + 1;
+    const version = (latestVersion(state, name, scope) ?? 0) + 1;
     const nonce = state.host.random(NONCE_BYTES);
     const sealed = aesGcmEncrypt(key, nonce, utf8(value), aad(state, scope, name, version));
-    state.sql.run(
-      `INSERT INTO secrets
-         (name, scope, version, nonce, ciphertext, created_at, updated_at, updated_by)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-       ON CONFLICT (name, scope) DO UPDATE SET version = excluded.version,
-         nonce = excluded.nonce, ciphertext = excluded.ciphertext,
-         updated_at = excluded.updated_at, updated_by = excluded.updated_by`,
-      name,
-      scope,
-      version,
-      nonce,
-      sealed,
-      now,
-      now,
-      principalJson(access.principal),
-    );
-    state.topics.touch("secrets", `${name}@${scope}`);
+    saveVersion(state, access, name, scope, version, nonce, sealed);
     return { workspaces: scope, version };
   });
+}
+
+const latestVersion = (state: State, name: string, scope: string) =>
+  state.sql.get<{ version: number }>(
+    "SELECT MAX(version) AS version FROM secret_versions WHERE name = ? AND scope = ?",
+    name,
+    scope,
+  )?.version ?? undefined;
+
+// Appends a version, value or none, and clears the one before.
+function saveVersion(
+  state: State,
+  access: Access,
+  name: string,
+  scope: string,
+  version: number,
+  nonce: Uint8Array | null,
+  sealed: Uint8Array | null,
+): void {
+  const now = seconds(state);
+  state.sql.run(
+    "INSERT INTO secrets (name, scope, created_at) VALUES (?, ?, ?) ON CONFLICT DO NOTHING",
+    name,
+    scope,
+    now,
+  );
+  state.sql.run(
+    `UPDATE secret_versions SET nonce = NULL, ciphertext = NULL
+     WHERE name = ? AND scope = ? AND version = ? AND ciphertext IS NOT NULL`,
+    name,
+    scope,
+    version - 1,
+  );
+  state.sql.run(
+    `INSERT INTO secret_versions (name, scope, version, nonce, ciphertext, created_at, created_by)
+     VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    name,
+    scope,
+    version,
+    nonce,
+    sealed,
+    now,
+    principalJson(access.principal),
+  );
+  state.topics.touch("secrets", `${name}@${scope}`);
 }
 
 // It's only an error for a secret to be in none of the scopes.
@@ -84,12 +110,8 @@ export function deleteSecret(
 ): string[] | "forbidden" | "not_found" {
   if (!grants(access, scopes)) return "forbidden";
   const deleted = scopes.filter((scope) => {
-    const found = state.sql.get(
-      "DELETE FROM secrets WHERE name = ? AND scope = ? RETURNING version",
-      name,
-      scope,
-    );
-    if (found) state.topics.touch("secrets", `${name}@${scope}`);
+    const found = current(state, name, scope);
+    if (found) saveVersion(state, access, name, scope, found.version + 1, null, null);
     return found !== undefined;
   });
   return deleted.length > 0 ? deleted : "not_found";
@@ -101,12 +123,33 @@ interface SecretRow {
   version: number;
   nonce: Uint8Array;
   ciphertext: Uint8Array;
+  created_at: number;
+  updated_at: number;
+  updated_by: string | null;
 }
 
-function nearest(state: State, workspace: string, name: string): SecretRow | undefined {
-  let best: SecretRow | undefined;
-  for (const row of state.sql.all<SecretRow>(
-    "SELECT name, scope, version, nonce, ciphertext FROM secrets WHERE name = ?",
+// Every secret as its latest version has it, leaving out those deleted. Cross,
+// so that it seeks each one's latest version, not scans them all.
+const SECRETS = `
+  SELECT s.name, s.scope, v.version, v.nonce, v.ciphertext, s.created_at,
+    v.created_at AS updated_at, v.created_by AS updated_by
+  FROM secrets s
+  CROSS JOIN secret_versions v ON v.name = s.name AND v.scope = s.scope
+    AND v.version = (SELECT MAX(version) FROM secret_versions
+      WHERE name = s.name AND scope = s.scope)
+    AND v.ciphertext IS NOT NULL`;
+
+const current = (state: State, name: string, scope: string) =>
+  state.sql.get<SecretRow>(`${SECRETS} WHERE s.name = ? AND s.scope = ?`, name, scope);
+
+type ValueRow = Pick<SecretRow, "name" | "scope" | "version" | "nonce" | "ciphertext">;
+
+// From the index of current values alone: see the schema.
+function nearest(state: State, workspace: string, name: string): ValueRow | undefined {
+  let best: ValueRow | undefined;
+  for (const row of state.sql.all<ValueRow>(
+    `SELECT name, scope, version, nonce, ciphertext FROM secret_versions
+     WHERE name = ? AND ciphertext IS NOT NULL`,
     name,
   )) {
     if (!covers(row.scope, workspace)) continue;
@@ -138,16 +181,8 @@ export function resolveSecret(
   return plain ? { value: fromUtf8(plain) } : "undecryptable";
 }
 
-interface ListedRow {
-  name: string;
-  scope: string;
-  version: number;
-  created_at: number;
-  updated_at: number;
-  updated_by: string | null;
-}
-
-const listed = (row: ListedRow): Json => ({
+// Created when it was first set, even if it has been deleted since.
+const listed = (row: SecretRow): Json => ({
   workspaces: row.scope,
   name: row.name,
   version: row.version,
@@ -159,23 +194,18 @@ const listed = (row: ListedRow): Json => ({
 // Never a value. A grant sees the secrets it could have set.
 export function secretsTopic(state: State, scopes: string[]) {
   const access: Access = { type: "none", workspaces: scopes, principal: null };
-  const COLUMNS = "name, scope, version, created_at, updated_at, updated_by";
   return {
     root: [],
     full: () => {
       const value: { [key: string]: Json } = {};
-      for (const row of state.sql.all<ListedRow>(`SELECT ${COLUMNS} FROM secrets`)) {
+      for (const row of state.sql.all<SecretRow>(SECRETS)) {
         if (grants(access, [row.scope])) value[`${row.name}@${row.scope}`] = listed(row);
       }
       return value;
     },
     part: (key: string) => {
       const at = key.lastIndexOf("@");
-      const row = state.sql.get<ListedRow>(
-        `SELECT ${COLUMNS} FROM secrets WHERE name = ? AND scope = ?`,
-        key.slice(0, at),
-        key.slice(at + 1),
-      );
+      const row = current(state, key.slice(0, at), key.slice(at + 1));
       return row && grants(access, [row.scope]) ? listed(row) : undefined;
     },
   };

@@ -52,7 +52,7 @@ import { type Json, Topics } from "./topics.ts";
 import { type Usage, usage } from "./usage.ts";
 import { route } from "./views.ts";
 import { type WorkerMessage, namedRuns, workerMessage } from "./worker.ts";
-import { loadWorkspaces } from "./workspaces.ts";
+import { liveWorkspace, loadWorkspaces, WORKSPACES, type WorkspaceRow } from "./workspaces.ts";
 
 export type { EngineConfig, HttpRequest, HttpResponse };
 
@@ -762,9 +762,7 @@ export class Engine {
       token: access.type === "service" ? access.principal!.externalId : null,
     };
     if (access.workspaces.includes("*")) return { workspaces: "*", ...until };
-    const rows = this.state.sql.all<{ external_id: string; name: string }>(
-      "SELECT external_id, name FROM workspaces",
-    );
+    const rows = this.state.sql.all<WorkspaceRow>(WORKSPACES);
     return {
       workspaces: rows
         .filter((row) => coversAny(access.workspaces, row.name))
@@ -871,10 +869,7 @@ export class Engine {
       });
     }
     if (name === "search" && request.method === "GET") {
-      const workspace = state.sql.get<{ id: number; name: string }>(
-        "SELECT id, name FROM workspaces WHERE external_id = ? AND state != 2",
-        request.query["workspaceId"] ?? "",
-      );
+      const workspace = liveWorkspace(state, request.query["workspaceId"]);
       if (!workspace) return failure(404, "not_found");
       if (!coversAny(access.workspaces, workspace.name)) return failure(403, "forbidden");
       return json(200, { matches: search(state, workspace.id, request.query["query"] ?? "") });

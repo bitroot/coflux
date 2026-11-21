@@ -1,11 +1,12 @@
-// Configuration, from the active epoch, which rotation kept the latest of
-// everything in: workspaces, manifests, pools and the catalog. Tokens and
-// secrets are in the admin store, or for 0.12.0 tokens are in the epoch.
-// The history behind each (earlier names, manifests and pool definitions) isn't
-// kept, as the engine keeps one row per thing.
+// Configuration: workspaces, manifests, pools and the catalog, and tokens and
+// secrets, which are in the admin store, or for 0.12.0 tokens are in the epoch.
+// The engine keeps configuration as history, as Elixir did, so each change
+// comes across as a version. Rotation copied the latest of each into the next
+// epoch, with its time and who made it (every pool change, in `main`), so the
+// history is read from all of them, each change once.
 
 import type { NodeSql } from "../sql.ts";
-import type { Epoch, Obj, Principal } from "./epoch.ts";
+import type { Epoch, Json, Obj, Principal } from "./epoch.ts";
 import { OldDb } from "./old.ts";
 
 const WORKSPACE_ARCHIVED = 2;
@@ -17,59 +18,147 @@ export type Workspaces = Map<string, number>;
 
 const principalJson = (principal: Principal | null) => principal && JSON.stringify(principal);
 
-function latest<T>(epoch: Epoch, table: string, column: string, workspaceId: number) {
-  return epoch.db.get<T & { created_at: number }>(
-    `SELECT ${column}, created_at FROM ${table} WHERE workspace_id = ?
-     ORDER BY created_at DESC, rowid DESC LIMIT 1`,
-    workspaceId,
-  );
+// A change to something, as some epoch has it.
+interface Change<T> {
+  at: number;
+  by: string | null;
+  value: T;
 }
 
-export function migrateWorkspaces(sql: NodeSql, epochs: Epoch[]): Workspaces {
-  const ids: Workspaces = new Map();
-  const bases: [string, string][] = [];
-  // Newest first, so a workspace is as the latest epoch that has it says. One
-  // that's only in older epochs (which rotation shouldn't allow) still gets a row,
-  // archived, so that runs in it have somewhere to be.
-  for (const epoch of [...epochs].reverse()) {
-    const newest = epoch === epochs.at(-1);
-    for (const { id, external_id } of epoch.db.all<{ id: number; external_id: string }>(
-      "SELECT id, external_id FROM workspaces ORDER BY id",
+// Each change once, oldest first, keeping the order they were made in where
+// they share a time. A copy has the same time and the same value.
+function distinct<T>(changes: Change<T>[]): Change<T>[] {
+  const seen = new Set<string>();
+  return changes
+    .filter((change) => {
+      const key = JSON.stringify([change.at, change.value]);
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    })
+    .sort((a, b) => a.at - b.at);
+}
+
+// What a thing was after each change, from changes to its parts, which are
+// merged in time order: those made at once (a workspace's name, base and state
+// when it's made) are one version. One that changes nothing isn't a version,
+// and there's none until `ready` says there's enough of it for a first.
+function versions<T extends Obj>(
+  initial: T,
+  parts: { [K in keyof T]?: Change<T[K]>[] },
+  ready: (value: T) => boolean = () => true,
+): Change<T>[] {
+  const changes = (Object.entries(parts) as [string, Change<Json>[] | undefined][])
+    .flatMap(([key, list]) => (list ?? []).map((change) => ({ ...change, key })))
+    .sort((a, b) => a.at - b.at);
+  const result: Change<T>[] = [];
+  let current = initial;
+  let last: string | null = null;
+  for (let i = 0; i < changes.length; ) {
+    const { at } = changes[i]!;
+    let by: string | null = null;
+    for (; i < changes.length && changes[i]!.at === at; i++) {
+      current = { ...current, [changes[i]!.key]: changes[i]!.value };
+      by ??= changes[i]!.by;
+    }
+    const key = JSON.stringify(current);
+    if (key === last || (last === null && !ready(current))) continue;
+    result.push({ at, by, value: current });
+    last = key;
+  }
+  return result;
+}
+
+// One part of something's history from each epoch, by the epoch's own key
+// for the thing, which `key` makes the same across them.
+function changes<T>(
+  epochs: Epoch[],
+  table: string,
+  column: string,
+  key: (epoch: Epoch, row: Obj) => string,
+  value: (epoch: Epoch, row: Obj) => T,
+): Map<string, Change<T>[]> {
+  const found = new Map<string, Change<T>[]>();
+  for (const epoch of epochs) {
+    if (!epoch.db.has(table)) continue;
+    const by = epoch.db.column(table, ["created_by"]);
+    for (const row of epoch.db.all<Obj & { created_at: number; created_by: number | null }>(
+      `SELECT *, ${column} AS value, ${by} AS created_by FROM ${table} ORDER BY created_at, rowid`,
     )) {
-      if (ids.has(external_id)) continue;
-      const name = latest<{ name: string }>(epoch, "workspace_names", "name", id);
-      const state = latest<{ state: number }>(epoch, "workspace_states", "state", id);
-      const base = latest<{ base_workspace_id: number | null }>(
-        epoch,
-        "workspace_bases",
-        "base_workspace_id",
-        id,
-      );
-      const created = epoch.db.get<{ at: number | null }>(
-        "SELECT MIN(created_at) AS at FROM workspace_names WHERE workspace_id = ?",
-        id,
-      );
-      const archived = !newest || state?.state === WORKSPACE_ARCHIVED;
-      // As the engine archives: the name goes back to being available.
-      const workspaceName = archived
-        ? `${name?.name ?? external_id}#${external_id}`
-        : (name?.name ?? external_id);
-      const { id: engineId } = sql.get<{ id: number }>(
-        `INSERT INTO workspaces (external_id, name, state, created_at) VALUES (?, ?, ?, ?)
-         RETURNING id`,
-        external_id,
-        workspaceName,
-        archived ? WORKSPACE_ARCHIVED : (state?.state ?? 0),
-        created?.at ?? 0,
-      )!;
-      ids.set(external_id, engineId);
-      if (base?.base_workspace_id != null) {
-        bases.push([external_id, epoch.workspace(base.base_workspace_id)]);
-      }
+      const k = key(epoch, row);
+      let list = found.get(k);
+      if (!list) found.set(k, (list = []));
+      list.push({
+        at: row.created_at,
+        by: principalJson(epoch.principal(row.created_by)),
+        value: value(epoch, row),
+      });
     }
   }
-  for (const [workspace, base] of bases) {
-    sql.run("UPDATE workspaces SET base_id = ? WHERE id = ?", ids.get(base)!, ids.get(workspace)!);
+  for (const [k, list] of found) found.set(k, distinct(list));
+  return found;
+}
+
+type WorkspaceVersion = { name: string | null; base: string | null; state: number };
+
+export function migrateWorkspaces(sql: NodeSql, epochs: Epoch[]): Workspaces {
+  const byWorkspace = (epoch: Epoch, row: Obj) => epoch.workspace(row["workspace_id"] as number);
+  const names = changes(epochs, "workspace_names", "name", byWorkspace, (_, r) => r["value"] as string);
+  const states = changes(epochs, "workspace_states", "state", byWorkspace, (_, r) => r["value"] as number);
+  const bases = changes(epochs, "workspace_bases", "base_workspace_id", byWorkspace, (epoch, r) =>
+    r["value"] === null ? null : epoch.workspace(r["value"] as number),
+  );
+  const externalIds = (epoch: Epoch) =>
+    epoch.db
+      .all<{ external_id: string }>("SELECT external_id FROM workspaces ORDER BY id")
+      .map((w) => w.external_id);
+  const newest = new Set(externalIds(epochs.at(-1)!));
+  const externals = new Set(epochs.flatMap(externalIds));
+
+  // All of them first, as a version can name another as its base.
+  const ids: Workspaces = new Map();
+  const histories = new Map<string, Change<WorkspaceVersion>[]>();
+  for (const external of externals) {
+    const history = versions<WorkspaceVersion>(
+      { name: null, base: null, state: 0 },
+      { name: names.get(external), base: bases.get(external), state: states.get(external) },
+      (version) => version.name !== null,
+    );
+    // Rotation shouldn't have left one only in older epochs, but if it did,
+    // it's kept, archived, so that runs in it have somewhere to be.
+    const last = history.at(-1);
+    if (!newest.has(external) && last?.value.state !== WORKSPACE_ARCHIVED) {
+      history.push({
+        at: last?.at ?? 0,
+        by: null,
+        value: { ...(last?.value ?? { name: external, base: null }), state: WORKSPACE_ARCHIVED },
+      });
+    }
+    histories.set(external, history);
+    // The name column holds nothing of use: see the engine's schema.
+    const { id } = sql.get<{ id: number }>(
+      "INSERT INTO workspaces (external_id, name, created_at) VALUES (?, ?, ?) RETURNING id",
+      external,
+      `#${external}`,
+      history[0]?.at ?? 0,
+    )!;
+    ids.set(external, id);
+  }
+  for (const [external, history] of histories) {
+    history.forEach(({ at, by, value }, i) => {
+      sql.run(
+        `INSERT INTO workspace_versions (workspace_id, version, name, base_id, state, created_at,
+           created_by)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        ids.get(external)!,
+        i + 1,
+        value.name ?? external,
+        value.base === null ? null : ids.get(value.base)!,
+        value.state,
+        at,
+        by,
+      );
+    });
   }
   return ids;
 }
@@ -186,7 +275,61 @@ function workflowDefinition(epoch: Epoch, row: WorkflowRow): Obj {
   };
 }
 
-export function migrateManifests(sql: NodeSql, epoch: Epoch, workspaces: Workspaces): number {
+export function migrateManifests(sql: NodeSql, epochs: Epoch[], workspaces: Workspaces): number {
+  // A manifest's targets, as JSON, by the epoch's id for it: they're shared
+  // between workspaces, and versions of a module often go back to one.
+  const built = new Map<Epoch, Map<number, string>>();
+  const targetsOf = (epoch: Epoch, id: number | null): string | null => {
+    if (id === null) return null;
+    let cache = built.get(epoch);
+    if (!cache) built.set(epoch, (cache = new Map()));
+    let targets = cache.get(id);
+    if (targets === undefined) {
+      targets = JSON.stringify(manifestTargets(epoch, id));
+      cache.set(id, targets);
+    }
+    return targets;
+  };
+  // A null manifest is the module being removed.
+  const history = changes(
+    epochs,
+    "workspace_manifests",
+    "manifest_id",
+    (epoch, row) => JSON.stringify([epoch.workspace(row["workspace_id"] as number), row["module"]]),
+    (epoch, row) => targetsOf(epoch, row["value"] as number | null),
+  );
+  let count = 0;
+  for (const [key, list] of history) {
+    const [workspace, module] = JSON.parse(key) as [string, string];
+    const workspaceId = workspaces.get(workspace)!;
+    const kept = versions({ targets: null as string | null }, { targets: list }, (v) => v.targets !== null);
+    if (kept.length === 0) continue;
+    sql.run(
+      "INSERT INTO manifests (workspace_id, module, created_at) VALUES (?, ?, ?)",
+      workspaceId,
+      module,
+      kept[0]!.at,
+    );
+    kept.forEach(({ at, by, value }, i) => {
+      sql.run(
+        `INSERT INTO manifest_versions (workspace_id, module, version, targets, created_at, created_by)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+        workspaceId,
+        module,
+        i + 1,
+        value.targets,
+        at,
+        by,
+      );
+    });
+    if (kept.at(-1)!.value.targets !== null) count++;
+  }
+  return count;
+}
+
+// A manifest's targets, as a worker registers them, which is how the engine
+// keeps them.
+function manifestTargets(epoch: Epoch, manifestId: number): Obj {
   const db = epoch.db;
   const columns = [
     "name",
@@ -209,33 +352,14 @@ export function migrateManifests(sql: NodeSql, epoch: Epoch, workspaces: Workspa
     `${db.column("workflows", ["concurrency_params"])} AS concurrency_params`,
     `${db.column("workflows", ["concurrency_namespace"])} AS concurrency_namespace`,
   ].join(", ");
-  // The latest per workspace and module; a null manifest is one that was removed.
-  const current = db.all<{ workspace_id: number; module: string; manifest_id: number | null; created_at: number }>(
-    `SELECT workspace_id, module, manifest_id, created_at FROM workspace_manifests wm
-     WHERE rowid = (SELECT rowid FROM workspace_manifests
-       WHERE workspace_id = wm.workspace_id AND module = wm.module
-       ORDER BY created_at DESC, rowid DESC LIMIT 1)`,
-  );
-  let count = 0;
-  for (const { workspace_id, module, manifest_id, created_at } of current) {
-    if (manifest_id === null) continue;
-    const targets: Obj = {};
-    for (const row of db.all<WorkflowRow>(
-      `SELECT ${columns} FROM workflows WHERE manifest_id = ? ORDER BY name`,
-      manifest_id,
-    )) {
-      targets[row.name] = workflowDefinition(epoch, row);
-    }
-    sql.run(
-      "INSERT INTO manifests (workspace_id, module, targets, created_at) VALUES (?, ?, ?, ?)",
-      workspaces.get(epoch.workspace(workspace_id))!,
-      module,
-      JSON.stringify(targets),
-      created_at,
-    );
-    count++;
+  const targets: Obj = {};
+  for (const row of db.all<WorkflowRow>(
+    `SELECT ${columns} FROM workflows WHERE manifest_id = ? ORDER BY name`,
+    manifestId,
+  )) {
+    targets[row.name] = workflowDefinition(epoch, row);
   }
-  return count;
+  return targets;
 }
 
 const camel = (name: string) => name.replace(/_([a-z])/g, (_, c: string) => c.toUpperCase());
@@ -259,76 +383,112 @@ function launcherOf(epoch: Epoch, id: number | null): Obj | null {
   return launcher;
 }
 
-export function migratePools(sql: NodeSql, epoch: Epoch, workspaces: Workspaces): string[] {
+// A pool's definition, as the API gives it, by the epoch's id for it.
+function poolDefinition(epoch: Epoch, id: number): Obj {
   const db = epoch.db;
   const optional = (name: string) => `${db.column("pool_definitions", [name])} AS ${name}`;
-  const current = db.all<{
-    workspace_id: number;
-    name: string;
-    pool_definition_id: number | null;
-    created_at: number;
-    created_by: number | null;
+  const row = db.get<{
+    launcher_id: number | null;
+    provides_tag_set_id: number | null;
+    accepts_tag_set_id: number | null;
+    idle_timeout_ms: number | null;
+    launch_policy: number | null;
+    max_workers: number | null;
+    max_executions: number | null;
+    max_duration_ms: number | null;
   }>(
-    `SELECT workspace_id, name, pool_definition_id, created_at, created_by FROM pools p
-     WHERE id = (SELECT id FROM pools WHERE workspace_id = p.workspace_id AND name = p.name
-       ORDER BY created_at DESC, id DESC LIMIT 1)`,
-  );
-  const migrated: string[] = [];
-  for (const pool of current) {
-    if (pool.pool_definition_id === null) continue;
-    const row = db.get<{
-      launcher_id: number | null;
-      provides_tag_set_id: number | null;
-      accepts_tag_set_id: number | null;
-      idle_timeout_ms: number | null;
-      launch_policy: number | null;
-      max_workers: number | null;
-      max_executions: number | null;
-      max_duration_ms: number | null;
-    }>(
-      `SELECT launcher_id, provides_tag_set_id, ${optional("accepts_tag_set_id")},
-         ${optional("idle_timeout_ms")}, ${optional("launch_policy")}, ${optional("max_workers")},
-         ${optional("max_executions")}, ${optional("max_duration_ms")}
-       FROM pool_definitions WHERE id = ?`,
-      pool.pool_definition_id,
-    )!;
-    const modules = db
-      .all<{ pattern: string }>(
-        "SELECT pattern FROM pool_definition_modules WHERE pool_definition_id = ? ORDER BY rowid",
-        pool.pool_definition_id,
-      )
-      .map((m) => m.pattern);
-    const definition: Obj = {
-      modules,
-      provides: epoch.tagSet(row.provides_tag_set_id),
-      accepts: epoch.tagSet(row.accepts_tag_set_id),
-    };
-    if (row.idle_timeout_ms !== null) definition["idleTimeoutMs"] = row.idle_timeout_ms;
-    if (row.launch_policy !== null) definition["launchPolicy"] = LAUNCH_POLICIES[row.launch_policy]!;
-    if (row.max_workers !== null) definition["maxWorkers"] = row.max_workers;
-    if (row.max_executions !== null) definition["maxExecutions"] = row.max_executions;
-    if (row.max_duration_ms !== null) definition["maxDurationMs"] = row.max_duration_ms;
-    definition["launcher"] = launcherOf(epoch, row.launcher_id);
-    const disabled = db.has("pool_states")
-      ? db.get<{ state: number }>(
-          `SELECT state FROM pool_states WHERE workspace_id = ? AND pool_name = ?
-           ORDER BY created_at DESC, rowid DESC LIMIT 1`,
-          pool.workspace_id,
-          pool.name,
-        )?.state === 1
-      : false;
-    const workspace = epoch.workspace(pool.workspace_id);
-    sql.run(
-      `INSERT INTO pools (workspace_id, name, definition, disabled, updated_at, updated_by)
-       VALUES (?, ?, ?, ?, ?, ?)`,
-      workspaces.get(workspace)!,
-      pool.name,
-      JSON.stringify(definition),
-      disabled ? 1 : 0,
-      pool.created_at,
-      principalJson(epoch.principal(pool.created_by)),
+    `SELECT launcher_id, provides_tag_set_id, ${optional("accepts_tag_set_id")},
+       ${optional("idle_timeout_ms")}, ${optional("launch_policy")}, ${optional("max_workers")},
+       ${optional("max_executions")}, ${optional("max_duration_ms")}
+     FROM pool_definitions WHERE id = ?`,
+    id,
+  )!;
+  const modules = db
+    .all<{ pattern: string }>(
+      "SELECT pattern FROM pool_definition_modules WHERE pool_definition_id = ? ORDER BY rowid",
+      id,
+    )
+    .map((m) => m.pattern);
+  const definition: Obj = {
+    modules,
+    provides: epoch.tagSet(row.provides_tag_set_id),
+    accepts: epoch.tagSet(row.accepts_tag_set_id),
+  };
+  if (row.idle_timeout_ms !== null) definition["idleTimeoutMs"] = row.idle_timeout_ms;
+  if (row.launch_policy !== null) definition["launchPolicy"] = LAUNCH_POLICIES[row.launch_policy]!;
+  if (row.max_workers !== null) definition["maxWorkers"] = row.max_workers;
+  if (row.max_executions !== null) definition["maxExecutions"] = row.max_executions;
+  if (row.max_duration_ms !== null) definition["maxDurationMs"] = row.max_duration_ms;
+  definition["launcher"] = launcherOf(epoch, row.launcher_id);
+  return definition;
+}
+
+// Each pool's definitions (a null one is it being deleted), and whether it was
+// disabled, which Elixir kept apart and which outlasted a deletion. The pools
+// there now are returned.
+//
+// 0.12.0's rotation didn't carry a deletion or a pool's states forward, so from
+// then on it ran a deleted pool, and a disabled one as enabled. What the active
+// epoch says is what it was running, so where the history ends otherwise, a
+// last version says that.
+export function migratePools(sql: NodeSql, epochs: Epoch[], workspaces: Workspaces): string[] {
+  const byPool = (workspaceColumn: string, nameColumn: string) => (epoch: Epoch, row: Obj) =>
+    JSON.stringify([epoch.workspace(row[workspaceColumn] as number), row[nameColumn]]);
+  const definitionsIn = (from: Epoch[]) =>
+    changes(from, "pools", "pool_definition_id", byPool("workspace_id", "name"), (epoch, row) =>
+      row["value"] === null ? null : JSON.stringify(poolDefinition(epoch, row["value"] as number)),
     );
-    migrated.push(`${workspace}/${pool.name}`);
+  const statesIn = (from: Epoch[]) =>
+    changes(from, "pool_states", "state", byPool("workspace_id", "pool_name"), (_, row) =>
+      row["value"] === 1 ? 1 : 0,
+    );
+  const definitions = definitionsIn(epochs);
+  const states = statesIn(epochs);
+  const active = epochs.slice(-1);
+  const activeDefinitions = definitionsIn(active);
+  const activeStates = statesIn(active);
+  const migrated: string[] = [];
+  for (const [key, list] of definitions) {
+    const [workspace, name] = JSON.parse(key) as [string, string];
+    const workspaceId = workspaces.get(workspace)!;
+    const kept = versions(
+      { definition: null as string | null, disabled: 0 },
+      { definition: list, disabled: states.get(key) },
+      (v) => v.definition !== null,
+    );
+    const running = activeDefinitions.get(key)?.at(-1);
+    if (running) {
+      const value = { definition: running.value, disabled: activeStates.get(key)?.at(-1)?.value ?? 0 };
+      const last = kept.at(-1);
+      if (
+        (last || value.definition !== null) &&
+        (last?.value.definition !== value.definition || last.value.disabled !== value.disabled)
+      ) {
+        kept.push({ at: Math.max(last?.at ?? 0, running.at), by: null, value });
+      }
+    }
+    if (kept.length === 0) continue;
+    sql.run(
+      "INSERT INTO pools (workspace_id, name, created_at) VALUES (?, ?, ?)",
+      workspaceId,
+      name,
+      kept[0]!.at,
+    );
+    kept.forEach(({ at, by, value }, i) => {
+      sql.run(
+        `INSERT INTO pool_versions (workspace_id, name, version, definition, disabled, created_at,
+           created_by)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        workspaceId,
+        name,
+        i + 1,
+        value.definition,
+        value.disabled,
+        at,
+        by,
+      );
+    });
+    if (kept.at(-1)!.value.definition !== null) migrated.push(`${workspace}/${name}`);
   }
   return migrated;
 }
@@ -347,13 +507,26 @@ const errorText = (value: string | null): string | null => {
 // Workers the Elixir server launched for pools, for the pool topic's history,
 // newest epoch first. None is the engine's to manage: one that was still active
 // is recorded as deactivated now, as `migrated`. Each keeps its last session,
-// for how many executions it ran, reusing one that's been brought over live.
+// for how many executions it ran, reusing one that's been brought over live,
+// and every change to its state, though not why: Elixir didn't say.
 export function migrateWorkers(
   sql: NodeSql,
   epochs: Epoch[],
   workspaces: Workspaces,
   now: number,
 ): { workers: number; active: number } {
+  const externals = new Map<Epoch, Map<number, string>>();
+  for (const epoch of epochs) {
+    const ids = epoch.db.all<{ id: number; external_id: string }>("SELECT id, external_id FROM workers");
+    externals.set(epoch, new Map(ids.map((w) => [w.id, w.external_id])));
+  }
+  const states = changes(
+    epochs,
+    "worker_states",
+    "state",
+    (epoch, row) => externals.get(epoch)!.get(row["worker_id"] as number)!,
+    (_, row) => (row["value"] === 2 ? 2 : 0),
+  );
   const seen = new Set<string>();
   let workers = 0;
   let active = 0;
@@ -373,7 +546,6 @@ export function migrateWorkers(
       deactivated_at: number | null;
       error: string | null;
       logs: string | null;
-      state: number | null;
       session_id: number | null;
       executions: number;
     }>(
@@ -381,8 +553,6 @@ export function migrateWorkers(
          CASE WHEN r.error IS NULL THEN r.created_at END AS started_at, r.error AS start_error,
          (SELECT MIN(created_at) FROM worker_stops WHERE worker_id = w.id) AS stopping_at,
          sr.error AS stop_error, d.created_at AS deactivated_at, d.error, wl.content AS logs,
-         (SELECT state FROM worker_states WHERE worker_id = w.id
-          ORDER BY created_at DESC, rowid DESC LIMIT 1) AS state,
          ws.session_id, COALESCE(we.executions, 0) AS executions
        FROM workers w
        JOIN pools p ON p.id = w.pool_id
@@ -403,7 +573,7 @@ export function migrateWorkers(
       seen.add(w.external_id);
       const live = w.deactivated_at === null;
       if (live) active++;
-      rows.push({ epoch, workspaces, now, live, ...w });
+      rows.push({ epoch, workspaces, now, live, states: states.get(w.external_id) ?? [], ...w });
     }
   }
   // Oldest first, as the engine would have made them.
@@ -433,7 +603,7 @@ function insertWorker(
     deactivated_at: number | null;
     error: string | null;
     logs: string | null;
-    state: number | null;
+    states: Change<number>[];
     session_id: number | null;
     executions: number;
   },
@@ -458,15 +628,14 @@ function insertWorker(
         session.created_at,
       )!.id;
   }
-  sql.run(
-    `INSERT INTO workers (external_id, workspace_id, pool, session_id, state, started_at,
+  const { id } = sql.get<{ id: number }>(
+    `INSERT INTO workers (external_id, workspace_id, pool, session_id, started_at,
        start_error, stopping_at, stop_error, deactivated_at, error, logs, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
     w.external_id,
     workspaceId,
     w.pool,
     sessionId,
-    w.state === 2 ? 2 : 0,
     w.started_at,
     errorText(w.start_error),
     w.stopping_at,
@@ -475,7 +644,19 @@ function insertWorker(
     w.live ? "migrated" : w.error,
     w.logs,
     w.created_at,
-  );
+  )!;
+  // A worker is active until it says otherwise.
+  versions({ state: 0 }, { state: w.states }, (v) => v.state !== 0).forEach(({ at, by, value }, i) => {
+    sql.run(
+      `INSERT INTO worker_states (worker_id, version, state, created_at, created_by)
+       VALUES (?, ?, ?, ?, ?)`,
+      id,
+      i + 1,
+      value.state,
+      at,
+      by,
+    );
+  });
 }
 
 interface TokenRow {
@@ -556,17 +737,23 @@ export function migrateSecrets(sql: NodeSql, admin: string | null): number {
       updated_by_type: string | null;
       updated_by_external_id: string | null;
     }>("SELECT * FROM secrets ORDER BY id");
+    // Elixir kept only the latest, which is the one version there is to bring.
     for (const row of rows) {
       sql.run(
-        `INSERT INTO secrets (name, scope, version, nonce, ciphertext, created_at, updated_at,
-           updated_by)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        "INSERT INTO secrets (name, scope, created_at) VALUES (?, ?, ?)",
+        row.name,
+        row.workspaces,
+        row.created_at,
+      );
+      sql.run(
+        `INSERT INTO secret_versions (name, scope, version, nonce, ciphertext, created_at,
+           created_by)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
         row.name,
         row.workspaces,
         row.version,
         row.nonce,
         row.ciphertext,
-        row.created_at,
         row.updated_at,
         row.updated_by_type && row.updated_by_external_id
           ? JSON.stringify({ type: row.updated_by_type, externalId: row.updated_by_external_id })

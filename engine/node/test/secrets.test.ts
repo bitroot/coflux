@@ -83,8 +83,8 @@ test("a secret's ciphertext is bound to its row and its project", () => {
   set(s, "*", "a", "value-a");
   set(s, "*", "b", "value-b");
   s.sql.run(
-    `UPDATE secrets SET (nonce, ciphertext) =
-       (SELECT nonce, ciphertext FROM secrets WHERE name = 'a')
+    `UPDATE secret_versions SET (nonce, ciphertext) =
+       (SELECT nonce, ciphertext FROM secret_versions WHERE name = 'a')
      WHERE name = 'b'`,
   );
   assert.equal(resolve(s, "x", "a"), "value-a");

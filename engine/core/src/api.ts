@@ -31,6 +31,7 @@ import { IDEMPOTENCY_WINDOW_MS, startForced } from "./cold.ts";
 import { changeWorker, openSession } from "./fleet.ts";
 import { closeInput, inputValue, readInput, respondInput } from "./inputs.ts";
 import { cancel, executionKey, rerun } from "./lifecycle.ts";
+import { saveManifest } from "./manifests.ts";
 import {
   type PoolError,
   createPool,
@@ -55,10 +56,12 @@ import { normaliseRetries } from "./worker.ts";
 import {
   archiveWorkspace,
   createWorkspace,
+  liveWorkspace,
   liveWorkspaceId as workspaceId,
   pauseWorkspace,
   resumeWorkspace,
   updateWorkspace,
+  workspaceName,
 } from "./workspaces.ts";
 
 export interface HttpRequest {
@@ -97,19 +100,11 @@ const badRequest = (details: unknown) => failure(400, "bad_request", details);
 function registerManifests(state: State, body: Body): HttpResponse {
   const workspace = workspaceId(state, body["workspaceId"]);
   if (workspace === undefined) return failure(404, "not_found");
+  let changed = false;
   for (const [module, targets] of Object.entries(body["manifests"] as Body)) {
-    state.sql.run(
-      `INSERT INTO manifests (workspace_id, module, targets, created_at)
-       VALUES (?, ?, ?, ?)
-       ON CONFLICT (workspace_id, module) DO UPDATE
-       SET targets = excluded.targets, created_at = excluded.created_at`,
-      workspace,
-      module,
-      JSON.stringify(targets),
-      state.now(),
-    );
+    if (saveManifest(state, workspace, module, JSON.stringify(targets))) changed = true;
   }
-  touchManifests(state, body["workspaceId"] as string);
+  if (changed) touchManifests(state, body["workspaceId"] as string);
   return { status: 204 };
 }
 
@@ -122,12 +117,9 @@ function touchManifests(state: State, workspace: string): void {
 function archiveModule(state: State, body: Body): HttpResponse {
   const workspace = workspaceId(state, body["workspaceId"]);
   if (workspace === undefined) return failure(404, "not_found");
-  state.sql.run(
-    "DELETE FROM manifests WHERE workspace_id = ? AND module = ?",
-    workspace,
-    body["moduleName"] as string,
-  );
-  touchManifests(state, body["workspaceId"] as string);
+  if (saveManifest(state, workspace, body["moduleName"] as string, null)) {
+    touchManifests(state, body["workspaceId"] as string);
+  }
   return { status: 204 };
 }
 
@@ -375,15 +367,16 @@ function cancelExecution(state: State, body: Body, access: Access): HttpResponse
   const key = workspace === undefined ? undefined : executionKey(state, id);
   const owner =
     key &&
-    state.sql.get<{ id: number; name: string }>(
-      `SELECT w.id, w.name FROM executions e JOIN workspaces w ON w.id = e.workspace_id
-       WHERE e.run_id = ? AND e.step = ? AND e.attempt = ?`,
+    state.sql.get<{ workspace_id: number }>(
+      "SELECT workspace_id FROM executions WHERE run_id = ? AND step = ? AND attempt = ?",
       key.runId,
       key.step,
       key.attempt,
-    );
-  if (!owner || !state.chain(workspace!).includes(owner.id)) return failure(404, "not_found");
-  if (!coversAny(access.workspaces, owner.name)) return failure(403, "forbidden");
+    )?.workspace_id;
+  if (owner === undefined || !state.chain(workspace!).includes(owner)) {
+    return failure(404, "not_found");
+  }
+  if (!coversAny(access.workspaces, workspaceName(state, owner)!)) return failure(403, "forbidden");
   cancel(state, id, workspace);
   return json(200, {});
 }
@@ -447,12 +440,7 @@ function workspaceFor(
   state: State,
   body: Body,
 ): { id: number; name: string } | undefined {
-  const id = body["workspaceId"];
-  if (typeof id !== "string") return undefined;
-  return state.sql.get<{ id: number; name: string }>(
-    "SELECT id, name FROM workspaces WHERE external_id = ? AND state != 2",
-    id,
-  );
+  return liveWorkspace(state, body["workspaceId"]);
 }
 
 function poolOperation(state: State, name: string, body: Body, ifMatch: string | null) {
@@ -648,11 +636,8 @@ export function operation(
   }
   if (INPUTS.has(name)) {
     const input = readInput(state, inputIdOf(body) ?? "");
-    const workspace = input && state.sql.get<{ name: string }>(
-      "SELECT name FROM workspaces WHERE id = ?",
-      input.workspaceId,
-    );
-    if (workspace && !covered(workspace.name)) return failure(403, "forbidden");
+    const workspace = input && workspaceName(state, input.workspaceId);
+    if (workspace && !covered(workspace)) return failure(403, "forbidden");
   }
   if (POOLS.has(name)) return poolOperation(state, name, body, ifMatch);
   switch (name) {

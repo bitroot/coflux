@@ -53,6 +53,7 @@ export const WORKSPACE_ARCHIVED = 2;
 export interface Workspace {
   id: number;
   externalId: string;
+  name: string;
   baseId: number | null;
   state: number;
 }

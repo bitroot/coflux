@@ -1539,7 +1539,10 @@ test("a secret is stored as AES-GCM under a key derived from the engine's secret
     version: number;
     nonce: Uint8Array;
     ciphertext: Uint8Array;
-  }>("SELECT scope, version, nonce, ciphertext FROM secrets ORDER BY scope");
+  }>(
+    `SELECT scope, version, nonce, ciphertext FROM secret_versions
+     WHERE ciphertext IS NOT NULL ORDER BY scope`,
+  );
   const key = Buffer.from(hkdfSync("sha256", "engine-secret", "coflux-secrets", "aes-256-gcm", 32));
   const plain = rows.map((row) => {
     const sealed = Buffer.from(row.ciphertext);
@@ -2253,7 +2256,7 @@ test("a pool's engine host is what its workers connect to, and is accepted by it
 test("a pool stored with the old engine host names reads with the new ones", () => {
   const { harness, workspace } = fleet();
   harness.sql.run(
-    "UPDATE pools SET definition = ?",
+    "UPDATE pool_versions SET definition = ?",
     JSON.stringify({
       modules: ["test"],
       launcher: { type: "process", directory: "/tmp", serverHost: "stored:7777", serverSecure: false },
@@ -2391,6 +2394,38 @@ test("a worker takes no more than its pool allows, though memory is lost in betw
   assert.deepEqual(harness.executes("w"), [first, second], "spent");
   harness.finish("w", second);
   assert.equal(sentTo(harness, "w", "stop").length, 1, "let go once done, whatever its idle timeout");
+});
+
+test("each change to a worker's state is kept, with why it was made", () => {
+  const { harness, workspace } = fleet({ maxExecutions: 1, idleTimeoutMs: 60_000 });
+  const first = harness.submit(workspace).executionId as string;
+  const [launch] = calls(harness, "launch");
+  harness.engine.launched(launch.worker, { ok: true, data: {} });
+  connectLaunched(harness, "w", workspace, launch);
+  const { externalId } = harness.sql.get<{ externalId: string }>(
+    "SELECT external_id AS externalId FROM workers",
+  )!;
+  const change = (name: string) =>
+    harness.post(name, { workspaceId: workspace, workerId: externalId });
+  change("stop_worker");
+  change("stop_worker");
+  change("resume_worker");
+  harness.restart();
+  assert.equal(poolWorkers(harness, workspace)[0].state, "active");
+  harness.finish("w", first);
+  assert.equal(poolWorkers(harness, workspace)[0].state, "draining");
+  assert.deepEqual(
+    harness.sql
+      .all<{ version: number; state: number; reason: string }>(
+        "SELECT version, state, reason FROM worker_states",
+      )
+      .map((row) => [row.version, row.state, row.reason]),
+    [
+      [1, 2, "requested"],
+      [2, 0, "requested"],
+      [3, 2, "spent"],
+    ],
+  );
 });
 
 test("work sent to a worker that will be ended is capped to finish before then", () => {
@@ -2713,7 +2748,7 @@ test("a manifest is checked before it's kept, and a topic that fails doesn't fai
   harness.worker("a", workspace);
   const modules = harness.subscribe("t", 1, `workspaces/${workspace}/modules`);
   assert.ok(modules().test);
-  harness.sql.run("UPDATE manifests SET targets = 'null'");
+  harness.sql.run("UPDATE manifest_versions SET targets = 'null'");
   const { executionId } = harness.submit(workspace);
   assert.ok(executionId);
   assert.deepEqual(harness.executes("a"), [executionId]);

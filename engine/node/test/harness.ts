@@ -20,7 +20,6 @@ export const CONFIG = {
 };
 
 export class Harness {
-  readonly sql = new NodeSql(":memory:");
   readonly sockets = new Map<string, unknown>();
   readonly sent: { conn: string; frame: any }[] = [];
   readonly closes: { conn: string; reason: string }[] = [];
@@ -38,9 +37,11 @@ export class Harness {
   // Launches, polls and stops, left for the test to answer.
   launcherCalls: Extract<Effect, { type: "launch" | "poll" | "stop" }>[] = [];
 
+  // On a database of its own, unless it's given one to start on.
   constructor(
     private readonly requireAuth = false,
     private readonly extra: Partial<EngineConfig> = {},
+    readonly sql = new NodeSql(":memory:"),
   ) {
     this.engine = this.start();
   }

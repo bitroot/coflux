@@ -86,8 +86,8 @@ export function migrateProject(dir: string, options: MigrationOptions): Migratio
       const workspaces = migrateWorkspaces(sql, epochs);
       return {
         workspaces: workspaces.size,
-        manifests: migrateManifests(sql, active, workspaces),
-        pools: migratePools(sql, active, workspaces),
+        manifests: migrateManifests(sql, epochs, workspaces),
+        pools: migratePools(sql, epochs, workspaces),
         tokens: migrateTokens(sql, active, old.admin),
         secrets: migrateSecrets(sql, old.admin),
         catalog: migrateCatalog(sql, active, workspaces),

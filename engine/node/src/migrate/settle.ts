@@ -133,7 +133,11 @@ function chain(sql: NodeSql, id: number): number[] {
   const ids: number[] = [];
   for (let at: number | null = id; at !== null && !ids.includes(at); ) {
     ids.push(at);
-    at = sql.get<{ base_id: number | null }>("SELECT base_id FROM workspaces WHERE id = ?", at)?.base_id ?? null;
+    at =
+      sql.get<{ base_id: number | null }>(
+        "SELECT base_id FROM workspace_versions WHERE workspace_id = ? ORDER BY version DESC LIMIT 1",
+        at,
+      )?.base_id ?? null;
   }
   return ids;
 }

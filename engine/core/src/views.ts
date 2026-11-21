@@ -8,6 +8,7 @@ import { sessionWorker } from "./fleet.ts";
 import { inputValue, isInputId, readInput, workspaceInputs } from "./inputs.ts";
 import { finalResult } from "./lifecycle.ts";
 import { gatesFor } from "./limits.ts";
+import { manifest, manifests } from "./manifests.ts";
 import { executionSource, groupSource, runSource, stepsSource } from "./runtopics.ts";
 import { poolTopic, poolsTopic } from "./pools.ts";
 import { secretsTopic } from "./secrets.ts";
@@ -20,18 +21,26 @@ import type { Json, TopicSource } from "./topics.ts";
 import { executionsTopic } from "./usage.ts";
 import type { Stored } from "./values.ts";
 import { normaliseRetries } from "./worker.ts";
-import { runWorkspace } from "./workspaces.ts";
+import {
+  liveWorkspace,
+  liveWorkspaceId,
+  runWorkspace,
+  WORKSPACES,
+  type WorkspaceRow,
+  workspaceName,
+} from "./workspaces.ts";
 
 // Whether a grant reaches a workspace, by its external id. One that doesn't exist
 // is left for the topic to say so.
 function reaches(state: State, scopes: string[], workspaceId: number | string | undefined) {
   if (scopes.includes("*") || workspaceId === undefined) return true;
-  const column = typeof workspaceId === "number" ? "id" : "external_id";
-  const row = state.sql.get<{ name: string }>(
-    `SELECT name FROM workspaces WHERE ${column} = ?`,
-    workspaceId,
-  );
-  return !row || coversAny(scopes, row.name);
+  const id =
+    typeof workspaceId === "number"
+      ? workspaceId
+      : state.sql.get<{ id: number }>("SELECT id FROM workspaces WHERE external_id = ?", workspaceId)
+          ?.id;
+  const name = id === undefined ? undefined : workspaceName(state, id);
+  return name === undefined || coversAny(scopes, name);
 }
 
 export function route(
@@ -125,7 +134,7 @@ function runVisible(
   workspace: string,
   run: string,
 ): true | null | "forbidden" {
-  const from = liveWorkspace(state, workspace);
+  const from = liveWorkspaceId(state, workspace);
   const owner = runWorkspace(state, run);
   if (from === undefined || !owner || !state.chain(from).includes(owner.id)) return null;
   return coversAny(scopes, owner.name) ? true : "forbidden";
@@ -134,10 +143,7 @@ function runVisible(
 // Every unfinished execution in the workspace, and what's holding back any that
 // are waiting. Follows active work, not history.
 function queueValue(state: State, workspace: string): Json | undefined {
-  const ws = state.sql.get<{ id: number }>(
-    "SELECT id FROM workspaces WHERE external_id = ? AND state != 2",
-    workspace,
-  );
+  const ws = liveWorkspace(state, workspace);
   if (!ws) return undefined;
   const value: { [id: string]: Json } = {};
   for (const row of state.sql.all<{
@@ -216,18 +222,10 @@ function assetValue(state: State, id: string): Json | undefined {
 }
 
 function manifestsValue(state: State, workspace: string): Json | undefined {
-  const known = state.sql.get(
-    "SELECT 1 AS found FROM workspaces WHERE external_id = ? AND state != 2",
-    workspace,
-  );
-  if (!known) return undefined;
+  const id = liveWorkspaceId(state, workspace);
+  if (id === undefined) return undefined;
   const value: { [module: string]: Json } = {};
-  for (const { module, targets } of state.sql.all<{ module: string; targets: string }>(
-    `SELECT m.module, m.targets FROM manifests m
-     JOIN workspaces w ON w.id = m.workspace_id
-     WHERE w.external_id = ?`,
-    workspace,
-  )) {
+  for (const { module, targets } of manifests(state, id)) {
     const workflows: { [name: string]: Json } = {};
     for (const [name, definition] of Object.entries(JSON.parse(targets) as Stored)) {
       const d = definition as Stored;
@@ -252,41 +250,27 @@ function manifestsValue(state: State, workspace: string): Json | undefined {
 }
 
 // Archived workspaces are listed too, as Studio names the workspace an old run
-// or catalog version came from. They're shown by the name they had: archiving
-// suffixes it (see `archiveWorkspace`), and `#` can't be in a name otherwise.
+// or catalog version came from.
 function workspacesValue(state: State, scopes: string[]): { [key: string]: Json } {
+  const rows = state.sql.all<WorkspaceRow>(WORKSPACES);
+  const externals = new Map(rows.map((row) => [row.id, row.external_id]));
   const value: { [key: string]: Json } = {};
   const STATES = ["active", "paused", "archived"];
-  for (const row of state.sql.all<{
-    external_id: string;
-    name: string;
-    base: string | null;
-    state: number;
-  }>(
-    `SELECT w.external_id, w.name, b.external_id AS base, w.state
-     FROM workspaces w LEFT JOIN workspaces b ON b.id = w.base_id`,
-  )) {
-    const name = row.name.split("#")[0]!;
-    if (!coversAny(scopes, name)) continue;
+  for (const row of rows) {
+    if (!coversAny(scopes, row.name)) continue;
     value[row.external_id] = {
-      name,
-      baseId: row.base,
+      name: row.name,
+      baseId: row.base_id === null ? null : externals.get(row.base_id)!,
       state: STATES[row.state]!,
     };
   }
   return value;
 }
 
-const liveWorkspace = (state: State, externalId: string) =>
-  state.sql.get<{ id: number }>(
-    "SELECT id FROM workspaces WHERE external_id = ? AND state != 2",
-    externalId,
-  )?.id;
-
 // From memory, as that's where whether a session is connected and what it's
 // running are known.
 function sessionsValue(state: State, workspace: string): Json | undefined {
-  const id = liveWorkspace(state, workspace);
+  const id = liveWorkspaceId(state, workspace);
   if (id === undefined) return undefined;
   const value: { [id: string]: Json } = {};
   for (const session of state.sessions.values()) {
@@ -343,14 +327,11 @@ function activeRuns(
 }
 
 function modulesValue(state: State, workspace: string): Json | undefined {
-  const id = liveWorkspace(state, workspace);
+  const id = liveWorkspaceId(state, workspace);
   if (id === undefined) return undefined;
   const active = activeRuns(state, id);
   const value: { [module: string]: Json } = {};
-  for (const { module, targets } of state.sql.all<{ module: string; targets: string }>(
-    "SELECT module, targets FROM manifests WHERE workspace_id = ?",
-    id,
-  )) {
+  for (const { module, targets } of manifests(state, id)) {
     const workflows: { [name: string]: Json } = {};
     for (const name of Object.keys(JSON.parse(targets) as Stored)) {
       workflows[name] = {
@@ -399,14 +380,10 @@ function workflowConfiguration(definition: Stored): Json {
 
 // Whether a workflow is registered or has run, without which it isn't found.
 function workflowKnown(state: State, workspace: string, module: string, target: string): boolean {
-  const id = liveWorkspace(state, workspace);
+  const id = liveWorkspaceId(state, workspace);
   if (id === undefined) return false;
-  const row = state.sql.get<{ targets: string }>(
-    "SELECT targets FROM manifests WHERE workspace_id = ? AND module = ?",
-    id,
-    module,
-  );
-  if (row && Object.hasOwn(JSON.parse(row.targets) as object, target)) return true;
+  const targets = manifest(state, id, module);
+  if (targets && Object.hasOwn(JSON.parse(targets) as object, target)) return true;
   return !!state.sql.get(
     "SELECT 1 AS found FROM runs WHERE workspace_id = ? AND module = ? AND target = ? LIMIT 1",
     id,
@@ -425,14 +402,10 @@ function workflowValue(
   module: string,
   target: string,
 ): Json | undefined {
-  const id = liveWorkspace(state, workspace);
+  const id = liveWorkspaceId(state, workspace);
   if (id === undefined) return undefined;
-  const row = state.sql.get<{ targets: string }>(
-    "SELECT targets FROM manifests WHERE workspace_id = ? AND module = ?",
-    id,
-    module,
-  );
-  const definition = row && (JSON.parse(row.targets) as { [name: string]: Stored })[target];
+  const targets = manifest(state, id, module);
+  const definition = targets && (JSON.parse(targets) as { [name: string]: Stored })[target];
   const recent = state.sql.all<{
     external_id: string;
     options: string;

@@ -1,8 +1,11 @@
 // Workspaces: their hierarchy and state. Held in memory as well as in SQL, since
 // scheduling asks about them on nearly every operation, and there are few of them.
+// In SQL each change is a version (see the schema): the live ones are loaded
+// from their latest, and an archived one is only read when it's asked about.
 
+import { principalJson } from "./auth.ts";
 import { admit, cancel } from "./lifecycle.ts";
-import type { Session, State } from "./state.ts";
+import type { Session, State, Workspace } from "./state.ts";
 import { WORKSPACE_ACTIVE, WORKSPACE_ARCHIVED, WORKSPACE_PAUSED } from "./state.ts";
 import type { Json } from "./topics.ts";
 
@@ -10,17 +13,30 @@ const NAME = /^[a-z0-9_-]+(\/[a-z0-9_-]+)*$/i;
 
 type Errors = { [key: string]: string };
 
+// Every workspace as its latest version has it, archived ones included. A
+// cross join, as that fixes the order, so that it walks the workspaces and
+// seeks each one's latest, rather than scanning every version.
+export const WORKSPACES = `
+  SELECT w.id, w.external_id, v.name, v.base_id, v.state FROM workspaces w
+  CROSS JOIN workspace_versions v ON v.workspace_id = w.id
+    AND v.version = (SELECT MAX(version) FROM workspace_versions WHERE workspace_id = w.id)`;
+
+export interface WorkspaceRow {
+  id: number;
+  external_id: string;
+  name: string;
+  base_id: number | null;
+  state: number;
+}
+
 export function loadWorkspaces(state: State): void {
   state.workspaces.clear();
-  for (const row of state.sql.all<{
-    id: number;
-    external_id: string;
-    base_id: number | null;
-    state: number;
-  }>("SELECT id, external_id, base_id, state FROM workspaces WHERE state != ?", WORKSPACE_ARCHIVED)) {
+  for (const row of state.sql.all<WorkspaceRow>(WORKSPACES)) {
+    if (row.state === WORKSPACE_ARCHIVED) continue;
     state.workspaces.set(row.id, {
       id: row.id,
       externalId: row.external_id,
+      name: row.name,
       baseId: row.base_id,
       state: row.state,
     });
@@ -28,13 +44,26 @@ export function loadWorkspaces(state: State): void {
 }
 
 // Archived workspaces don't exist as far as anything asking by id is concerned.
-export function liveWorkspaceId(state: State, external: Json | undefined): number | undefined {
+export function liveWorkspace(state: State, external: Json | undefined): Workspace | undefined {
   if (typeof external !== "string") return undefined;
-  return state.sql.get<{ id: number }>(
-    "SELECT id FROM workspaces WHERE external_id = ? AND state != ?",
-    external,
-    WORKSPACE_ARCHIVED,
-  )?.id;
+  for (const workspace of state.workspaces.values()) {
+    if (workspace.externalId === external) return workspace;
+  }
+  return undefined;
+}
+
+export const liveWorkspaceId = (state: State, external: Json | undefined) =>
+  liveWorkspace(state, external)?.id;
+
+// A workspace's name, archived or not.
+export function workspaceName(state: State, id: number): string | undefined {
+  return (
+    state.workspaces.get(id)?.name ??
+    state.sql.get<{ name: string }>(
+      "SELECT name FROM workspace_versions WHERE workspace_id = ? ORDER BY version DESC LIMIT 1",
+      id,
+    )?.name
+  );
 }
 
 // The workspace a run was started in, which is what it belongs to.
@@ -42,19 +71,38 @@ export function runWorkspace(
   state: State,
   run: string,
 ): { id: number; name: string } | undefined {
-  return state.sql.get<{ id: number; name: string }>(
-    `SELECT w.id, w.name FROM runs r JOIN workspaces w ON w.id = r.workspace_id
-     WHERE r.external_id = ?`,
+  const row = state.sql.get<{ workspace_id: number }>(
+    "SELECT workspace_id FROM runs WHERE external_id = ?",
     run,
   );
+  const name = row && workspaceName(state, row.workspace_id);
+  return name === undefined ? undefined : { id: row!.workspace_id, name };
 }
 
 function checkName(state: State, name: Json | undefined, errors: Errors): void {
   if (typeof name !== "string" || !NAME.test(name)) {
     errors["name"] = "invalid";
-  } else if (state.sql.get("SELECT 1 AS found FROM workspaces WHERE name = ?", name)) {
+  } else if ([...state.workspaces.values()].some((w) => w.name === name)) {
     errors["name"] = "exists";
   }
+}
+
+// Appends what the workspace now is, from memory, which the caller has changed.
+function saveWorkspace(state: State, workspace: Workspace): void {
+  state.sql.run(
+    `INSERT INTO workspace_versions
+       (workspace_id, version, name, base_id, state, created_at, created_by)
+     VALUES (?, (SELECT COALESCE(MAX(version), 0) + 1 FROM workspace_versions
+       WHERE workspace_id = ?), ?, ?, ?, ?, ?)`,
+    workspace.id,
+    workspace.id,
+    workspace.name,
+    workspace.baseId,
+    workspace.state,
+    state.now(),
+    principalJson(state.actor),
+  );
+  state.topics.touch("workspaces");
 }
 
 export function createWorkspace(
@@ -69,21 +117,22 @@ export function createWorkspace(
   if (Object.keys(errors).length > 0) return { errors };
 
   const externalId = state.generateId("W", "workspaces", 3);
+  // The name column holds nothing of use: see the schema.
   const { id } = state.sql.get<{ id: number }>(
-    `INSERT INTO workspaces (external_id, name, base_id, created_at)
-     VALUES (?, ?, ?, ?) RETURNING id`,
+    "INSERT INTO workspaces (external_id, name, created_at) VALUES (?, ?, ?) RETURNING id",
     externalId,
-    name as string,
-    baseId ?? null,
+    `#${externalId}`,
     state.now(),
   )!;
-  state.workspaces.set(id, {
+  const workspace: Workspace = {
     id,
     externalId,
+    name: name as string,
     baseId: baseId ?? null,
     state: WORKSPACE_ACTIVE,
-  });
-  state.topics.touch("workspaces");
+  };
+  state.workspaces.set(id, workspace);
+  saveWorkspace(state, workspace);
   return { id: externalId };
 }
 
@@ -95,13 +144,7 @@ export function updateWorkspace(
 ): Errors | null {
   const workspace = state.workspaces.get(id)!;
   const errors: Errors = {};
-  if (name !== undefined) {
-    const current = state.sql.get<{ name: string }>(
-      "SELECT name FROM workspaces WHERE id = ?",
-      id,
-    )!;
-    if (name !== current.name) checkName(state, name, errors);
-  }
+  if (name !== undefined && name !== workspace.name) checkName(state, name, errors);
   let baseId = workspace.baseId;
   if (base !== undefined) {
     const found = base === null ? null : liveWorkspaceId(state, base);
@@ -114,21 +157,19 @@ export function updateWorkspace(
   }
   if (Object.keys(errors).length > 0) return errors;
 
-  state.sql.run(
-    "UPDATE workspaces SET name = COALESCE(?, name), base_id = ? WHERE id = ?",
-    (name as string | undefined) ?? null,
-    baseId,
-    id,
-  );
+  const renamed = (name as string | undefined) ?? workspace.name;
+  if (renamed === workspace.name && baseId === workspace.baseId) return null;
+  workspace.name = renamed;
   workspace.baseId = baseId;
-  state.topics.touch("workspaces");
+  saveWorkspace(state, workspace);
   return null;
 }
 
 function setWorkspaceState(state: State, id: number, value: number): void {
-  state.sql.run("UPDATE workspaces SET state = ? WHERE id = ?", value, id);
-  state.workspaces.get(id)!.state = value;
-  state.topics.touch("workspaces");
+  const workspace = state.workspaces.get(id)!;
+  if (workspace.state === value) return;
+  workspace.state = value;
+  saveWorkspace(state, workspace);
 }
 
 export function pauseWorkspace(state: State, id: number): void {
@@ -156,12 +197,12 @@ function dropSession(state: State, session: Session, now: number): void {
 }
 
 // Ends everything in the workspace. Its name goes back to being available, as
-// names belong to live workspaces.
+// names belong to live workspaces, though it keeps it.
 export function archiveWorkspace(state: State, id: number): boolean {
   for (const workspace of state.workspaces.values()) {
     if (workspace.baseId === id) return false;
   }
-  const { externalId } = state.workspaces.get(id)!;
+  const workspace = state.workspaces.get(id)!;
   const now = state.now();
   for (const session of [...state.sessions.values()]) {
     if (session.workspaceId === id) dropSession(state, session, now);
@@ -173,13 +214,9 @@ export function archiveWorkspace(state: State, id: number): boolean {
     id,
   );
   for (const { run, step, attempt } of active) cancel(state, `${run}:${step}:${attempt}`);
-  state.sql.run(
-    "UPDATE workspaces SET state = ?, name = name || '#' || external_id WHERE id = ?",
-    WORKSPACE_ARCHIVED,
-    id,
-  );
+  workspace.state = WORKSPACE_ARCHIVED;
+  saveWorkspace(state, workspace);
   state.workspaces.delete(id);
-  state.topics.touch("workspaces");
-  state.topics.touch(`workspaces/${externalId}/manifests`);
+  state.topics.touch(`workspaces/${workspace.externalId}/manifests`);
   return true;
 }

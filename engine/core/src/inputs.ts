@@ -7,6 +7,7 @@ import { checkSchema, validate, validatePartial } from "./jsonschema.ts";
 import { type Key, executionKey, recordDependency, resolved } from "./lifecycle.ts";
 import { type InputRow as Row, type RunRows, runRows } from "./runrows.ts";
 import type { State, Tags } from "./state.ts";
+import { liveWorkspaceId } from "./workspaces.ts";
 import type { Json } from "./topics.ts";
 import { type Stored, parseExecutionId } from "./values.ts";
 
@@ -364,11 +365,8 @@ export function inputValue(state: State, id: string, withActive: boolean): Json 
 // The workspace's unanswered inputs that something unfinished is waiting on.
 // Found from the unfinished executions, so it follows active work, not history.
 export function workspaceInputs(state: State, workspace: string): Json | undefined {
-  const row = state.sql.get<{ id: number }>(
-    "SELECT id FROM workspaces WHERE external_id = ? AND state != 2",
-    workspace,
-  );
-  if (!row) return undefined;
+  const id = liveWorkspaceId(state, workspace);
+  if (id === undefined) return undefined;
   const value: { [id: string]: Json } = {};
   for (const { dependency } of state.sql.all<{ dependency: string }>(
     `SELECT DISTINCT d.dependency FROM executions e
@@ -377,7 +375,7 @@ export function workspaceInputs(state: State, workspace: string): Json | undefin
      WHERE e.completed_at IS NULL AND json_extract(d.detail, '$.type') = 'input'`,
   )) {
     const input = findInput(state, dependency);
-    if (!input || input.response || input.workspaceId !== row.id) continue;
+    if (!input || input.response || input.workspaceId !== id) continue;
     value[input.id] = {
       runId: input.run,
       createdAt: input.createdAt,

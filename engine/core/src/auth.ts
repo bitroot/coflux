@@ -12,6 +12,7 @@
 import { ed25519Verify, equalBytes, hmacSha256 } from "./crypto.ts";
 import { base64UrlBytes, decodeBase64Url, sha256, toHex, utf8 } from "./hash.ts";
 import type { State } from "./state.ts";
+import { workspaceName } from "./workspaces.ts";
 import type { Json } from "./topics.ts";
 
 export interface Principal {
@@ -131,11 +132,8 @@ function sessionAccess(state: State, token: string): Access | null {
   const id = state.sessionIds.get(externalId ?? "");
   const session = id === undefined ? undefined : state.sessions.get(id);
   if (!session || !secret || sha256(secret) !== session.secretHash) return null;
-  const row = state.sql.get<{ name: string }>(
-    "SELECT name FROM workspaces WHERE id = ?",
-    session.workspaceId,
-  );
-  return row ? { type: "session", workspaces: [row.name], principal: null } : null;
+  const name = workspaceName(state, session.workspaceId);
+  return name === undefined ? null : { type: "session", workspaces: [name], principal: null };
 }
 
 // Studio's JWTs

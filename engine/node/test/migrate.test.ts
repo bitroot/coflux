@@ -11,7 +11,7 @@
 
 import assert from "node:assert/strict";
 import { createDecipheriv, createHash, createHmac, hkdfSync } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync } from "node:fs";
 import { request } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -293,7 +293,7 @@ test("main's shape: a pool, its workers and a secret", () => {
   assert.equal(report.workers, 3);
   const engine = join(dir, "engine.sqlite");
 
-  const [pool] = query<{ name: string; definition: string }>(engine, "SELECT name, definition FROM pools");
+  const [pool] = query<{ name: string; definition: string }>(engine, "SELECT name, definition FROM pool_versions");
   assert.equal(pool!.name, "lambda-pool");
   const { launcher } = JSON.parse(pool!.definition);
   assert.equal(launcher.type, "lambda");
@@ -310,7 +310,7 @@ test("main's shape: a pool, its workers and a secret", () => {
   // version, so it decrypts as it is.
   const [secret] = query<{ name: string; scope: string; version: number; nonce: Uint8Array; ciphertext: Uint8Array }>(
     engine,
-    "SELECT * FROM secrets",
+    "SELECT * FROM secret_versions",
   );
   const key = Buffer.from(hkdfSync("sha256", SECRET, "coflux-secrets", "aes-256-gcm", 32));
   const sealed = Buffer.from(secret!.ciphertext);
@@ -318,6 +318,101 @@ test("main's shape: a pool, its workers and a secret", () => {
   decipher.setAAD(Buffer.from(["coflux", "secret", id, secret!.scope, secret!.name, secret!.version].join("\n")));
   decipher.setAuthTag(sealed.subarray(-16));
   assert.ok(Buffer.concat([decipher.update(sealed.subarray(0, -16)), decipher.final()]).length > 0);
+});
+
+test("main's shape: configuration's history, from each epoch, each change once", () => {
+  const dir = mainProject("test-0ca263be9936");
+  const active = join(dir, "orchestration.sqlite");
+  const T = 1795277794916;
+  edit(
+    active,
+    `INSERT INTO principals (id, user_external_id) VALUES (1, 'U1');
+     INSERT INTO workspace_names VALUES (1, 'staging', ${T + 100}, 1);
+     INSERT INTO workspace_states VALUES (1, 1, ${T + 200}, 1);
+     INSERT INTO workspace_states VALUES (1, 0, ${T + 300}, NULL);
+     INSERT INTO workspace_manifests VALUES (1, 'test', NULL, ${T + 400}, 1);
+     INSERT INTO workspace_manifests VALUES (1, 'test', 1, ${T + 500}, 1);
+     INSERT INTO workspace_manifests VALUES (1, 'test', 1, ${T + 600}, 1);
+     INSERT INTO pool_states VALUES ('lambda-pool', 1, 1, ${T + 700}, 1);
+     INSERT INTO pools VALUES (2, 'PTN2', 1, 'lambda-pool', NULL, ${T + 800}, 1);
+     INSERT INTO pools VALUES (3, 'PTN3', 1, 'lambda-pool', 1, ${T + 900}, 1);`,
+  );
+  // Rotated, as main rotates: the active epoch has the latest of each, but for
+  // pools and their states, which it has all of.
+  mkdirSync(join(dir, "orchestration"));
+  copyFileSync(active, join(dir, "orchestration", "1.sqlite"));
+  edit(
+    active,
+    ["workspace_names", "workspace_states", "workspace_manifests"]
+      .map(
+        (table) =>
+          `DELETE FROM ${table} WHERE rowid != (SELECT rowid FROM ${table} ORDER BY created_at DESC LIMIT 1);`,
+      )
+      .join("\n"),
+  );
+  const report = migrateProject(dir, OPTIONS);
+  assert.deepEqual(report.failed, []);
+  assert.equal(report.manifests, 1);
+  assert.deepEqual(report.pools, ["WF2j/lambda-pool"]);
+  const engine = join(dir, "engine.sqlite");
+  const U1 = JSON.stringify({ type: "user", externalId: "U1" });
+
+  assert.deepEqual(query(engine, "SELECT version, name, state, created_at, created_by FROM workspace_versions"), [
+    { version: 1, name: "default", state: 0, created_at: T, created_by: null },
+    { version: 2, name: "staging", state: 0, created_at: T + 100, created_by: U1 },
+    { version: 3, name: "staging", state: 1, created_at: T + 200, created_by: U1 },
+    { version: 4, name: "staging", state: 0, created_at: T + 300, created_by: null },
+  ]);
+  assert.deepEqual(
+    query(engine, "SELECT version, targets IS NOT NULL AS registered, created_at FROM manifest_versions"),
+    [
+      { version: 1, registered: 1, created_at: T + 79 },
+      { version: 2, registered: 0, created_at: T + 400 },
+      { version: 3, registered: 1, created_at: T + 500 },
+    ],
+  );
+  assert.deepEqual(
+    query(engine, "SELECT version, definition IS NOT NULL AS defined, disabled, created_at FROM pool_versions"),
+    [
+      { version: 1, defined: 1, disabled: 0, created_at: T + 2 },
+      { version: 2, defined: 1, disabled: 1, created_at: T + 700 },
+      { version: 3, defined: 0, disabled: 1, created_at: T + 800 },
+      { version: 4, defined: 1, disabled: 1, created_at: T + 900 },
+    ],
+  );
+  assert.deepEqual(query(engine, "SELECT version, state, reason FROM worker_states"), [
+    { version: 1, state: 2, reason: null },
+  ]);
+});
+
+test("a pool ends as 0.12's rotation left it running, whatever older epochs say", () => {
+  const dir = mainProject("test-0ca263be9936");
+  const active = join(dir, "orchestration.sqlite");
+  const T = 1795277794916;
+  edit(
+    active,
+    `INSERT INTO pool_states VALUES ('lambda-pool', 1, 1, ${T + 700}, NULL);
+     INSERT INTO pools VALUES (2, 'PTN2', 1, 'lambda-pool', NULL, ${T + 800}, NULL);`,
+  );
+  // Rotated as 0.12.0 rotated: no states, and no deletions.
+  mkdirSync(join(dir, "orchestration"));
+  copyFileSync(active, join(dir, "orchestration", "1.sqlite"));
+  edit(active, "DELETE FROM pool_states; DELETE FROM pools WHERE pool_definition_id IS NULL;");
+  const report = migrateProject(dir, OPTIONS);
+  assert.deepEqual(report.failed, []);
+  assert.deepEqual(report.pools, ["WF2j/lambda-pool"]);
+  assert.deepEqual(
+    query(
+      join(dir, "engine.sqlite"),
+      "SELECT version, definition IS NOT NULL AS defined, disabled, created_at, created_by FROM pool_versions",
+    ),
+    [
+      { version: 1, defined: 1, disabled: 0, created_at: T + 2, created_by: null },
+      { version: 2, defined: 1, disabled: 1, created_at: T + 700, created_by: null },
+      { version: 3, defined: 0, disabled: 1, created_at: T + 800, created_by: null },
+      { version: 4, defined: 1, disabled: 0, created_at: T + 800, created_by: null },
+    ],
+  );
 });
 
 test("main's shape: the catalog, and an execution suspended on a path", () => {

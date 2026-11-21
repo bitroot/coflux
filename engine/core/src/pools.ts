@@ -6,12 +6,14 @@
 // them, and a pool that names one its workspace can't see is refused when it's
 // saved, rather than found out when it's used.
 
+import { principalJson } from "./auth.ts";
 import { refreshPool, workersValue } from "./fleet.ts";
 import { sha256 } from "./hash.ts";
 import { secretExists, validSecretName } from "./secrets.ts";
 import type { State } from "./state.ts";
 import { parseTags } from "./steps.ts";
 import type { Json } from "./topics.ts";
+import { liveWorkspaceId } from "./workspaces.ts";
 
 type Obj = { [key: string]: Json };
 // Reasons by field, nested as the request is.
@@ -469,6 +471,17 @@ function canonical(value: Json): string {
   return JSON.stringify(value);
 }
 
+// Every pool as its latest version has it, leaving out those that have been
+// deleted. Each change to one is a version (see the schema), and how its
+// launches are going is kept with the pool itself. Cross, so that it seeks each
+// pool's latest version, not scans them all.
+export const POOLS = `
+  SELECT p.workspace_id, p.name, v.definition, v.disabled, p.launches FROM pools p
+  CROSS JOIN pool_versions v ON v.workspace_id = p.workspace_id AND v.name = p.name
+    AND v.version = (SELECT MAX(version) FROM pool_versions
+      WHERE workspace_id = p.workspace_id AND name = p.name)
+    AND v.definition IS NOT NULL`;
+
 interface PoolRow {
   name: string;
   definition: string;
@@ -476,18 +489,59 @@ interface PoolRow {
 }
 
 function poolRows(state: State, workspaceId: number): PoolRow[] {
-  return state.sql.all<PoolRow>(
-    "SELECT name, definition, disabled FROM pools WHERE workspace_id = ? ORDER BY name",
-    workspaceId,
-  );
+  return state.sql.all<PoolRow>(`${POOLS} WHERE p.workspace_id = ? ORDER BY p.name`, workspaceId);
 }
 
 function poolRow(state: State, workspaceId: number, name: string): PoolRow | undefined {
   return state.sql.get<PoolRow>(
-    "SELECT name, definition, disabled FROM pools WHERE workspace_id = ? AND name = ?",
+    `${POOLS} WHERE p.workspace_id = ? AND p.name = ?`,
     workspaceId,
     name,
   );
+}
+
+// Appends what the pool now is: its definition, or null once it's deleted. A
+// pool made again with a name that's been used carries on that one's history.
+function savePool(
+  state: State,
+  workspaceId: number,
+  name: string,
+  definition: string | null,
+  disabled: boolean,
+): void {
+  const now = state.now();
+  state.sql.run(
+    "INSERT INTO pools (workspace_id, name, created_at) VALUES (?, ?, ?) ON CONFLICT DO NOTHING",
+    workspaceId,
+    name,
+    now,
+  );
+  state.sql.run(
+    `INSERT INTO pool_versions (workspace_id, name, version, definition, disabled, created_at,
+       created_by)
+     VALUES (?, ?, (SELECT COALESCE(MAX(version), 0) + 1 FROM pool_versions
+       WHERE workspace_id = ? AND name = ?), ?, ?, ?, ?)`,
+    workspaceId,
+    name,
+    workspaceId,
+    name,
+    definition,
+    disabled ? 1 : 0,
+    now,
+    principalJson(state.actor),
+  );
+  touchPool(state, workspaceId, name);
+}
+
+// What it had learnt about launching goes with it, as it would for a new pool.
+function deletePool(state: State, workspaceId: number, name: string): void {
+  state.sql.run(
+    `UPDATE pools SET launches = NULL
+     WHERE workspace_id = ? AND name = ? AND launches IS NOT NULL`,
+    workspaceId,
+    name,
+  );
+  savePool(state, workspaceId, name, null, false);
 }
 
 function touchPool(state: State, workspaceId: number, name: string): void {
@@ -497,19 +551,10 @@ function touchPool(state: State, workspaceId: number, name: string): void {
   state.topics.touch(`workspaces/${workspace}/pools/${name}`);
 }
 
+// A pool that's kept keeps whether it's disabled.
 function save(state: State, workspaceId: number, name: string, pool: Obj): void {
-  state.sql.run(
-    `INSERT INTO pools (workspace_id, name, definition, updated_at, updated_by)
-     VALUES (?, ?, ?, ?, ?)
-     ON CONFLICT (workspace_id, name) DO UPDATE SET definition = excluded.definition,
-       updated_at = excluded.updated_at, updated_by = excluded.updated_by`,
-    workspaceId,
-    name,
-    canonical(pool),
-    state.now(),
-    state.actor && JSON.stringify(state.actor),
-  );
-  touchPool(state, workspaceId, name);
+  const disabled = poolRow(state, workspaceId, name)?.disabled === 1;
+  savePool(state, workspaceId, name, canonical(pool), disabled);
 }
 
 type Workspace = { id: number; name: string };
@@ -546,8 +591,7 @@ export function updatePool(
   const row = poolRow(state, workspace.id, name);
   if (!row) return { status: 404, error: "not_found" };
   if (patch === null) {
-    state.sql.run("DELETE FROM pools WHERE workspace_id = ? AND name = ?", workspace.id, name);
-    touchPool(state, workspace.id, name);
+    deletePool(state, workspace.id, name);
     return null;
   }
   const pool = applyPatch(readDefinition(row.definition), patch);
@@ -564,14 +608,9 @@ export function setPoolEnabled(
   name: string,
   enabled: boolean,
 ): boolean {
-  if (!poolRow(state, workspaceId, name)) return false;
-  state.sql.run(
-    "UPDATE pools SET disabled = ? WHERE workspace_id = ? AND name = ?",
-    enabled ? 0 : 1,
-    workspaceId,
-    name,
-  );
-  touchPool(state, workspaceId, name);
+  const row = poolRow(state, workspaceId, name);
+  if (!row) return false;
+  if ((row.disabled === 0) !== enabled) savePool(state, workspaceId, name, row.definition, !enabled);
   return true;
 }
 
@@ -617,8 +656,7 @@ export function replacePools(
   }
   for (const row of rows) {
     if (Object.hasOwn(pools, row.name)) continue;
-    state.sql.run("DELETE FROM pools WHERE workspace_id = ? AND name = ?", workspace.id, row.name);
-    touchPool(state, workspace.id, row.name);
+    deletePool(state, workspace.id, row.name);
   }
   const current = new Map(rows.map((r) => [r.name, r.definition]));
   for (const [name, pool] of Object.entries(pools)) {
@@ -652,24 +690,18 @@ function poolValue(row: PoolRow): Json {
   };
 }
 
-const liveWorkspace = (state: State, externalId: string) =>
-  state.sql.get<{ id: number }>(
-    "SELECT id FROM workspaces WHERE external_id = ? AND state != 2",
-    externalId,
-  )?.id;
-
 export function poolsTopic(state: State, workspace: string) {
   return {
     root: [],
     full: () => {
-      const id = liveWorkspace(state, workspace);
+      const id = liveWorkspaceId(state, workspace);
       if (id === undefined) return undefined;
       const value: Obj = {};
       for (const row of poolRows(state, id)) value[row.name] = poolValue(row);
       return value;
     },
     part: (name: string) => {
-      const id = liveWorkspace(state, workspace);
+      const id = liveWorkspaceId(state, workspace);
       const row = id === undefined ? undefined : poolRow(state, id, name);
       return row && poolValue(row);
     },
@@ -682,7 +714,7 @@ export function poolTopic(state: State, workspace: string, name: string) {
   return {
     root: [],
     full: () => {
-      const id = liveWorkspace(state, workspace);
+      const id = liveWorkspaceId(state, workspace);
       if (id === undefined) return undefined;
       const row = poolRow(state, id, name);
       return { pool: row ? poolValue(row) : null, workers: workersValue(state, id, name) };

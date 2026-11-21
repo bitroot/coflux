@@ -453,4 +453,153 @@ export const migrations: readonly string[] = [
   -- Its points are telemetry, kept apart.
   ALTER TABLE executions ADD COLUMN metrics TEXT;
   `,
+  `
+  -- Configuration is kept as its history: a row per thing, written once, and a
+  -- version per change to it, appended, holding the whole of it after the
+  -- change, and who made it (null for the engine acting on its own). What a
+  -- thing is now is its latest version, found on the primary key, so reads
+  -- scale with things and not with history. A removal is a version with
+  -- nothing in it. Nothing here is updated or deleted, except where it says.
+  -- What there was before this becomes version 1, as of when the thing was
+  -- made.
+
+  CREATE TABLE workspace_versions (
+    workspace_id INTEGER NOT NULL REFERENCES workspaces,
+    version INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    base_id INTEGER REFERENCES workspaces,
+    state INTEGER NOT NULL, -- 0: active, 1: paused, 2: archived
+    created_at INTEGER NOT NULL,
+    created_by TEXT,
+    PRIMARY KEY (workspace_id, version)
+  ) STRICT, WITHOUT ROWID;
+
+  -- Archiving renamed a workspace, to free its name. Names are now unique
+  -- among live workspaces, which is checked when one is named, so an archived
+  -- one keeps its own.
+  INSERT INTO workspace_versions (workspace_id, version, name, base_id, state, created_at)
+  SELECT id, 1,
+    CASE WHEN state = 2 AND instr(name, '#') > 0 THEN substr(name, 1, instr(name, '#') - 1)
+      ELSE name END,
+    base_id, state, created_at
+  FROM workspaces;
+
+  -- The table can't be rebuilt without these while others refer to it, and
+  -- they can't be dropped, as one is unique and the other a foreign key. So
+  -- they're left holding nothing of use: the name is '#' and the external id,
+  -- which no workspace's name can be, as a name can't have '#' in it.
+  UPDATE workspaces SET name = '#' || external_id, base_id = NULL;
+  ALTER TABLE workspaces DROP COLUMN state;
+
+  ALTER TABLE manifests RENAME TO manifests_old;
+
+  CREATE TABLE manifests (
+    workspace_id INTEGER NOT NULL REFERENCES workspaces,
+    module TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (workspace_id, module)
+  ) STRICT, WITHOUT ROWID;
+
+  -- A registration that changes nothing isn't a version.
+  CREATE TABLE manifest_versions (
+    workspace_id INTEGER NOT NULL,
+    module TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    targets TEXT, -- null: the module was removed
+    created_at INTEGER NOT NULL,
+    created_by TEXT,
+    PRIMARY KEY (workspace_id, module, version),
+    FOREIGN KEY (workspace_id, module) REFERENCES manifests
+  ) STRICT, WITHOUT ROWID;
+
+  INSERT INTO manifests SELECT workspace_id, module, created_at FROM manifests_old;
+  INSERT INTO manifest_versions (workspace_id, module, version, targets, created_at)
+  SELECT workspace_id, module, 1, targets, created_at FROM manifests_old;
+  DROP TABLE manifests_old;
+
+  ALTER TABLE pools RENAME TO pools_old;
+
+  -- How a pool's launches are going isn't configuration, so it's still
+  -- overwritten here, and cleared when the pool is deleted.
+  CREATE TABLE pools (
+    workspace_id INTEGER NOT NULL REFERENCES workspaces,
+    name TEXT NOT NULL,
+    launches TEXT,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (workspace_id, name)
+  ) STRICT, WITHOUT ROWID;
+
+  CREATE TABLE pool_versions (
+    workspace_id INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    definition TEXT, -- null: the pool was deleted
+    disabled INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    created_by TEXT,
+    PRIMARY KEY (workspace_id, name, version),
+    FOREIGN KEY (workspace_id, name) REFERENCES pools
+  ) STRICT, WITHOUT ROWID;
+
+  INSERT INTO pools SELECT workspace_id, name, launches, updated_at FROM pools_old;
+  INSERT INTO pool_versions
+  SELECT workspace_id, name, 1, definition, disabled, updated_at, updated_by FROM pools_old;
+  DROP TABLE pools_old;
+
+  -- A worker is active until it has a row here. The reason is why: someone
+  -- asked (requested), or the engine drained it as it was idle, about to be
+  -- ended (expiring) or had run all it may (spent). Null for one from before
+  -- this was kept. How a worker was stopped stays on it, as each part of
+  -- that fills once, but for the stop error, which is the latest attempt's.
+  CREATE TABLE worker_states (
+    worker_id INTEGER NOT NULL REFERENCES workers,
+    version INTEGER NOT NULL,
+    state INTEGER NOT NULL, -- 0: active, 2: draining
+    reason TEXT,
+    created_at INTEGER NOT NULL,
+    created_by TEXT,
+    PRIMARY KEY (worker_id, version)
+  ) STRICT, WITHOUT ROWID;
+
+  INSERT INTO worker_states (worker_id, version, state, created_at)
+  SELECT id, 1, state, created_at FROM workers WHERE state != 0;
+  ALTER TABLE workers DROP COLUMN state;
+
+  ALTER TABLE secrets RENAME TO secrets_old;
+
+  CREATE TABLE secrets (
+    name TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    created_at INTEGER NOT NULL,
+    PRIMARY KEY (name, scope)
+  ) STRICT, WITHOUT ROWID;
+
+  -- Who set each version, and when, in seconds as before. Only the latest
+  -- version keeps its value: setting a secret clears the one it replaces, and
+  -- deleting it clears its last, so that nothing it held can be read back.
+  -- That's the one change made to a version. A latest version with no value
+  -- is a deleted secret.
+  CREATE TABLE secret_versions (
+    name TEXT NOT NULL,
+    scope TEXT NOT NULL,
+    version INTEGER NOT NULL,
+    nonce BLOB,
+    ciphertext BLOB,
+    created_at INTEGER NOT NULL,
+    created_by TEXT,
+    PRIMARY KEY (name, scope, version),
+    FOREIGN KEY (name, scope) REFERENCES secrets
+  ) STRICT, WITHOUT ROWID;
+
+  INSERT INTO secrets SELECT name, scope, created_at FROM secrets_old;
+  INSERT INTO secret_versions
+  SELECT name, scope, version, nonce, ciphertext, updated_at, updated_by FROM secrets_old;
+  DROP TABLE secrets_old;
+
+  -- The versions that hold a value, which are each secret's current one, with
+  -- the value, so that looking one up for a launch or a poll reads a row per
+  -- scope. A version's entry goes when its value is cleared.
+  CREATE INDEX secret_versions_current ON secret_versions (name, scope, version, nonce, ciphertext)
+    WHERE ciphertext IS NOT NULL;
+  `,
 ];

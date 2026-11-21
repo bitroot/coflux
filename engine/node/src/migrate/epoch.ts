@@ -4,7 +4,7 @@
 
 import { OldDb } from "./old.ts";
 
-type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
+export type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
 export type Obj = { [key: string]: Json };
 export type Tags = { [key: string]: string[] };
 export type Principal = { type: "user" | "token"; externalId: string };

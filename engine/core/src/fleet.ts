@@ -11,12 +11,14 @@
 // stop asked twice, which launchers take in their stride.
 
 import type { Launcher, LaunchResult, PollResult, StopResult } from "./host.ts";
+import { principalJson } from "./auth.ts";
 import { abandon } from "./lifecycle.ts";
-import { readDefinition } from "./pools.ts";
+import { POOLS, readDefinition } from "./pools.ts";
 import { resolveSecret } from "./secrets.ts";
 import { sha256, toHex } from "./hash.ts";
 import type { Launches, Pool, Queued, Session, State, Tags, Worker, WorkerState } from "./state.ts";
 import { WORKSPACE_ACTIVE } from "./state.ts";
+import { workspaceName } from "./workspaces.ts";
 import type { Json } from "./topics.ts";
 
 type Obj = { [key: string]: Json };
@@ -119,8 +121,7 @@ function cache(state: State, row: PoolRow): void {
 // After a pool has been saved, deleted, enabled or disabled.
 export function refreshPool(state: State, workspaceId: number, name: string): void {
   const row = state.sql.get<PoolRow>(
-    `SELECT workspace_id, name, definition, disabled, launches FROM pools
-     WHERE workspace_id = ? AND name = ?`,
+    `${POOLS} WHERE p.workspace_id = ? AND p.name = ?`,
     workspaceId,
     name,
   );
@@ -407,21 +408,23 @@ interface WorkerRow {
   created_at: number;
 }
 
+// A worker's state, as its latest change has it, for a query of `workers w`.
+const WORKER_STATE = `COALESCE((SELECT state FROM worker_states WHERE worker_id = w.id
+  ORDER BY version DESC LIMIT 1), 0)`;
+
 // After the sessions: pools, and every worker that's still active.
 export function loadFleet(state: State): void {
   state.pools.clear();
   state.fleet.clear();
   state.workerIds.clear();
   state.nextLaunchAt = null;
-  for (const row of state.sql.all<PoolRow>(
-    "SELECT workspace_id, name, definition, disabled, launches FROM pools",
-  )) {
+  for (const row of state.sql.all<PoolRow>(POOLS)) {
     cache(state, row);
   }
   for (const row of state.sql.all<WorkerRow>(
-    `SELECT id, external_id, workspace_id, pool, session_id, state, data, launcher, expires_at,
-       signalled_at, stop_requested_at, created_at
-     FROM workers WHERE deactivated_at IS NULL`,
+    `SELECT id, external_id, workspace_id, pool, session_id, ${WORKER_STATE} AS state, data,
+       launcher, expires_at, signalled_at, stop_requested_at, created_at
+     FROM workers w WHERE deactivated_at IS NULL`,
   )) {
     const session = row.session_id === null ? undefined : state.sessions.get(row.session_id);
     if (session) session.workerId = row.id;
@@ -460,17 +463,13 @@ function uuid(state: State): string {
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
 
-const workspaceName = (state: State, workspaceId: number) =>
-  state.sql.get<{ name: string }>("SELECT name FROM workspaces WHERE id = ?", workspaceId)?.name ??
-  "";
-
 type Resolved = { ok: Launcher } | { error: string; detail: string; reason: string };
 
 // The launcher config with its secrets' values, for one call and then
 // forgotten. A secret that doesn't resolve fails as the launcher would have.
 function resolveLauncher(state: State, workspaceId: number, config: Obj | null): Resolved {
   if (!config) return { error: "launch_no_launcher", detail: "", reason: "no_launcher" };
-  const workspace = workspaceName(state, workspaceId);
+  const workspace = workspaceName(state, workspaceId) ?? "";
   const launcher: Launcher = { ...(config as Launcher) };
   const read = (name: string): { value: string } | Resolved => {
     const found = resolveSecret(state, workspace, name);
@@ -620,7 +619,7 @@ function launch(state: State, pool: Pool): void {
     land(state, worker, { ok: false, error: resolved.error, detail: resolved.detail || null });
     return;
   }
-  const workspace = workspaceName(state, pool.workspaceId);
+  const workspace = workspaceName(state, pool.workspaceId) ?? "";
   state.effects.push({
     type: "launch",
     worker: externalId,
@@ -717,10 +716,29 @@ function deactivate(state: State, worker: Worker, error: string | null, logs: st
 
 // The pass
 
-function setWorkerState(state: State, worker: Worker, value: WorkerState): void {
+// Why a worker's state changed: someone asked, or else why the engine drained it.
+type StateReason = "requested" | "idle" | "expiring" | "spent";
+
+// Appended, as each change to a worker's state is (see the schema).
+function setWorkerState(
+  state: State,
+  worker: Worker,
+  value: WorkerState,
+  reason: StateReason,
+): void {
   if (worker.state === value) return;
   worker.state = value;
-  state.sql.run("UPDATE workers SET state = ? WHERE id = ?", STATE_CODES[value], worker.id);
+  state.sql.run(
+    `INSERT INTO worker_states (worker_id, version, state, reason, created_at, created_by)
+     VALUES (?, (SELECT COALESCE(MAX(version), 0) + 1 FROM worker_states WHERE worker_id = ?),
+       ?, ?, ?, ?)`,
+    worker.id,
+    worker.id,
+    STATE_CODES[value],
+    reason,
+    state.now(),
+    principalJson(state.actor),
+  );
   state.touchWorkers(worker.workspaceId, worker.pool);
 }
 
@@ -742,6 +760,12 @@ function drainAt(state: State, worker: Worker, session: Session | undefined): nu
   if (!ready(session) || session.running.size > 0) return end;
   if (spent(poolOf(state, worker), session)) return -Infinity;
   return Math.min(end, session.idleAt + idleTimeoutMs(state, worker));
+}
+
+// Which of `drainAt`'s reasons it is, once it's due.
+function drainReason(state: State, worker: Worker, session: Session, now: number): StateReason {
+  if (expiring(worker, now)) return "expiring";
+  return spent(poolOf(state, worker), session) ? "spent" : "idle";
 }
 
 // When a stop is next due, if one could be: a worker that's lost its session
@@ -789,7 +813,9 @@ function sweep(state: State, worker: Worker, now: number): void {
     return;
   }
   if (now >= nextPollAt(worker, session) - POLL_SLACK_MS) poll(state, worker, now);
-  if (now >= drainAt(state, worker, session)) setWorkerState(state, worker, "draining");
+  if (now >= drainAt(state, worker, session)) {
+    setWorkerState(state, worker, "draining", drainReason(state, worker, session!, now));
+  }
   if (now < stopAt(worker, session)) return;
   // Asked over its own connection first, and of its launcher only if it isn't
   // connected or hasn't gone within the grace. So a worker leaves cleanly even
@@ -909,7 +935,8 @@ export function stopped(state: State, externalId: string, result: StopResult): v
   if (!result.ok) return stopFailed(state, worker, result.error);
   worker.stopRequested = true;
   state.sql.run(
-    "UPDATE workers SET stop_requested_at = ?, stop_error = NULL WHERE id = ?",
+    `UPDATE workers SET stop_requested_at = COALESCE(stop_requested_at, ?), stop_error = NULL
+     WHERE id = ?`,
     state.now(),
     worker.id,
   );
@@ -1074,7 +1101,7 @@ export function changeWorker(
 ): boolean {
   const worker = findWorker(state, externalId);
   if (!worker || worker.workspaceId !== workspaceId) return false;
-  setWorkerState(state, worker, value);
+  setWorkerState(state, worker, value, "requested");
   return true;
 }
 
@@ -1105,8 +1132,8 @@ interface TopicRow {
 export function workersValue(state: State, workspaceId: number, pool: string): Obj {
   const value: Obj = {};
   for (const row of state.sql.all<TopicRow>(
-    `SELECT w.id, w.external_id, w.state, w.created_at, w.started_at, w.start_error,
-       w.stopping_at, w.stop_error, w.deactivated_at, w.error, w.logs,
+    `SELECT w.id, w.external_id, ${WORKER_STATE} AS state, w.created_at, w.started_at,
+       w.start_error, w.stopping_at, w.stop_error, w.deactivated_at, w.error, w.logs,
        s.external_id AS session, s.executions
      FROM workers w LEFT JOIN sessions s ON s.id = w.session_id
      WHERE w.workspace_id = ? AND w.pool = ?

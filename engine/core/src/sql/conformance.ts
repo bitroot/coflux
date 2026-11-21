@@ -161,6 +161,52 @@ export const cases: Case[] = [
     },
   },
   {
+    name: "a migration can rename a table and drop a column, with foreign keys on",
+    run(sql) {
+      sql.transaction(() => {
+        sql.script(`
+          CREATE TABLE p (id INTEGER PRIMARY KEY, a INTEGER, b TEXT) STRICT;
+          CREATE TABLE c (p INTEGER NOT NULL REFERENCES p) STRICT;
+          CREATE TABLE d (p INTEGER NOT NULL REFERENCES p, x INTEGER) STRICT;
+          INSERT INTO p VALUES (1, 2, 'b');
+          INSERT INTO c VALUES (1);
+          INSERT INTO d VALUES (1, 3);
+          ALTER TABLE p DROP COLUMN a;
+          ALTER TABLE d RENAME TO d_old;
+          CREATE TABLE d (p INTEGER NOT NULL REFERENCES p, x INTEGER, PRIMARY KEY (p, x))
+            STRICT, WITHOUT ROWID;
+          CREATE TABLE e (
+            p INTEGER NOT NULL,
+            x INTEGER NOT NULL,
+            v BLOB,
+            PRIMARY KEY (p, x),
+            FOREIGN KEY (p, x) REFERENCES d
+          ) STRICT, WITHOUT ROWID;
+          INSERT INTO d SELECT p, x FROM d_old;
+          INSERT INTO e SELECT p, x, x'00' FROM d_old;
+          DROP TABLE d_old;
+        `);
+      });
+      equal(sql.all("SELECT * FROM p"), [{ id: 1, b: "b" }]);
+      equal(sql.all("SELECT * FROM d"), [{ p: 1, x: 3 }]);
+      throws(() => sql.run("INSERT INTO e VALUES (1, 4, NULL)"), /FOREIGN KEY/);
+    },
+  },
+  {
+    name: "a partial index can hold a blob",
+    run(sql) {
+      sql.script(`
+        CREATE TABLE v (k TEXT NOT NULL, n INTEGER NOT NULL, b BLOB, PRIMARY KEY (k, n))
+          STRICT, WITHOUT ROWID;
+        CREATE INDEX v_set ON v (k, n, b) WHERE b IS NOT NULL;
+      `);
+      sql.run("INSERT INTO v VALUES ('a', 1, NULL), ('a', 2, x'01')");
+      sql.run("UPDATE v SET b = NULL WHERE n = 2");
+      sql.run("INSERT INTO v VALUES ('a', 3, x'02')");
+      equal(sql.all("SELECT n FROM v WHERE k = ? AND b IS NOT NULL", "a"), [{ n: 3 }]);
+    },
+  },
+  {
     name: "refuses more than 100 bound parameters",
     run(sql) {
       const params = new Array<number>(101).fill(1);

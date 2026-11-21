@@ -3,6 +3,7 @@
 // query rather than kept as an index, as it's asked for rarely, and an index would
 // have to be rebuilt after every wake.
 
+import { manifests } from "./manifests.ts";
 import type { State } from "./state.ts";
 import type { Json } from "./topics.ts";
 
@@ -46,10 +47,7 @@ function targets(state: State, workspaceId: number): Map<string, Map<string, Tar
   }
 
   // A registered workflow that has already run keeps its latest execution.
-  for (const { module, targets } of state.sql.all<{ module: string; targets: string }>(
-    "SELECT module, targets FROM manifests WHERE workspace_id = ?",
-    workspaceId,
-  )) {
+  for (const { module, targets } of manifests(state, workspaceId)) {
     for (const name of Object.keys(JSON.parse(targets) as object)) {
       put(module, name, { type: "workflow", latest: null });
     }
