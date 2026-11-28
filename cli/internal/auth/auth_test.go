@@ -66,7 +66,10 @@ func TestCredentialsAreKeptForEachStudio(t *testing.T) {
 	}
 
 	// And out of all of them leaves no file.
-	if err := ClearAllCredentials(); err != nil {
+	if urls, err := Logins(); err != nil || len(urls) != 1 || urls[0] != DefaultStudioURL {
+		t.Errorf("Logins() = %v, %v", urls, err)
+	}
+	if _, err := ClearCredentials(DefaultStudioURL); err != nil {
 		t.Fatal(err)
 	}
 	path, _ := GetCredentialsPath()
@@ -178,5 +181,60 @@ func TestProjectTokensComeFromTheirOwnStudio(t *testing.T) {
 	}
 	if _, err := GetProjectToken("team", "host.example.com", third.URL, 60); err != ErrTokenInvalid {
 		t.Errorf("err = %v, want ErrTokenInvalid", err)
+	}
+}
+
+func TestATeamCanBeLeftForStudioToFind(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	var bodies []map[string]string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]string
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		bodies = append(bodies, body)
+		if body["host"] == "known.example.com" {
+			_ = json.NewEncoder(w).Encode(map[string]any{"token": "found", "expiresIn": 3600, "team": "t1"})
+			return
+		}
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"error":"team_required"}`))
+	}))
+	defer server.Close()
+	if err := SaveCredentials(server.URL, &Credentials{DeviceToken: "device"}); err != nil {
+		t.Fatal(err)
+	}
+
+	if got, err := GetProjectToken("", "known.example.com", server.URL, 60); err != nil || got != "found" {
+		t.Errorf("GetProjectToken() = %q, %v", got, err)
+	}
+	// No team is sent, rather than an empty one.
+	if _, sent := bodies[0]["team"]; sent {
+		t.Errorf("sent %v", bodies[0])
+	}
+	if _, err := GetProjectToken("", "unknown.example.com", server.URL, 60); err == nil {
+		t.Error("expected an error where Studio finds no team")
+	}
+}
+
+func TestRevoke(t *testing.T) {
+	var revoked []string
+	status := http.StatusNoContent
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == "POST" && r.URL.Path == "/api/auth/device/revoke" {
+			revoked = append(revoked, r.Header.Get("Authorization"))
+		}
+		w.WriteHeader(status)
+	}))
+	defer server.Close()
+
+	if err := Revoke(server.URL+"/", "device"); err != nil {
+		t.Fatal(err)
+	}
+	if len(revoked) != 1 || revoked[0] != "Bearer device" {
+		t.Errorf("revoked = %v", revoked)
+	}
+	// A Studio from before it could be asked says so by not finding it.
+	status = http.StatusNotFound
+	if err := Revoke(server.URL, "device"); err == nil {
+		t.Error("expected an error from a Studio that can't revoke")
 	}
 }

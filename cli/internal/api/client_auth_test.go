@@ -32,3 +32,28 @@ func TestUnauthorizedWithoutATokenSaysNoneWasSent(t *testing.T) {
 		t.Errorf("with a token: %q", err)
 	}
 }
+
+func TestWantsToken(t *testing.T) {
+	status := http.StatusUnauthorized
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/discover" || r.Header.Get("Authorization") != "" {
+			t.Errorf("asked %s with %q", r.URL.Path, r.Header.Get("Authorization"))
+		}
+		w.WriteHeader(status)
+	}))
+	host := strings.TrimPrefix(server.URL, "http://")
+	client := NewClient(host, false, "")
+
+	if !client.WantsToken(context.Background()) {
+		t.Error("an engine that refuses without a token wants one")
+	}
+	status = http.StatusOK
+	if client.WantsToken(context.Background()) {
+		t.Error("an engine with authentication off wants none")
+	}
+	// Nor is one that can't be reached known to.
+	server.Close()
+	if client.WantsToken(context.Background()) {
+		t.Error("an engine that can't be reached isn't known to want one")
+	}
+}

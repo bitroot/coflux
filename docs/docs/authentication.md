@@ -65,7 +65,7 @@ coflux login
 
 This stores a _device token_ for this machine, in `~/.config/coflux/credentials.json`. The device token is only ever sent to Studio. Whenever the CLI needs to reach an engine, it exchanges the device token for a _project token_, which lasts an hour and is only good for that engine's host, and gets another when it's needed. So there's nothing long-lived for an engine to be given.
 
-The CLI needs to know which team you're acting as a member of. Set it with `--team`, `COFLUX_TEAM`, or in `coflux.toml`:
+A project token is for you as a member of a team. If just one of your teams has a project at the engine's host, Studio works out which, and nothing more is needed. (The CLI only asks Studio about an engine that has refused it for want of a token.) Otherwise, say which team, with `--team`, `COFLUX_TEAM`, or in `coflux.toml`:
 
 ```toml
 host = "coflux.example.com"
@@ -84,7 +84,7 @@ To log out:
 coflux logout
 ```
 
-This removes the stored login. The device stays listed in your settings in Studio, where it can be revoked.
+This removes the stored login, and has Studio revoke the device token, so that it's no use to anyone else. A device can also be revoked from your settings in Studio.
 
 A login is kept for each Studio, so logging in to another (set with `COFLUX_STUDIO_URL`) leaves the first as it is. `coflux logout --all` removes them all.
 

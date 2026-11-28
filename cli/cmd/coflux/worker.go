@@ -93,13 +93,17 @@ func runWorker(cmd *cobra.Command, args []string) error {
 		cfg.Worker.Accepts = append(cfg.Worker.Accepts, workerAccepts...)
 	}
 
-	// Resolve token (may involve auth flow)
-	token, err := resolveToken()
-	if err != nil {
-		return err
+	// Resolve token (may involve auth flow). A worker launched for a pool has
+	// its session's token, which does for everything it asks of the engine, so
+	// unless it's been given a token or a team, nothing else is looked for.
+	token := ""
+	if session == "" || getToken() != "" || getTeam() != "" {
+		var err error
+		if token, err = resolveToken(); err != nil {
+			return err
+		}
 	}
-	// For pool-launched workers, the session token doubles as the auth token
-	if token == "" && session != "" {
+	if token == "" {
 		token = session
 	}
 	cfg.Token = token

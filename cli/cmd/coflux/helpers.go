@@ -33,8 +33,11 @@ func studioName(url string) string {
 }
 
 // resolveToken resolves the token to send to the engine: one that's given, or
-// with a team, a project token from Studio. With neither, there's none, as an
-// engine with authentication off needs none.
+// with a team, a project token from Studio. With neither, an engine with
+// authentication off needs none. One that wants a token is asked for at
+// Studio, if it's logged in to, which knows whether just one of the user's
+// teams has a project at the host. Studio isn't asked about an engine that
+// lets a request in without a token, so it's told nothing of those.
 func resolveToken() (string, error) {
 	token := getToken()
 	if token != "" {
@@ -54,7 +57,18 @@ func resolveToken() (string, error) {
 		return token, err
 	}
 
-	return "", nil
+	host, url := getHost(), getStudioURL()
+	if creds, err := auth.LoadCredentials(url); host == "" || err != nil || creds == nil {
+		return "", nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if !api.NewClient(host, isSecure(), "").WantsToken(ctx) {
+		return "", nil
+	}
+	// Whatever stops Studio giving one, the engine's refusal says what to do.
+	token, _ = auth.GetProjectToken("", host, url, 60)
+	return token, nil
 }
 
 // newClient creates a new API client with resolved config

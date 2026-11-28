@@ -28,7 +28,8 @@ leaves this one as it is.`,
 var logoutCmd = &cobra.Command{
 	Use:   "logout",
 	Short: "Remove stored authentication credentials",
-	Long: `Remove the stored login to Coflux Studio, and the project tokens it got.
+	Long: `Remove the stored login to Coflux Studio, and the project tokens it got,
+and have Studio revoke the device token, so that it's no use to anyone else.
 
 Only the login to the Studio in use (COFLUX_STUDIO_URL, or the default) is
 removed, unless --all is given.`,
@@ -98,25 +99,37 @@ func runLogin(cmd *cobra.Command, args []string) error {
 }
 
 func runLogout(cmd *cobra.Command, args []string) error {
+	urls := []string{getStudioURL()}
 	if logoutAll {
-		if err := auth.ClearAllCredentials(); err != nil {
+		var err error
+		if urls, err = auth.Logins(); err != nil {
+			return fmt.Errorf("failed to read credentials: %w", err)
+		}
+		if len(urls) == 0 {
+			fmt.Println("Not logged in to any Studio.")
+			return nil
+		}
+	}
+
+	for _, url := range urls {
+		creds, err := auth.LoadCredentials(url)
+		if err != nil {
+			return fmt.Errorf("failed to read credentials: %w", err)
+		}
+		if creds == nil {
+			fmt.Printf("Not logged in to %s.\n", studioName(url))
+			continue
+		}
+		// The login is forgotten here whether or not Studio can be told.
+		revokeErr := auth.Revoke(url, creds.DeviceToken)
+		if _, err := auth.ClearCredentials(url); err != nil {
 			return fmt.Errorf("failed to clear credentials: %w", err)
 		}
-		fmt.Println("Logged out of every Studio.")
-		return nil
+		fmt.Printf("Logged out of %s.\n", studioName(url))
+		if revokeErr != nil {
+			fmt.Printf("  It couldn't be told (%v), so this device is still listed there, where it can be revoked.\n", revokeErr)
+		}
 	}
-
-	url := getStudioURL()
-	found, err := auth.ClearCredentials(url)
-	if err != nil {
-		return fmt.Errorf("failed to clear credentials: %w", err)
-	}
-	if !found {
-		fmt.Printf("Not logged in to %s.\n", studioName(url))
-		return nil
-	}
-
-	fmt.Printf("Logged out of %s.\n", studioName(url))
 	return nil
 }
 

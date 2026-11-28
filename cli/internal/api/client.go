@@ -107,6 +107,23 @@ type Client struct {
 	client  *http.Client
 }
 
+// WantsToken reports whether the engine refuses a request that comes without
+// a token: one with authentication off doesn't, and one that can't be reached
+// isn't known to.
+func (c *Client) WantsToken(ctx context.Context) bool {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/api/discover", nil)
+	if err != nil {
+		return false
+	}
+	c.setCommonHeaders(req)
+	resp, err := c.client.Do(req)
+	if err != nil {
+		return false
+	}
+	_ = resp.Body.Close()
+	return resp.StatusCode == http.StatusUnauthorized
+}
+
 // NewClient creates a new API client
 func NewClient(host string, secure bool, token string) *Client {
 	scheme := "http"

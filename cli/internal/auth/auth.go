@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 )
@@ -182,18 +183,36 @@ func ClearCredentials(studioURL string) (bool, error) {
 	return found, ClearTokenCache(studioURL)
 }
 
-// ClearAllCredentials removes the login to every Studio, and every cached
-// project token.
-func ClearAllCredentials() error {
-	if err := saveCredentialsFile(&credentialsFile{}); err != nil {
-		return err
+// Logins returns the Studios that are logged in to, by URL.
+func Logins() ([]string, error) {
+	file, err := loadCredentialsFile()
+	if err != nil {
+		return nil, err
 	}
-	path, err := getTokenCachePath()
+	urls := make([]string, 0, len(file.Studios))
+	for url := range file.Studios {
+		urls = append(urls, url)
+	}
+	sort.Strings(urls)
+	return urls, nil
+}
+
+// Revoke has a Studio revoke the device token it gave, so that it's no use
+// to anyone once it's forgotten here. An error if Studio couldn't be told.
+func Revoke(studioURL, deviceToken string) error {
+	req, err := http.NewRequest("POST", studioKey(studioURL)+"/api/auth/device/revoke", nil)
 	if err != nil {
 		return err
 	}
-	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+	req.Header.Set("Authorization", "Bearer "+deviceToken)
+	client := &http.Client{Timeout: 10 * time.Second}
+	resp, err := client.Do(req)
+	if err != nil {
 		return err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusNoContent {
+		return fmt.Errorf("unexpected response: %d", resp.StatusCode)
 	}
 	return nil
 }
@@ -382,7 +401,8 @@ func ClearTokenCache(studioURL string) error {
 
 // ExchangeForProjectToken exchanges a Studio's device token for a project
 // token: a JWT, good for a while, that an engine takes. With no device token
-// given, it's the one stored for the Studio.
+// given, it's the one stored for the Studio. With no team, it's for the one
+// team of the user's that has a project at the host, if Studio finds one.
 func ExchangeForProjectToken(team, host, studioURL, deviceToken string) (string, int, error) {
 	if deviceToken == "" {
 		var err error
@@ -393,7 +413,10 @@ func ExchangeForProjectToken(team, host, studioURL, deviceToken string) (string,
 	}
 
 	url := studioKey(studioURL) + "/api/auth/project-token"
-	body := map[string]string{"team": team, "host": host}
+	body := map[string]string{"host": host}
+	if team != "" {
+		body["team"] = team
+	}
 	jsonBody, _ := json.Marshal(body)
 
 	req, err := http.NewRequest("POST", url, bytes.NewReader(jsonBody))
