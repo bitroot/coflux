@@ -1,4 +1,5 @@
 import json
+import subprocess
 import time
 import uuid
 from contextlib import contextmanager
@@ -274,6 +275,24 @@ def engine(request):
 @pytest.fixture
 def project_id():
     return f"test-{uuid.uuid4().hex[:12]}"
+
+
+@pytest.fixture(scope="session")
+def pool_launcher(engine):
+    """The launcher that pool tests run their workers with, where the test
+    isn't about one launcher: ``process`` where the engine allows it, and
+    otherwise ``ecs``, against the stand-in for its API (support.ecs), which
+    runs the same workers. An engine with no machine of its own to start
+    processes on only has the launchers that make requests.
+    """
+    host = f"probe-{uuid.uuid4().hex[:12]}.localhost:{engine.port}"
+    try:
+        cli.pools_create("probe", "process", process_dir="/", host=host)
+    except subprocess.CalledProcessError as error:
+        if "pool.launcher" not in error.stderr:
+            raise
+        return "ecs"
+    return "process"
 
 
 @pytest.fixture

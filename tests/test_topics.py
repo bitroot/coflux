@@ -325,7 +325,7 @@ def test_manifests_topic(worker):
         wait_for(lambda: True if topic() == {} else None)
 
 
-def test_pools_topics(worker, tmp_path):
+def test_pools_topics(worker, tmp_path, pool_launcher):
     with worker([workflow("test", "main")]) as ctx:
         ws = workspace_id(ctx.host, ctx.workspace)
 
@@ -335,15 +335,30 @@ def test_pools_topics(worker, tmp_path):
         def pool():
             return get_topic(ctx.host, "workspaces", ws, "pools", "p1")
 
+        # Nothing is launched, so any launcher the engine has will do.
+        launcher = {
+            "process": {"type": "process", "directory": str(tmp_path)},
+            "ecs": {
+                "type": "ecs",
+                "cluster": "test-cluster",
+                "taskDefinition": "worker-task",
+                "region": "us-east-1",
+            },
+        }[pool_launcher]
+
         assert pools() == {}
         cli.pools_create(
-            "p1", "process", modules=["test"], process_dir=str(tmp_path), host=ctx.host
+            "p1",
+            launcher["type"],
+            modules=["test"],
+            sets=[f"{k}={v}" for k, v in launcher.items() if k != "type"],
+            host=ctx.host,
         )
         expected = {
             "modules": ["test"],
             "provides": {},
             "accepts": {},
-            "launcher": {"type": "process", "directory": str(tmp_path)},
+            "launcher": launcher,
             "state": "active",
         }
         assert wait_for(lambda: pools().get("p1")) == expected
