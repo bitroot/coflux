@@ -79,6 +79,9 @@ class JWKSHandler(BaseHTTPRequestHandler):
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
+            # Said, as it's closed either way: a client that reuses
+            # connections would otherwise take this one to be still there.
+            self.send_header("Connection", "close")
             self.end_headers()
             self.wfile.write(body)
         else:

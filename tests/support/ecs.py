@@ -111,6 +111,13 @@ class FakeEcs:
         fake = self
 
         class Handler(BaseHTTPRequestHandler):
+            # As the real API speaks it, with connections kept open. Left at
+            # the default (HTTP/1.0), the server closes each connection
+            # without saying it will, and a client that reuses connections
+            # (workerd's fetch does) now and then sends a request down one
+            # that's gone.
+            protocol_version = "HTTP/1.1"
+
             def log_message(self, format, *args):
                 pass
 
