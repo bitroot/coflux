@@ -2,43 +2,39 @@
 
 Enhancements:
 
-- The server is rewritten in TypeScript, replacing the Elixir implementation, and is now called the engine. It speaks the same worker protocol, HTTP API and topics. It's published as a single executable for Linux and macOS, which `coflux engine` downloads and runs without Docker, as well as the Docker image.
-- A data directory from an earlier version is migrated the first time the engine starts on it, project by project, before it's served: workspaces, manifests and pools, with the history of changes to them, service tokens, secrets, the catalog, run history (from every epoch), and logs and metrics within the retention period. Cached results keep being found. The old files are left as they were, so 0.12 can still be started on them, though without anything done since on the engine; once satisfied, delete them (`orchestration.sqlite`, `admin.sqlite`, `logs.sqlite`, `metrics.sqlite`, and the `orchestration/`, `logs/` and `metrics/` directories). A large project can take a while, during which the engine doesn't accept connections. Work in progress carries on: executions that hadn't started are queued again, still waiting on whatever they were waiting on, and ones a worker had are abandoned once their session times out, and retried if their step allows. Executions that 0.12 left unfinished in an older epoch, where it no longer scheduled them, are marked as abandoned. Workers that the old server launched for pools aren't managed by the engine, so stop any that are still running.
-- Settled runs are archived rather than rotated into epochs. Once a project's database grows past `COFLUX_ARCHIVE_THRESHOLD` (6 GB by default), its oldest settled runs move to the data directory's `archive/`, and are still served from there. Re-running a step of an archived run brings the run back.
-- Logs and metrics are kept for 30 days, or as `COFLUX_TELEMETRY_RETENTION_DAYS` says (`0` keeps them indefinitely).
-- An open topic connection is closed once its token expires or is revoked.
-- Adds a topic of a workspace's executions over the last 31 days, counted by the hour they were assigned to a worker in (`workspaces/<id>/executions`), which Studio charts on the project's dashboard.
-- Adds a Lambda launcher (`lambda`). Each worker is a synchronous invocation of a function, which runs `coflux worker` with the arguments and environment carried in the payload. An invocation can't be stopped, so the engine treats the function's timeout as the worker's expiry: it stops giving the worker work in its last 30 seconds, and caps an execution's timeout to finish before then. A function's timeout has to be at least 60 seconds, and a Lambda pool that doesn't set `maxDuration` takes it from the function.
-- Adds pool launch policies. `launchPolicy=demand` launches a worker for each waiting execution at once (less what workers already starting will take), rather than one at a time. `maxWorkers` caps a pool's workers, `maxExecutions` stops a worker after it has taken that many executions, and `maxDuration` keeps executions with a longer timeout off the pool. Lambda pools default to launching on demand, single-use workers.
-- A launch that's throttled holds its pool back for a few seconds, rather than counting as a failure towards the pool's backoff. Throttling that persists doubles the hold, up to the backoff's maximum. Launches that fail in the same pass count as one failure towards the backoff, rather than one each, so a brief error during a burst doesn't hold a pool back for minutes.
-
-- A worker launched on ECS that fails now carries the tail of its log stream, read from CloudWatch, the way the Docker, Kubernetes and process launchers already carry the container's own output. It needs the task definition to use the `awslogs` driver and the launcher's identity to have `logs:GetLogEvents`; without either, the worker reports what ECS said about the stop — now including the container's own reason and exit code rather than only the task-level message, which for a container exit says nothing but that it exited.
-- The ECS launcher can assume an IAM role (`roleArn`, with `roleExternalId` where the trust policy asks for one) with whatever credentials it finds, so an engine in one account can launch into another. The search of the engine's surroundings now includes a web identity token (`AWS_WEB_IDENTITY_TOKEN_FILE` and `AWS_ROLE_ARN`, as EKS sets for a pod whose service account has a role). Credentials issued by STS are cached until shortly before they expire.
-- A worker that is to be stopped is asked to exit over its own connection (a `stop` command, which a CLI of this version acts on), and its launcher is only asked to stop it if it isn't connected or hasn't gone within 30 seconds. So a worker leaves cleanly even when the launcher can't be reached — with expired credentials, say — and the launcher still bounds a worker that doesn't respond.
-- A project can be put on hold, with a reason. While it is, what's running finishes and the steps it submits wait, but nothing is given to a worker, pools launch nothing, and `submit_workflow` and `rerun_step` are refused with `403 held` and the reason. Everything can still be read. `discover` gives the hold, and a waiting execution in the queue topic lists it among what it's waiting for (`{"type": "hold", "reason": …}`). `COFLUX_HOLD=<reason>` holds every project the engine serves, to let it drain before it's stopped, say.
-- A project can be given limits: the most steps a run may have (`COFLUX_MAX_RUN_STEPS`), the most workers connected at once (`COFLUX_MAX_WORKERS`), and the most executions waiting for a worker (`COFLUX_MAX_QUEUED`). None is set by default. What would go past one is refused with `limit_exceeded`, naming the limit and what it is: `429` for a run submitted over the API, an error to an execution submitting a step, and a closed connection for a worker (unless it has work running, which it's always let back to).
-- A worker's session records who asked for it (a Studio user, or a service token), and the sessions topic gives it as `createdBy`. It's null for a session the engine opened for a pool's worker, and for one asked for with no principal (the super token, or with authentication off).
+- Rewrites the server in TypeScript, as the engine. It speaks the same worker protocol, HTTP API and topics, and is published as a single executable for Linux and macOS as well as a Docker image.
+- Migrates a data directory from an earlier version the first time it starts on it, leaving the old files in place (see "Upgrading from 0.12" in the engine configuration docs).
+- Archives settled runs once a project's database passes `COFLUX_ARCHIVE_THRESHOLD` (6 GB by default), in place of epochs. Archived runs are still served.
+- Keeps logs and metrics for 30 days (`COFLUX_TELEMETRY_RETENTION_DAYS`).
+- Adds a Lambda launcher (`lambda`).
+- Adds pool launch policies and limits: `launchPolicy`, `maxWorkers`, `maxExecutions` and `maxDuration`.
+- Adds role assumption to the ECS launcher (`roleArn`, `roleExternalId`), and the tail of a failed ECS worker's logs.
+- Asks a worker to stop over its own connection before asking its launcher.
+- Holds a pool back briefly when a launch is throttled, rather than counting it as a failure.
+- Adds project holds (`COFLUX_HOLD`): running work finishes, nothing new starts, and new runs are refused with `403 held`.
+- Adds project limits (`COFLUX_MAX_RUN_STEPS`, `COFLUX_MAX_WORKERS`, `COFLUX_MAX_QUEUED`), refusing what's past one with `limit_exceeded`.
+- Records who started each worker session (`createdBy` in the sessions topic).
+- Adds a topic of a workspace's executions by hour (`workspaces/<id>/executions`).
+- Closes a topic connection once its token expires or is revoked.
 
 Changes:
 
-- Requests are checked before they're acted on: a missing or wrongly typed field is refused with `400 bad_request`, naming the field, and `register_manifests` checks each target's definition.
-- A project id is one label of a hostname: lowercase letters and digits, with `-` or `_` inside, up to 63 characters. A project is only created by a request that a new project would let in.
-- A run's topics, and `cancel_execution`, need the run to belong to the workspace named (or one it inherits from), and the token to cover the run's own workspace.
-- Request bodies are limited to 16 MiB, and a topic connection that falls more than 8 MiB behind is closed.
-- An input's schema can't use patterns that may take exponential time to match: a repeated group that itself repeats or has alternatives, or a backreference.
-- Workers started by the process launcher don't inherit the engine's `COFLUX_*` environment variables, and containers started by the Docker launcher are removed once they've exited.
-- A launched worker isn't given work until its launch has been confirmed, even if it connects first.
-- A project is chosen by its host alone: a subdomain under `COFLUX_PUBLIC_HOST`, or the project set by `COFLUX_PROJECT` on any host. The `X-Project` header and `?project=` parameter are no longer read, as a Studio token is issued for a host, and a project named apart from its host would accept another project's tokens.
-- The pool launcher fields `serverHost` and `serverSecure` are `engineHost` and `engineSecure`. The old names are still accepted when a pool is set, and pools stored with them are read as before, but only the new names are given back.
-- A `version_mismatch` error gives the engine's version as `engine`, as well as `server` for older CLIs.
-- A browser opening the engine's root is sent to Studio (`COFLUX_STUDIO_URL`), which finds the user's project by the engine's host.
-- Durations carry their unit in their name, and are milliseconds everywhere the API and the database speak them. `delay` is `delayMs`, `timeout` is `timeoutMs`, `maxAge` is `maxAgeMs`, `backoffMin`/`backoffMax` are `backoffMinMs`/`backoffMaxMs` — on `submit_workflow`, on `register_manifests`, and in the topics that report them. The worker protocol matches, so `max_age`, `backoff_min` and `backoff_max` gain the `_ms` the adapter already sent them with. Database columns are renamed to match; no values change.
-- The pool `idleTimeout` field, added earlier in this release and never published, is `idleTimeoutMs` on the API and is milliseconds rather than seconds. Its default is unchanged at 5 seconds. (The CLI still writes it as `idleTimeout`, taking a duration.)
-- In the pool topic, a worker's `stoppedAt` is set when its launcher confirms it has gone, having been asked to stop, rather than when the launcher accepted the request — a task that is still stopping is no longer shown as stopped. `stoppingAt` is when the worker was first asked (over its connection or through the launcher), and `stopError` is how the latest attempt went.
-- Workspace patterns mean one thing everywhere now. A pattern selects a workspace (`development`), the workspaces under it (`development/*`, at any depth, but not `development` itself), or all of them (`*`) — the rule tokens already used, now used for a secret's workspaces too, where a bare name previously selected everything beneath it as well. Patterns that name nothing are rejected.
-- Setting a secret takes access containing every pattern given, whole, rather than access to any one workspace the pattern reaches — so a token for `staging` can no longer set a secret reaching `staging/feature-1`.
-- Secrets are set for one or more workspace patterns (`workspaces` on `set_secret` and `delete_secret`, replacing `scope`), stored once per pattern. Where patterns overlap, the nearest wins: an exact workspace, then a longer prefix, then a shorter one, then `*`.
-- A run's logs and metrics are followed over a WebSocket rather than as server-sent events: `GET /logs?run=…` or `GET /metrics?run=…` as an upgrade, with the token as a `bearer.` subprotocol, as for topics. The engine sends the run's history a page at a time (`[0, entries, more]`, the next when the client sends `next`), and whatever arrives after the socket opened as it arrives (`[1, entries]`). As with a topic connection, it's closed once its token expires or is revoked. `Accept: text/event-stream` is no longer answered with a stream, so `coflux logs --follow` from an earlier CLI doesn't work against this engine.
+- Renames duration fields to carry their unit, all in milliseconds: `delayMs`, `timeoutMs`, `maxAgeMs`, `backoffMinMs`, `backoffMaxMs` and `idleTimeoutMs`.
+- Chooses a project by its host alone. The `X-Project` header and `?project=` parameter are no longer read.
+- Follows logs and metrics over a WebSocket rather than server-sent events. `coflux logs --follow` from an earlier CLI doesn't work against this engine.
+- Renames the pool fields `serverHost` and `serverSecure` to `engineHost` and `engineSecure`. The old names are still accepted.
+- Sets secrets for workspace patterns (`workspaces`, replacing `scope`), the nearest pattern winning. Setting one needs access to every pattern given.
+- Gives workspace patterns one meaning everywhere: `name`, `name/*` (at any depth), or `*`.
+- Checks requests before acting on them, refusing a missing or wrongly typed field with `400 bad_request`.
+- Limits request bodies to 16 MiB, and closes a topic connection that falls more than 8 MiB behind.
+- Restricts a project id to one label of a hostname.
+- Requires a run's topics, and `cancel_execution`, to name a workspace the run belongs to.
+- Refuses input schema patterns that can take exponential time to match.
+- Keeps the engine's `COFLUX_*` variables from process-launched workers, and removes Docker-launched containers once they've exited.
+- Gives a launched worker no work until its launch is confirmed.
+- Sets a pool worker's `stoppedAt` when its launcher confirms it has gone, and adds `stoppingAt` and `stopError`.
+- Sends a browser that opens the engine's root to Studio.
+- Gives the engine's version in a `version_mismatch` error as `engine`, as well as `server`.
 
 ## 0.12.0
 

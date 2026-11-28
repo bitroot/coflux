@@ -2,36 +2,33 @@
 
 Enhancements:
 
-- Adds `--type ecs` support for `pools create` and `pools update`, including the `roleArn` and `roleExternalId` fields for a role to assume before calling ECS.
-- Adds `--type lambda` support for `pools create` and `pools update` (`function`, `qualifier`).
-- Adds the `launchPolicy`, `maxWorkers`, `maxExecutions` and `maxDuration` pool fields (exported as `launch_policy`, `max_workers`, `max_executions` and `max_duration`).
-- Adds the `idleTimeout` pool field, for how long a pool keeps an idle worker before stopping it (`--set idleTimeout=5m`, exported as `idle_timeout = "5m"`).
-- Adds `secrets set`, `secrets list` and `secrets delete`. Pools refer to secrets by name (`tokenSecret`, `credentialsSecret`, `envSecrets`) instead of holding credentials, so `pools export` no longer needs `--include-secrets`. Each secret is set for one or more workspace patterns, given as a required `--workspaces`, in the same language `tokens create --workspaces` uses.
-- The worker exits when the engine asks it to (a `stop` command over its connection, sent to a pool worker that has been idle past its pool's timeout), draining in-flight executions first as it does on SIGTERM.
+- Adds `--type ecs` and `--type lambda` to `pools create` and `pools update`.
+- Adds the `launchPolicy`, `maxWorkers`, `maxExecutions`, `maxDuration` and `idleTimeout` pool fields.
+- Adds `secrets set`, `secrets list` and `secrets delete`. Pools refer to secrets by name, so `pools export` no longer needs `--include-secrets`.
+- Stops a worker when the engine asks it to, draining first.
+- Shows who started each session in `sessions list`.
+- Shows a project that's on hold in `coflux queue`.
 
 Changes:
 
-- `coflux server` is now `coflux engine`, as the server is now called the engine. Its settings move with it: the `[server]` section of `coflux.toml` is `[engine]`, and `COFLUX_SERVER_*` variables are `COFLUX_ENGINE_*`. The old names still work for now, with a warning.
-- `coflux engine` runs the engine without Docker. It downloads the engine executable matching the CLI's version the first time, and keeps it in the user cache directory. `--docker` (or `--image`) runs it in Docker as before, and `--binary` runs a given executable.
-- A worker that stops while a batch of logs or metrics is still being sent waits for it, rather than exiting and losing it. `cf.flush()` waits for it too.
-- `coflux logs` orders what it prints by time, whatever order the engine returns entries in.
-- A worker whose connection the engine refuses says why, once, and leaves it longer before each further attempt, up to five minutes rather than ten seconds. That covers a project that isn't being served, and one that already has as many workers connected as it's allowed.
-- An error from the engine that comes with details shows them, as in `limit_exceeded (limit: runSteps, max: 1000)` for a step that would be one too many for its run.
-- `coflux queue` shows an execution that's waiting because its project is on hold.
-- `coflux login` keeps a login for each Studio (as `COFLUX_STUDIO_URL` names it), rather than one that the next login replaces, and the token it stores is only ever sent to the Studio that gave it. `coflux logout` removes the login to the Studio in use, or with `--all`, to every one, and has Studio revoke the token, rather than only forgetting it. A login from an earlier version is kept, as the default Studio's. The credentials file keeps logins by account within each Studio, though a login still replaces any other to the same Studio.
-- When Studio won't give a token for a team (the user isn't in it, say), the CLI says what Studio said, rather than printing its response.
-- `sessions list` shows who started each session: a user, or a token. A pool's own workers show nobody.
-- A team needn't be set to authenticate through Studio where just one of your teams has a project at the engine's host: Studio works out which. It's only asked about an engine that refuses a request without a token.
-- A request that's refused as `unauthorized` when no token was sent says so, and how to give one: a team, to authenticate through Studio, or a token.
-- A worker with nothing running doesn't send heartbeats. A worker that reconnects aborts any execution the engine no longer lists as its own, and stops reporting an execution in heartbeats once its result has been queued.
-- Durations are written as durations. `submit --delay` takes `30s` or `5m` rather than a bare number of seconds, and no longer accepts one; `logs.flush_interval` and `metrics.flush_interval` in `coflux.toml` are duration strings (`"500ms"`) rather than floats, and a bare number is now an error rather than being read as nanoseconds. Both need editing by hand.
-- Follows the engine's rename of duration fields: the manifest and submission payloads carry `delayMs`, `timeoutMs`, `maxAgeMs`, `backoffMinMs` and `backoffMaxMs`, and the worker protocol carries `max_age_ms`, `backoff_min_ms` and `backoff_max_ms`. A CLI of this version needs an engine of this version, as before.
-- A project is addressed by its host alone (`<project>.<host>`, or any host for an engine serving one project). `--project` and `project` in `coflux.toml` are removed, and using either is an error that says so.
-- The pool fields `serverHost` and `serverSecure` are `engineHost` and `engineSecure` (exported as `engine_host` and `engine_secure`). The old names are still accepted by `--set`, `--unset` and `pools import`.
+- Renames `coflux server` to `coflux engine`, with `[server]` becoming `[engine]` in `coflux.toml` and `COFLUX_SERVER_*` becoming `COFLUX_ENGINE_*`. The old names still work, with a warning.
+- Runs the engine without Docker, downloading the executable for the CLI's version. `--docker` (or `--image`) runs it in Docker, and `--binary` runs a given executable.
+- Addresses a project by its host alone. `--project`, and `project` in `coflux.toml`, are removed.
+- Takes durations as durations: `submit --delay 30s`, and `flush_interval = "500ms"` in `coflux.toml`. A bare number is no longer accepted.
+- Follows the engine's renamed duration fields. A CLI of this version needs an engine of this version.
+- Renames the pool fields `serverHost` and `serverSecure` to `engineHost` and `engineSecure`. The old names are still accepted.
+- Keeps a login for each Studio, and sends a device token only to the Studio that gave it. `logout` has Studio revoke the token (`--all` for every Studio). An existing login is kept.
+- Finds the team from the host when authenticating through Studio, where just one of your teams has a project there.
+- Says why when something's refused: Studio's reason for not giving a token, how to authenticate when a request is `unauthorized` with no token sent, and the details of an engine error such as `limit_exceeded`.
+- Leaves up to five minutes between attempts when the engine refuses a worker's connection.
+- Waits for a batch of logs or metrics that's being sent when a worker stops.
+- Orders what `coflux logs` prints by time.
+- Sends no heartbeats from a worker with nothing running, and aborts executions the engine no longer lists as the worker's after a reconnect.
+
 Fixes:
 
-- `manifests register` sends each target's timeout, as a worker registering its own manifests already did. Workflows registered this way had been left without one.
-- `inputs list` and `inputs inspect` print when an input was created and answered. They had read the engine's milliseconds as seconds, so the dates were tens of thousands of years off.
+- Sends each target's timeout from `manifests register`.
+- Prints the right dates in `inputs list` and `inputs inspect`.
 
 ## 0.12.0
 
