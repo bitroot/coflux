@@ -23,6 +23,7 @@ Changes:
 Fixes:
 
 - `manifests register` sends each target's timeout, as a worker registering its own manifests already did. Workflows registered this way had been left without one.
+- `inputs list` and `inputs inspect` print when an input was created and answered. They had read the engine's milliseconds as seconds, so the dates were tens of thousands of years off.
 
 ## 0.12.0
 

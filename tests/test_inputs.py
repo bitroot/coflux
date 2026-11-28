@@ -1,9 +1,11 @@
 """Tests for input submission, resolution, and lifecycle."""
 
 import json
+import re
 import subprocess
 import threading
 import time
+from datetime import datetime, timezone
 
 from support import cli, protocol
 from support.helpers import api_post, managed_worker, poll_result
@@ -74,6 +76,50 @@ def test_input_no_schema(worker):
 
         result = ex.conn.resolve_input(input_id, ex.execution_id)
         assert result["value"] == {"nested": "data"}
+
+        ex.conn.complete(ex.execution_id, value="ok")
+        assert ctx.result(resp["runId"])["type"] == "value"
+
+
+def test_input_times_are_printed_as_when_they_happened(worker):
+    """The CLI prints when an input was created and answered, not a date far off."""
+    targets = [workflow("test", "ask")]
+
+    def printed(output):
+        times = re.findall(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} UTC", output)
+        return [
+            datetime.strptime(t, "%Y-%m-%d %H:%M:%S %Z").replace(tzinfo=timezone.utc)
+            for t in times
+        ]
+
+    with worker(targets) as ctx:
+        resp = ctx.submit("test", "ask")
+        ex = ctx.executor.next_execute()
+        input_id = ex.conn.submit_input(ex.execution_id, "What is your name?")
+
+        # An input is listed once something is waiting on it.
+        thread = threading.Thread(
+            target=lambda: ex.conn.resolve_input(input_id, ex.execution_id)
+        )
+        thread.start()
+        deadline = time.time() + 5
+        while True:
+            listed = cli._coflux("inputs", "list", host=ctx.host, output=None).stdout
+            if input_id in listed or time.time() > deadline:
+                break
+            time.sleep(0.1)
+
+        cli.inputs_respond(input_id, "Alice", host=ctx.host)
+        thread.join(timeout=5)
+        inspected = cli._coflux(
+            "inputs", "inspect", input_id, host=ctx.host, output=None
+        ).stdout
+
+        now = datetime.now(timezone.utc)
+        assert len(printed(listed)) == 1
+        assert len(printed(inspected)) == 2
+        for at in printed(listed) + printed(inspected):
+            assert abs((now - at).total_seconds()) < 60
 
         ex.conn.complete(ex.execution_id, value="ok")
         assert ctx.result(resp["runId"])["type"] == "value"
