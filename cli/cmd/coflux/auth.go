@@ -15,34 +15,39 @@ var loginCmd = &cobra.Command{
 	Short: "Authenticate with Coflux Studio",
 	Long: `Authenticate with Coflux Studio using the device authorization flow.
 
-This will open a browser to complete authentication and store the
-credentials locally for future use.`,
+This opens a browser to complete authentication, and stores the device token
+that Studio gives for this machine. The CLI exchanges it for a short-lived
+project token whenever it needs to reach an engine as a member of a team (see
+--team), and sends it nowhere but the Studio that gave it.
+
+A login is kept for each Studio, so logging in to another (COFLUX_STUDIO_URL)
+leaves this one as it is.`,
 	RunE: runLogin,
 }
 
 var logoutCmd = &cobra.Command{
 	Use:   "logout",
 	Short: "Remove stored authentication credentials",
-	Long:  `Remove locally stored authentication credentials for Coflux Studio.`,
-	RunE:  runLogout,
+	Long: `Remove the stored login to Coflux Studio, and the project tokens it got.
+
+Only the login to the Studio in use (COFLUX_STUDIO_URL, or the default) is
+removed, unless --all is given.`,
+	RunE: runLogout,
 }
 
 var (
 	loginNoBrowser bool
+	logoutAll      bool
 )
 
 func init() {
 	loginCmd.Flags().BoolVar(&loginNoBrowser, "no-browser", false, "Don't open a browser automatically")
+	logoutCmd.Flags().BoolVar(&logoutAll, "all", false, "Remove the login to every Studio")
 }
 
 func runLogin(cmd *cobra.Command, args []string) error {
-	fmt.Println("Starting authentication with Coflux Studio...")
-
-	// Resolve Studio URL
-	url := os.Getenv("COFLUX_STUDIO_URL")
-	if url == "" {
-		url = studioURL
-	}
+	url := getStudioURL()
+	fmt.Printf("Starting authentication with Coflux %s...\n", studioName(url))
 
 	// Get hostname for device name
 	hostname, _ := os.Hostname()
@@ -73,16 +78,15 @@ func runLogin(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("authentication failed: %w", err)
 	}
 
-	// Save credentials
+	// Save credentials, for this Studio alone
 	creds := &auth.Credentials{
-		StudioToken: result.AccessToken,
+		DeviceToken: result.AccessToken,
 		UserEmail:   result.UserEmail,
 		UserID:      result.UserID,
 	}
-	if err := auth.SaveCredentials(creds); err != nil {
+	if err := auth.SaveCredentials(url, creds); err != nil {
 		return fmt.Errorf("failed to save credentials: %w", err)
 	}
-	_ = auth.ClearTokenCache()
 
 	fmt.Printf("\nAuthentication successful!")
 	if result.UserEmail != "" {
@@ -94,11 +98,25 @@ func runLogin(cmd *cobra.Command, args []string) error {
 }
 
 func runLogout(cmd *cobra.Command, args []string) error {
-	if err := auth.ClearCredentials(); err != nil {
-		return fmt.Errorf("failed to clear credentials: %w", err)
+	if logoutAll {
+		if err := auth.ClearAllCredentials(); err != nil {
+			return fmt.Errorf("failed to clear credentials: %w", err)
+		}
+		fmt.Println("Logged out of every Studio.")
+		return nil
 	}
 
-	fmt.Println("Logged out successfully.")
+	url := getStudioURL()
+	found, err := auth.ClearCredentials(url)
+	if err != nil {
+		return fmt.Errorf("failed to clear credentials: %w", err)
+	}
+	if !found {
+		fmt.Printf("Not logged in to %s.\n", studioName(url))
+		return nil
+	}
+
+	fmt.Printf("Logged out of %s.\n", studioName(url))
 	return nil
 }
 

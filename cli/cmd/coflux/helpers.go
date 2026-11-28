@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/bitroot/coflux/cli/internal/api"
@@ -13,9 +14,27 @@ import (
 	"github.com/spf13/viper"
 )
 
-const studioURL = "https://studio.coflux.com"
+// getStudioURL returns the Studio to log in to, and to get project tokens
+// from: COFLUX_STUDIO_URL, or the default.
+func getStudioURL() string {
+	if url := strings.TrimRight(os.Getenv("COFLUX_STUDIO_URL"), "/"); url != "" {
+		return url
+	}
+	return auth.DefaultStudioURL
+}
 
-// resolveToken resolves the authentication token (either direct or via Studio)
+// studioName is how a Studio is named in messages: the default needs no more
+// than that it's Studio, and any other is said by its URL.
+func studioName(url string) string {
+	if url == auth.DefaultStudioURL {
+		return "Studio"
+	}
+	return "Studio at " + url
+}
+
+// resolveToken resolves the token to send to the engine: one that's given, or
+// with a team, a project token from Studio. With neither, there's none, as an
+// engine with authentication off needs none.
 func resolveToken() (string, error) {
 	token := getToken()
 	if token != "" {
@@ -24,13 +43,13 @@ func resolveToken() (string, error) {
 
 	team := getTeam()
 	if team != "" {
-		url := os.Getenv("COFLUX_STUDIO_URL")
-		if url == "" {
-			url = studioURL
-		}
+		url := getStudioURL()
 		token, err := auth.GetProjectToken(team, getHost(), url, 60)
-		if errors.Is(err, auth.ErrNoToken) || errors.Is(err, auth.ErrTokenInvalid) {
-			return "", fmt.Errorf("%s (run 'coflux login' to authenticate)", err)
+		if errors.Is(err, auth.ErrNoToken) {
+			return "", fmt.Errorf("not logged in to %s (run 'coflux login' to authenticate)", studioName(url))
+		}
+		if errors.Is(err, auth.ErrTokenInvalid) {
+			return "", fmt.Errorf("the login to %s is invalid or has expired (run 'coflux login' to authenticate)", studioName(url))
 		}
 		return token, err
 	}

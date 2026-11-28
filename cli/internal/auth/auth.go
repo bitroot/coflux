@@ -9,13 +9,17 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 )
 
+// DefaultStudioURL is the Studio that's used unless another is named.
+const DefaultStudioURL = "https://studio.coflux.com"
+
 var (
 	ErrDeviceFlowExpired = errors.New("device code has expired")
-	ErrNoToken           = errors.New("not logged in to Studio")
-	ErrTokenInvalid      = errors.New("Studio session is invalid or expired")
+	ErrNoToken           = errors.New("not logged in")
+	ErrTokenInvalid      = errors.New("login is invalid or has expired")
 )
 
 // DeviceFlowStart is the response from starting device flow
@@ -33,17 +37,31 @@ type DeviceFlowResult struct {
 	UserID      string `json:"user_id"`
 }
 
-// Credentials stored in config file
+// Credentials are what logging in to a Studio leaves: the device token it
+// gave, and who it's for. The device token is what Studio knows this login
+// by. It's only ever sent to the Studio that gave it, to be exchanged for
+// project tokens, and never to an engine.
 type Credentials struct {
-	StudioToken string `json:"studio_token"`
+	DeviceToken string `json:"device_token"`
 	UserEmail   string `json:"user_email,omitempty"`
 	UserID      string `json:"user_id,omitempty"`
+}
+
+// credentialsFile is the credentials file: a login for each Studio, by its
+// URL.
+type credentialsFile struct {
+	Studios map[string]Credentials `json:"studios"`
 }
 
 // TokenCacheEntry cached project token
 type TokenCacheEntry struct {
 	Token     string  `json:"token"`
 	ExpiresAt float64 `json:"expires_at"`
+}
+
+// studioKey is what a Studio's login and its cached tokens are kept under.
+func studioKey(studioURL string) string {
+	return strings.TrimRight(studioURL, "/")
 }
 
 // GetCredentialsPath returns the path to the credentials file
@@ -59,69 +77,137 @@ func GetCredentialsPath() (string, error) {
 	return filepath.Join(configDir, "credentials.json"), nil
 }
 
-// LoadCredentials loads stored credentials
-func LoadCredentials() (*Credentials, error) {
+// loadCredentialsFile reads every Studio's login. A file that can't be read
+// as one is taken to have none.
+func loadCredentialsFile() (*credentialsFile, error) {
 	path, err := GetCredentialsPath()
 	if err != nil {
 		return nil, err
 	}
 
+	file := &credentialsFile{Studios: map[string]Credentials{}}
 	data, err := os.ReadFile(path)
 	if os.IsNotExist(err) {
-		return nil, nil
+		return file, nil
 	}
 	if err != nil {
 		return nil, err
 	}
 
-	var creds Credentials
-	if err := json.Unmarshal(data, &creds); err != nil {
+	// Before 0.13 the file held one login, without saying which Studio it was
+	// for. It's taken to be the default's, as that's where almost every login
+	// was to, and so that the token goes nowhere else.
+	var stored struct {
+		Studios     map[string]Credentials `json:"studios"`
+		StudioToken string                 `json:"studio_token"`
+		UserEmail   string                 `json:"user_email"`
+		UserID      string                 `json:"user_id"`
+	}
+	if err := json.Unmarshal(data, &stored); err != nil {
+		return file, nil
+	}
+	if stored.Studios != nil {
+		file.Studios = stored.Studios
+	} else if stored.StudioToken != "" {
+		file.Studios[DefaultStudioURL] = Credentials{
+			DeviceToken: stored.StudioToken,
+			UserEmail:   stored.UserEmail,
+			UserID:      stored.UserID,
+		}
+	}
+	return file, nil
+}
+
+// saveCredentialsFile writes every Studio's login, or removes the file if
+// there are none.
+func saveCredentialsFile(file *credentialsFile) error {
+	path, err := GetCredentialsPath()
+	if err != nil {
+		return err
+	}
+	if len(file.Studios) == 0 {
+		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		return nil
+	}
+
+	data, err := json.MarshalIndent(file, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(path, data, 0600)
+}
+
+// LoadCredentials loads the login to a Studio, which is nil if there's none.
+func LoadCredentials(studioURL string) (*Credentials, error) {
+	file, err := loadCredentialsFile()
+	if err != nil {
+		return nil, err
+	}
+	creds, ok := file.Studios[studioKey(studioURL)]
+	if !ok {
 		return nil, nil
 	}
 	return &creds, nil
 }
 
-// SaveCredentials saves credentials to disk
-func SaveCredentials(creds *Credentials) error {
-	path, err := GetCredentialsPath()
+// SaveCredentials saves the login to a Studio, in place of any there was,
+// leaving those to other Studios as they are. The project tokens the last
+// login got aren't this one's, so they go.
+func SaveCredentials(studioURL string, creds *Credentials) error {
+	file, err := loadCredentialsFile()
 	if err != nil {
 		return err
 	}
+	file.Studios[studioKey(studioURL)] = *creds
+	if err := saveCredentialsFile(file); err != nil {
+		return err
+	}
+	return ClearTokenCache(studioURL)
+}
 
-	data, err := json.MarshalIndent(creds, "", "  ")
+// ClearCredentials removes the login to a Studio, and the project tokens it
+// got. False if there wasn't one.
+func ClearCredentials(studioURL string) (bool, error) {
+	file, err := loadCredentialsFile()
+	if err != nil {
+		return false, err
+	}
+	_, found := file.Studios[studioKey(studioURL)]
+	delete(file.Studios, studioKey(studioURL))
+	if err := saveCredentialsFile(file); err != nil {
+		return false, err
+	}
+	return found, ClearTokenCache(studioURL)
+}
+
+// ClearAllCredentials removes the login to every Studio, and every cached
+// project token.
+func ClearAllCredentials() error {
+	if err := saveCredentialsFile(&credentialsFile{}); err != nil {
+		return err
+	}
+	path, err := getTokenCachePath()
 	if err != nil {
 		return err
 	}
-
-	if err := os.WriteFile(path, data, 0600); err != nil {
+	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
 		return err
 	}
 	return nil
 }
 
-// ClearCredentials removes stored credentials
-func ClearCredentials() error {
-	path, err := GetCredentialsPath()
-	if err != nil {
-		return err
-	}
-
-	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
-		return err
-	}
-	return ClearTokenCache()
-}
-
-// GetStudioToken returns the stored Studio session token
-func GetStudioToken() (string, error) {
-	creds, err := LoadCredentials()
+// GetDeviceToken returns the device token for a Studio
+func GetDeviceToken(studioURL string) (string, error) {
+	creds, err := LoadCredentials(studioURL)
 	if err != nil {
 		return "", err
 	}
-	if creds == nil || creds.StudioToken == "" {
+	if creds == nil || creds.DeviceToken == "" {
 		return "", ErrNoToken
 	}
-	return creds.StudioToken, nil
+	return creds.DeviceToken, nil
 }
 
 // StartDeviceFlow initiates the device flow authentication
@@ -238,18 +324,32 @@ func loadTokenCache() (map[string]TokenCacheEntry, error) {
 	}
 
 	var cache map[string]TokenCacheEntry
-	if err := json.Unmarshal(data, &cache); err != nil {
+	if err := json.Unmarshal(data, &cache); err != nil || cache == nil {
 		return make(map[string]TokenCacheEntry), nil
 	}
 	return cache, nil
 }
 
+// saveTokenCache writes the cache, without what's expired: nothing else
+// takes those out. With nothing left, there's no file.
 func saveTokenCache(cache map[string]TokenCacheEntry) error {
 	path, err := getTokenCachePath()
 	if err != nil {
 		return err
 	}
 
+	now := float64(time.Now().Unix())
+	for key, entry := range cache {
+		if entry.ExpiresAt <= now {
+			delete(cache, key)
+		}
+	}
+	if len(cache) == 0 {
+		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		return nil
+	}
 	data, err := json.Marshal(cache)
 	if err != nil {
 		return err
@@ -258,29 +358,41 @@ func saveTokenCache(cache map[string]TokenCacheEntry) error {
 	return os.WriteFile(path, data, 0600)
 }
 
-// ClearTokenCache removes the token cache file
-func ClearTokenCache() error {
-	path, err := getTokenCachePath()
+// cacheKey is what a project token is cached under: the Studio that gave it,
+// then who it's for. A Studio's URL has no space in it, so its tokens are the
+// ones whose keys begin with it and a space.
+func cacheKey(studioURL, team, host string) string {
+	return studioKey(studioURL) + " " + team + ":" + host
+}
+
+// ClearTokenCache removes the project tokens a Studio gave
+func ClearTokenCache(studioURL string) error {
+	cache, err := loadTokenCache()
 	if err != nil {
 		return err
 	}
-	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
-		return err
+	prefix := studioKey(studioURL) + " "
+	for key := range cache {
+		if strings.HasPrefix(key, prefix) {
+			delete(cache, key)
+		}
 	}
-	return nil
+	return saveTokenCache(cache)
 }
 
-// ExchangeForProjectToken exchanges a Studio token for a project JWT
-func ExchangeForProjectToken(team, host, studioURL, studioToken string) (string, int, error) {
-	if studioToken == "" {
+// ExchangeForProjectToken exchanges a Studio's device token for a project
+// token: a JWT, good for a while, that an engine takes. With no device token
+// given, it's the one stored for the Studio.
+func ExchangeForProjectToken(team, host, studioURL, deviceToken string) (string, int, error) {
+	if deviceToken == "" {
 		var err error
-		studioToken, err = GetStudioToken()
+		deviceToken, err = GetDeviceToken(studioURL)
 		if err != nil {
 			return "", 0, err
 		}
 	}
 
-	url := studioURL + "/api/auth/project-token"
+	url := studioKey(studioURL) + "/api/auth/project-token"
 	body := map[string]string{"team": team, "host": host}
 	jsonBody, _ := json.Marshal(body)
 
@@ -289,7 +401,7 @@ func ExchangeForProjectToken(team, host, studioURL, studioToken string) (string,
 		return "", 0, err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+studioToken)
+	req.Header.Set("Authorization", "Bearer "+deviceToken)
 
 	client := &http.Client{}
 	resp, err := client.Do(req)
@@ -325,7 +437,7 @@ func GetProjectToken(team, host, studioURL string, refreshBuffer int) (string, e
 		return "", err
 	}
 
-	key := team + ":" + host
+	key := cacheKey(studioURL, team, host)
 	if entry, ok := cache[key]; ok {
 		if float64(time.Now().Unix()) < entry.ExpiresAt-float64(refreshBuffer) {
 			return entry.Token, nil

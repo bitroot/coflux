@@ -57,13 +57,22 @@ coflux tokens revoke <token-id>
 
 ## Studio authentication
 
-Studio authentication uses a device authorization flow. Run `coflux login`, approve in the browser, and the CLI manages token refresh automatically:
+Members of a team in Studio can authenticate through it, rather than holding a token for the engine. Log in with the device authorization flow, approving it in the browser:
 
 ```bash
 coflux login
 ```
 
-This requires `COFLUX_STUDIO_TEAMS` to be configured on the engine with the allowed team IDs:
+This stores a _device token_ for this machine, in `~/.config/coflux/credentials.json`. The device token is only ever sent to Studio. Whenever the CLI needs to reach an engine, it exchanges the device token for a _project token_, which lasts an hour and is only good for that engine's host, and gets another when it's needed. So there's nothing long-lived for an engine to be given.
+
+The CLI needs to know which team you're acting as a member of. Set it with `--team`, `COFLUX_TEAM`, or in `coflux.toml`:
+
+```toml
+host = "coflux.example.com"
+team = "team-id-1"
+```
+
+The engine, in turn, needs to be told which teams to accept, with `COFLUX_STUDIO_TEAMS`:
 
 ```bash
 coflux engine --team team-id-1 --team team-id-2
@@ -75,6 +84,10 @@ To log out:
 coflux logout
 ```
 
+This removes the stored login. The device stays listed in your settings in Studio, where it can be revoked.
+
+A login is kept for each Studio, so logging in to another (set with `COFLUX_STUDIO_URL`) leaves the first as it is. `coflux logout --all` removes them all.
+
 ## Worker authentication
 
-Workers authenticate using the same token mechanisms. When a token is configured (via `coflux.toml`, the `--token` flag, or Studio login), it is used for all connections to the engine, including WebSocket connections and blob/log uploads.
+A worker uses the configured token (from `coflux.toml`, the `--token` flag, or Studio login) to register its modules and start a _session_ with the engine. From then on it uses its session's own token, for its connection to the engine and for sending blobs, logs and metrics. A session's token only reaches the workspace the worker is in.

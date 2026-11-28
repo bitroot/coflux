@@ -89,6 +89,17 @@ func apiError(statusCode int, body []byte) error {
 	return fmt.Errorf("%s\n  %s", headline, strings.Join(lines, "\n  "))
 }
 
+// errorFor renders an error response, as apiError does. A request refused
+// for want of a token that was never sent says so as well: "unauthorized"
+// alone doesn't say that nothing was set up to give one.
+func (c *Client) errorFor(statusCode int, body []byte) error {
+	err := apiError(statusCode, body)
+	if statusCode == http.StatusUnauthorized && c.token == "" {
+		return fmt.Errorf("%w\n  no token was sent: set a team to authenticate through Studio (--team, COFLUX_TEAM, or team in coflux.toml), or give a token (--token)", err)
+	}
+	return err
+}
+
 // Client provides HTTP API access to the Coflux engine
 type Client struct {
 	baseURL string
@@ -386,7 +397,7 @@ func (c *Client) UpdatePools(ctx context.Context, workspaceID string, pools map[
 		if err := checkVersionMismatch(resp.StatusCode, respBody); err != nil {
 			return err
 		}
-		return apiError(resp.StatusCode, respBody)
+		return c.errorFor(resp.StatusCode, respBody)
 	}
 
 	return nil
@@ -669,7 +680,7 @@ func (c *Client) get(ctx context.Context, path string, params url.Values, result
 		if err := checkVersionMismatch(resp.StatusCode, respBody); err != nil {
 			return err
 		}
-		return apiError(resp.StatusCode, respBody)
+		return c.errorFor(resp.StatusCode, respBody)
 	}
 
 	if result != nil && len(respBody) > 0 {
@@ -710,7 +721,7 @@ func (c *Client) post(ctx context.Context, path string, body any, result any) (h
 		if err := checkVersionMismatch(resp.StatusCode, respBody); err != nil {
 			return nil, err
 		}
-		return nil, apiError(resp.StatusCode, respBody)
+		return nil, c.errorFor(resp.StatusCode, respBody)
 	}
 
 	if result != nil && len(respBody) > 0 {
