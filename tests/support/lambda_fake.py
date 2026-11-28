@@ -35,6 +35,18 @@ HANDLER_DIR = os.path.abspath(
 LOG_TAIL_BYTES = 4096
 
 
+def _kill_group(proc):
+    """Kill an invocation's process, and whatever it started.
+
+    The thread holding its Invoke open waits on it too, so it can have gone
+    (and been reaped) between being seen running and this, which is no error.
+    """
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+
 class FakeLambda:
     def __init__(self, cli_path, cwd, function_name="coflux-worker", timeout=60):
         self.cwd = cwd
@@ -70,7 +82,7 @@ class FakeLambda:
             procs = [i["proc"] for i in self.invocations.values()]
         for proc in procs:
             if proc.poll() is None:
-                os.killpg(proc.pid, signal.SIGKILL)
+                _kill_group(proc)
                 proc.wait(timeout=5)
         self._server.shutdown()
         self._server.server_close()
@@ -198,7 +210,7 @@ class FakeLambda:
             proc.wait(timeout=self.timeout)
         except subprocess.TimeoutExpired:
             timed_out = True
-            os.killpg(proc.pid, signal.SIGKILL)
+            _kill_group(proc)
             proc.wait()
 
         with open(log_path, "rb") as f:
