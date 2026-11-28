@@ -65,6 +65,8 @@ coflux login
 
 This stores a _device token_ for this machine, in `~/.config/coflux/credentials.json`. The device token is only ever sent to Studio. Whenever the CLI needs to reach an engine, it exchanges the device token for a _project token_, which lasts an hour and is only good for that engine's host, and gets another when it's needed. So there's nothing long-lived for an engine to be given.
 
+A login lasts for 90 days, or until it's gone unused for 30. After that, `coflux login` again.
+
 A project token is for you as a member of a team. If just one of your teams has a project at the engine's host, Studio works out which, and nothing more is needed. (The CLI only asks Studio about an engine that has refused it for want of a token.) Otherwise, say which team, with `--team`, `COFLUX_TEAM`, or in `coflux.toml`:
 
 ```toml
