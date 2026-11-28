@@ -292,3 +292,19 @@ jobs:
             sleep 0.2
           done
           exit 1
+
+      # As the release publishes it, so that what's tried from here is the same
+      # file, with its checksum, that `coflux engine` would download.
+      - name: Compress
+        working-directory: engine/dist
+        env:
+          NAME: coflux-engine-${{ matrix.os }}-${{ matrix.arch }}
+        run: |
+          gzip -9 -c coflux-engine > "$NAME.gz"
+          shasum -a 256 "$NAME.gz" > "$NAME.gz.sha256"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: coflux-engine-${{ matrix.os }}-${{ matrix.arch }}
+          path: engine/dist/coflux-engine-*.gz*
