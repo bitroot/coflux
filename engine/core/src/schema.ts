@@ -602,4 +602,10 @@ export const migrations: readonly string[] = [
   CREATE INDEX secret_versions_current ON secret_versions (name, scope, version, nonce, ciphertext)
     WHERE ciphertext IS NOT NULL;
   `,
+  `
+  -- Who asked for a session, as a principal: a worker someone started says
+  -- who, or which token. Null for one the engine opened itself, for a pool's
+  -- worker. Written with the session, so it costs nothing more.
+  ALTER TABLE sessions ADD COLUMN created_by TEXT;
+  `,
 ];

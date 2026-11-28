@@ -2,6 +2,7 @@ package auth
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -109,18 +110,130 @@ func TestCredentialsFromBeforeTheyWereKeyedAreTheDefaultStudios(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var written struct {
-		Studios     map[string]Credentials `json:"studios"`
-		StudioToken string                 `json:"studio_token"`
+	// By Studio, then by the account it's for, and nothing else.
+	want := `{
+  "http://localhost:7000": {
+    "default": {
+      "device_token": "new"
+    }
+  },
+  "https://studio.coflux.com": {
+    "u1": {
+      "device_token": "old",
+      "user_email": "a@example.com"
+    }
+  }
+}`
+	if string(data) != want {
+		t.Errorf("the file as written:\n%s\nwant:\n%s", data, want)
 	}
-	if err := json.Unmarshal(data, &written); err != nil {
+}
+
+func TestWhatIsNotAStudiosLoginsIsPassedOver(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	path, err := GetCredentialsPath()
+	if err != nil {
 		t.Fatal(err)
 	}
-	if written.StudioToken != "" || len(written.Studios) != 2 {
+	// Other things under a name that's no URL, a login with no token, and
+	// something under a URL that isn't logins at all.
+	stored := `{
+  "studios": {"https://studio.coflux.com": {"device_token": "stray"}},
+  "https://one.example.com": {"u1": {"device_token": "one"}, "u0": {"user_email": "a@example.com"}},
+  "https://two.example.com": {"device_token": "flat"}
+}`
+	if err := os.WriteFile(path, []byte(stored), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	if urls, err := Logins(); err != nil || len(urls) != 1 || urls[0] != "https://one.example.com" {
+		t.Errorf("Logins() = %v, %v", urls, err)
+	}
+	creds, err := LoadCredentials("https://one.example.com")
+	if err != nil || creds == nil || creds.UserID != "u1" || creds.DeviceToken != "one" {
+		t.Errorf("LoadCredentials() = %+v, %v", creds, err)
+	}
+	if _, err := GetDeviceToken(DefaultStudioURL); err != ErrNoToken {
+		t.Errorf("err = %v, want ErrNoToken", err)
+	}
+
+	// And it's gone once the file's written again.
+	if err := SaveCredentials("https://three.example.com", &Credentials{DeviceToken: "three", UserID: "u3"}); err != nil {
+		t.Fatal(err)
+	}
+	data, _ := os.ReadFile(path)
+	var written map[string]json.RawMessage
+	if err := json.Unmarshal(data, &written); err != nil || len(written) != 2 {
 		t.Errorf("the file as written: %s", data)
 	}
-	if written.Studios[DefaultStudioURL].DeviceToken != "old" {
-		t.Errorf("the old login as written: %+v", written.Studios[DefaultStudioURL])
+}
+
+func TestALoginReplacesAnotherAccountsAtTheSameStudio(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	// Each account's device token gets a project token of its own.
+	var asked []string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		device := r.Header.Get("Authorization")
+		asked = append(asked, device)
+		_ = json.NewEncoder(w).Encode(map[string]any{"token": "for " + device, "expiresIn": 3600})
+	}))
+	defer server.Close()
+
+	if err := SaveCredentials(server.URL, &Credentials{DeviceToken: "work", UserID: "u1"}); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := GetProjectToken("team", "host", server.URL, 60); got != "for Bearer work" {
+		t.Errorf("GetProjectToken() = %q", got)
+	}
+
+	// The file could keep both, but a login is still the only one.
+	if err := SaveCredentials(server.URL, &Credentials{DeviceToken: "personal", UserID: "u2"}); err != nil {
+		t.Fatal(err)
+	}
+	creds, err := LoadCredentials(server.URL)
+	if err != nil || creds == nil || creds.UserID != "u2" || creds.DeviceToken != "personal" {
+		t.Errorf("LoadCredentials() = %+v, %v", creds, err)
+	}
+	// And what the other account was given isn't this one's.
+	if got, _ := GetProjectToken("team", "host", server.URL, 60); got != "for Bearer personal" {
+		t.Errorf("GetProjectToken() = %q", got)
+	}
+	if len(asked) != 2 {
+		t.Errorf("Studio was asked %d times, want 2", len(asked))
+	}
+}
+
+func TestARefusalSaysWhatStudioSaid(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	body := `{"error":"login_required","error_description":"This team needs a login from the last 12 hours"}`
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte(body))
+	}))
+	defer server.Close()
+	if err := SaveCredentials(server.URL, &Credentials{DeviceToken: "device"}); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err := GetProjectToken("team", "host", server.URL, 60)
+	var refused *RefusedError
+	if !errors.As(err, &refused) {
+		t.Fatalf("err = %v, want a RefusedError", err)
+	}
+	if refused.Error() != "This team needs a login from the last 12 hours" || !refused.LoginRequired() {
+		t.Errorf("refused = %+v", refused)
+	}
+
+	// With nothing to say, it's the code, or failing that the status.
+	body = `{"error":"forbidden"}`
+	_, err = GetProjectToken("team", "host", server.URL, 60)
+	if !errors.As(err, &refused) || refused.Error() != "forbidden" || refused.LoginRequired() {
+		t.Errorf("err = %v", err)
+	}
+	body = "nope"
+	_, err = GetProjectToken("team", "host", server.URL, 60)
+	if !errors.As(err, &refused) || refused.Error() != "HTTP 403" {
+		t.Errorf("err = %v", err)
 	}
 }
 

@@ -93,18 +93,10 @@ func runWorker(cmd *cobra.Command, args []string) error {
 		cfg.Worker.Accepts = append(cfg.Worker.Accepts, workerAccepts...)
 	}
 
-	// Resolve token (may involve auth flow). A worker launched for a pool has
-	// its session's token, which does for everything it asks of the engine, so
-	// unless it's been given a token or a team, nothing else is looked for.
-	token := ""
-	if session == "" || getToken() != "" || getTeam() != "" {
-		var err error
-		if token, err = resolveToken(); err != nil {
-			return err
-		}
-	}
-	if token == "" {
-		token = session
+	// Resolve token (may involve auth flow)
+	token, err := workerToken(session)
+	if err != nil {
+		return err
 	}
 	cfg.Token = token
 
@@ -214,6 +206,24 @@ func runWorker(cmd *cobra.Command, args []string) error {
 
 // drainWorker runs a graceful drain with the configured timeout, aborting
 // early if abortCh is closed.
+// workerToken resolves the token a worker asks the engine with. A worker
+// launched for a pool has its session's token, which does for everything it
+// asks, so unless it's been given a token or a team, nothing else is looked
+// for: not the login of whoever's machine it's on.
+func workerToken(session string) (string, error) {
+	if session != "" && getToken() == "" && getTeam() == "" {
+		return session, nil
+	}
+	token, err := resolveToken()
+	if err != nil {
+		return "", err
+	}
+	if token == "" {
+		token = session
+	}
+	return token, nil
+}
+
 func drainWorker(w *worker.Worker, timeout time.Duration, abortCh <-chan struct{}, logger *slog.Logger) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -272,7 +282,7 @@ func runWorkerWithWatch(
 
 	for {
 		// Re-resolve token before each run (project tokens may have expired)
-		token, err := resolveToken()
+		token, err := workerToken(session)
 		if err != nil {
 			return fmt.Errorf("failed to refresh token: %w", err)
 		}

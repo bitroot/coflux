@@ -1,5 +1,11 @@
 import { type HttpRequest, type HttpResponse, failure, json, operation } from "./api.ts";
-import { authenticate, coversAny, studioKeysFetched, studioKeysUrl } from "./auth.ts";
+import {
+  type Principal,
+  authenticate,
+  coversAny,
+  studioKeysFetched,
+  studioKeysUrl,
+} from "./auth.ts";
 import { exceeded } from "./caps.ts";
 import {
   checkSize,
@@ -152,10 +158,11 @@ export class Engine {
       idle_at: number | null;
       draining_at: number | null;
       created_at: number;
+      created_by: string | null;
     }>(
       `SELECT id, external_id, secret_hash, workspace_id, provides, accepts, targets, concurrency,
          activation_timeout_ms, reconnection_timeout_ms, activated_at,
-         disconnected_at, seen_at, executions, idle_at, draining_at, created_at
+         disconnected_at, seen_at, executions, idle_at, draining_at, created_at, created_by
        FROM sessions WHERE expired_at IS NULL`,
     )) {
       state.addSession({
@@ -181,6 +188,7 @@ export class Engine {
         lastSeenAt: row.seen_at ?? now,
         checkAt: null,
         workerId: null,
+        createdBy: row.created_by ? (JSON.parse(row.created_by) as Principal) : null,
         activated: row.activated_at !== null,
         declared: row.targets !== null,
         // It last connected when its liveness was last written.

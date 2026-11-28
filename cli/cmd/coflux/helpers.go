@@ -54,6 +54,15 @@ func resolveToken() (string, error) {
 		if errors.Is(err, auth.ErrTokenInvalid) {
 			return "", fmt.Errorf("the login to %s is invalid or has expired (run 'coflux login' to authenticate)", studioName(url))
 		}
+		// The login's good, but Studio won't give a token for this: it says why.
+		var refused *auth.RefusedError
+		if errors.As(err, &refused) {
+			hint := ""
+			if refused.LoginRequired() {
+				hint = " (run 'coflux login' to authenticate)"
+			}
+			return "", fmt.Errorf("%s gave no token for team %s at %s: %s%s", studioName(url), team, getHost(), refused, hint)
+		}
 		return token, err
 	}
 
@@ -66,8 +75,13 @@ func resolveToken() (string, error) {
 	if !api.NewClient(host, isSecure(), "").WantsToken(ctx) {
 		return "", nil
 	}
-	// Whatever stops Studio giving one, the engine's refusal says what to do.
-	token, _ = auth.GetProjectToken("", host, url, 60)
+	token, err := auth.GetProjectToken("", host, url, 60)
+	// Studio can't tell which team it's for, which is something to be told.
+	// Whatever else stops it giving one, the engine's refusal says what to do.
+	var refused *auth.RefusedError
+	if errors.As(err, &refused) && refused.Code == "team_required" {
+		return "", fmt.Errorf("%s: set a team (--team, COFLUX_TEAM, or team in coflux.toml), or give a token (--token)", refused)
+	}
 	return token, nil
 }
 

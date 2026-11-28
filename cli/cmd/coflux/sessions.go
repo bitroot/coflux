@@ -32,6 +32,7 @@ type sessionEntry struct {
 	id          string
 	connected   bool
 	poolName    string
+	createdBy   string // who asked for it, as "<type> <id>", if anyone in particular
 	workerState string
 	executions  int
 	concurrency int
@@ -51,6 +52,9 @@ func parseSessionEntries(data map[string]any) []sessionEntry {
 		entry.connected, _ = s["connected"].(bool)
 		if pn, ok := s["poolName"].(string); ok {
 			entry.poolName = pn
+		}
+		if principal, ok := s["createdBy"].(map[string]any); ok {
+			entry.createdBy = fmt.Sprintf("%s %s", getString(principal, "type"), getString(principal, "externalId"))
 		}
 		if ws, ok := s["workerState"].(string); ok {
 			entry.workerState = ws
@@ -187,16 +191,23 @@ func watchSessions(ctx context.Context, host string, secure bool, token string, 
 }
 
 func renderSessionsTable(entries []sessionEntry) []string {
-	headers := []string{"Session", "Pool", "Targets", "Provides", "Load"}
+	headers := []string{"Session", "Pool", "Started by", "Targets", "Provides", "Load"}
 	var rows [][]string
 	for _, e := range entries {
 		pool := e.poolName
 		if pool == "" {
 			pool = colorDim + "(none)" + colorReset
 		}
+		// A pool's worker is the engine's own, and a session from before this
+		// was recorded doesn't say.
+		by := e.createdBy
+		if by == "" {
+			by = "-"
+		}
 		row := []string{
 			formatSessionStatus(e) + " " + e.id,
 			pool,
+			by,
 			fmt.Sprintf("%d", e.targets),
 			formatProvides(e.provides),
 			formatLoad(e.executions, e.concurrency),

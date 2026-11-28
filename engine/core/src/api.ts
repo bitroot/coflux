@@ -132,6 +132,7 @@ function createSession(state: State, body: Body): HttpResponse {
     workspace,
     parseTags(body["provides"]),
     parseTags(body["accepts"]),
+    state.actor,
   );
   return json(200, { sessionId: token });
 }

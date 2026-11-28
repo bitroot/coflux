@@ -39,19 +39,52 @@ type DeviceFlowResult struct {
 }
 
 // Credentials are what logging in to a Studio leaves: the device token it
-// gave, and who it's for. The device token is what Studio knows this login
-// by. It's only ever sent to the Studio that gave it, to be exchanged for
-// project tokens, and never to an engine.
+// gave, and whose account it's for. The device token is what Studio knows
+// this login by. It's only ever sent to the Studio that gave it, to be
+// exchanged for project tokens, and never to an engine.
 type Credentials struct {
 	DeviceToken string `json:"device_token"`
-	UserEmail   string `json:"user_email,omitempty"`
-	UserID      string `json:"user_id,omitempty"`
+	// For whoever reads the file: nothing goes by it.
+	UserEmail string `json:"user_email,omitempty"`
+	// The account's ID, which is what the login is kept under.
+	UserID string `json:"-"`
 }
 
-// credentialsFile is the credentials file: a login for each Studio, by its
+// studioLogins is the logins to one Studio, by the ID of the account each is
+// for. Only one is kept so far (logging in replaces it), but there's a place
+// for a login to each of someone's accounts at a Studio.
+type studioLogins map[string]Credentials
+
+// inUse is the login to use, or nil if there's none: the one there is. Were
+// there several, it's the first by ID, so that it's at least always the same.
+func (l studioLogins) inUse() *Credentials {
+	ids := make([]string, 0, len(l))
+	for id := range l {
+		ids = append(ids, id)
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	sort.Strings(ids)
+	creds := l[ids[0]]
+	creds.UserID = ids[0]
+	return &creds
+}
+
+// credentialsFile is the credentials file: the logins to each Studio, by its
 // URL.
-type credentialsFile struct {
-	Studios map[string]Credentials `json:"studios"`
+type credentialsFile map[string]studioLogins
+
+// accountKey is what an account's login is kept under: its ID, or failing
+// that (a Studio that didn't say) its email.
+func accountKey(creds *Credentials) string {
+	if creds.UserID != "" {
+		return creds.UserID
+	}
+	if creds.UserEmail != "" {
+		return creds.UserEmail
+	}
+	return "default"
 }
 
 // TokenCacheEntry cached project token
@@ -78,15 +111,15 @@ func GetCredentialsPath() (string, error) {
 	return filepath.Join(configDir, "credentials.json"), nil
 }
 
-// loadCredentialsFile reads every Studio's login. A file that can't be read
+// loadCredentialsFile reads every Studio's logins. A file that can't be read
 // as one is taken to have none.
-func loadCredentialsFile() (*credentialsFile, error) {
+func loadCredentialsFile() (credentialsFile, error) {
 	path, err := GetCredentialsPath()
 	if err != nil {
 		return nil, err
 	}
 
-	file := &credentialsFile{Studios: map[string]Credentials{}}
+	file := credentialsFile{}
 	data, err := os.ReadFile(path)
 	if os.IsNotExist(err) {
 		return file, nil
@@ -98,35 +131,52 @@ func loadCredentialsFile() (*credentialsFile, error) {
 	// Before 0.13 the file held one login, without saying which Studio it was
 	// for. It's taken to be the default's, as that's where almost every login
 	// was to, and so that the token goes nowhere else.
-	var stored struct {
-		Studios     map[string]Credentials `json:"studios"`
-		StudioToken string                 `json:"studio_token"`
-		UserEmail   string                 `json:"user_email"`
-		UserID      string                 `json:"user_id"`
+	var old struct {
+		StudioToken string `json:"studio_token"`
+		UserEmail   string `json:"user_email"`
+		UserID      string `json:"user_id"`
 	}
+	if err := json.Unmarshal(data, &old); err == nil && old.StudioToken != "" {
+		creds := &Credentials{DeviceToken: old.StudioToken, UserEmail: old.UserEmail, UserID: old.UserID}
+		file[DefaultStudioURL] = studioLogins{accountKey(creds): *creds}
+		return file, nil
+	}
+
+	var stored map[string]json.RawMessage
 	if err := json.Unmarshal(data, &stored); err != nil {
 		return file, nil
 	}
-	if stored.Studios != nil {
-		file.Studios = stored.Studios
-	} else if stored.StudioToken != "" {
-		file.Studios[DefaultStudioURL] = Credentials{
-			DeviceToken: stored.StudioToken,
-			UserEmail:   stored.UserEmail,
-			UserID:      stored.UserID,
+	for url, raw := range stored {
+		// Anything that isn't a Studio's logins is passed over, and so goes
+		// when the file's next written.
+		var logins studioLogins
+		if !isStudioURL(url) || json.Unmarshal(raw, &logins) != nil {
+			continue
+		}
+		for id, creds := range logins {
+			if creds.DeviceToken == "" {
+				delete(logins, id)
+			}
+		}
+		if len(logins) > 0 {
+			file[url] = logins
 		}
 	}
 	return file, nil
 }
 
-// saveCredentialsFile writes every Studio's login, or removes the file if
+func isStudioURL(key string) bool {
+	return strings.HasPrefix(key, "https://") || strings.HasPrefix(key, "http://")
+}
+
+// saveCredentialsFile writes every Studio's logins, or removes the file if
 // there are none.
-func saveCredentialsFile(file *credentialsFile) error {
+func saveCredentialsFile(file credentialsFile) error {
 	path, err := GetCredentialsPath()
 	if err != nil {
 		return err
 	}
-	if len(file.Studios) == 0 {
+	if len(file) == 0 {
 		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
 			return err
 		}
@@ -146,22 +196,18 @@ func LoadCredentials(studioURL string) (*Credentials, error) {
 	if err != nil {
 		return nil, err
 	}
-	creds, ok := file.Studios[studioKey(studioURL)]
-	if !ok {
-		return nil, nil
-	}
-	return &creds, nil
+	return file[studioKey(studioURL)].inUse(), nil
 }
 
-// SaveCredentials saves the login to a Studio, in place of any there was,
-// leaving those to other Studios as they are. The project tokens the last
-// login got aren't this one's, so they go.
+// SaveCredentials saves the login to a Studio, in place of any there was
+// (whichever account's), leaving those to other Studios as they are. The
+// project tokens the last login got aren't this one's, so they go.
 func SaveCredentials(studioURL string, creds *Credentials) error {
 	file, err := loadCredentialsFile()
 	if err != nil {
 		return err
 	}
-	file.Studios[studioKey(studioURL)] = *creds
+	file[studioKey(studioURL)] = studioLogins{accountKey(creds): *creds}
 	if err := saveCredentialsFile(file); err != nil {
 		return err
 	}
@@ -175,8 +221,8 @@ func ClearCredentials(studioURL string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	_, found := file.Studios[studioKey(studioURL)]
-	delete(file.Studios, studioKey(studioURL))
+	_, found := file[studioKey(studioURL)]
+	delete(file, studioKey(studioURL))
 	if err := saveCredentialsFile(file); err != nil {
 		return false, err
 	}
@@ -189,8 +235,8 @@ func Logins() ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	urls := make([]string, 0, len(file.Studios))
-	for url := range file.Studios {
+	urls := make([]string, 0, len(file))
+	for url := range file {
 		urls = append(urls, url)
 	}
 	sort.Strings(urls)
@@ -378,8 +424,9 @@ func saveTokenCache(cache map[string]TokenCacheEntry) error {
 }
 
 // cacheKey is what a project token is cached under: the Studio that gave it,
-// then who it's for. A Studio's URL has no space in it, so its tokens are the
-// ones whose keys begin with it and a space.
+// then the team and host it's for. A Studio's URL has no space in it, so its
+// tokens are the ones whose keys begin with it and a space. They're the
+// tokens of whichever account is logged in to it, as logging in drops them.
 func cacheKey(studioURL, team, host string) string {
 	return studioKey(studioURL) + " " + team + ":" + host
 }
@@ -397,6 +444,32 @@ func ClearTokenCache(studioURL string) error {
 		}
 	}
 	return saveTokenCache(cache)
+}
+
+// RefusedError is Studio declining to give a project token, for a login
+// that's good: the user isn't in the team, say, or the team wants a more
+// recent login than this. What it says is for whoever's asking to read.
+type RefusedError struct {
+	StatusCode int
+	// Studio's code for why, and what it has to say about it, if anything.
+	Code        string
+	Description string
+}
+
+func (e *RefusedError) Error() string {
+	switch {
+	case e.Description != "":
+		return e.Description
+	case e.Code != "":
+		return e.Code
+	}
+	return fmt.Sprintf("HTTP %d", e.StatusCode)
+}
+
+// LoginRequired reports whether Studio says that logging in again is what
+// would put it right.
+func (e *RefusedError) LoginRequired() bool {
+	return e.Code == "login_required"
 }
 
 // ExchangeForProjectToken exchanges a Studio's device token for a project
@@ -439,7 +512,16 @@ func ExchangeForProjectToken(team, host, studioURL, deviceToken string) (string,
 
 	if resp.StatusCode != http.StatusOK {
 		body, _ := io.ReadAll(resp.Body)
-		return "", 0, fmt.Errorf("failed to exchange token: %s", string(body))
+		var refusal struct {
+			Error            string `json:"error"`
+			ErrorDescription string `json:"error_description"`
+		}
+		_ = json.Unmarshal(body, &refusal)
+		return "", 0, &RefusedError{
+			StatusCode:  resp.StatusCode,
+			Code:        refusal.Error,
+			Description: refusal.ErrorDescription,
+		}
 	}
 
 	var result struct {
@@ -455,6 +537,13 @@ func ExchangeForProjectToken(team, host, studioURL, deviceToken string) (string,
 
 // GetProjectToken gets a project token, using cache if available
 func GetProjectToken(team, host, studioURL string, refreshBuffer int) (string, error) {
+	creds, err := LoadCredentials(studioURL)
+	if err != nil {
+		return "", err
+	}
+	if creds == nil || creds.DeviceToken == "" {
+		return "", ErrNoToken
+	}
 	cache, err := loadTokenCache()
 	if err != nil {
 		return "", err
@@ -468,7 +557,7 @@ func GetProjectToken(team, host, studioURL string, refreshBuffer int) (string, e
 	}
 
 	// Exchange for new token
-	token, expiresIn, err := ExchangeForProjectToken(team, host, studioURL, "")
+	token, expiresIn, err := ExchangeForProjectToken(team, host, studioURL, creds.DeviceToken)
 	if err != nil {
 		return "", err
 	}

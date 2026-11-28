@@ -1444,6 +1444,42 @@ function secured() {
   return { harness, post, staging, production };
 }
 
+test("a session says who asked for it, across losing memory, and a pool's worker's is nobody's", () => {
+  const harness = new Harness(true, { ...SECURE, launcherTypes: ["process"] });
+  const post = (token: string, name: string, body: unknown) =>
+    as(harness, token, "POST", `/api/${name}`, body).body;
+  const workspace = post("super-token", "create_workspace", { name: "staging" }).id as string;
+  const { token, externalId } = post("super-token", "create_token", { name: "ci" });
+  const sessions = () =>
+    as(harness, "super-token", "GET", `/topics/workspaces/${workspace}/sessions`).body;
+  const created = (name: string) =>
+    (post(name, "create_session", { workspaceId: workspace }).sessionId as string).split(".")[0]!;
+
+  const mine = created(token);
+  // The super token is nobody in particular.
+  const anyones = created("super-token");
+  assert.deepEqual(sessions()[mine].createdBy, { type: "token", externalId });
+  assert.equal(sessions()[anyones].createdBy, null);
+  harness.restart();
+  assert.deepEqual(sessions()[mine].createdBy, { type: "token", externalId });
+
+  // A pool's worker is launched for what the token submits, but it's the
+  // engine's own, not the token's.
+  post(token, "create_pool", {
+    workspaceId: workspace,
+    poolName: "p",
+    pool: { modules: ["test"], launcher: { type: "process", directory: "/tmp" } },
+  });
+  post(token, "submit_workflow", { workspaceId: workspace, module: "test", target: "ok", arguments: [] });
+  assert.equal(harness.launcherCalls.filter((call) => call.type === "launch").length, 1);
+  const launched = Object.entries(sessions() as Record<string, any>).filter(
+    ([id]) => id !== mine && id !== anyones,
+  );
+  assert.equal(launched.length, 1);
+  assert.equal(launched[0]![1].poolName, "p");
+  assert.equal(launched[0]![1].createdBy, null);
+});
+
 test("a token's grant limits the topics it can read, across losing memory", () => {
   const { harness, post, staging, production } = secured();
   const { token } = post("create_token", { name: "ci", workspaces: ["staging"] });

@@ -282,6 +282,8 @@ def test_sessions_topic(worker):
             "accepts": {},
             "workerState": None,
             "executions": 0,
+            # Nobody in particular, with authentication off.
+            "createdBy": None,
         }
 
         run_id = ctx.submit("test", "main")["runId"]

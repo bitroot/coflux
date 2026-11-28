@@ -294,6 +294,7 @@ function sessionsValue(state: State, workspace: string): Json | undefined {
       accepts: session.accepts,
       workerState: worker?.state ?? null,
       executions: session.executions,
+      createdBy: session.createdBy && { ...session.createdBy },
     };
   }
   return value;

@@ -11,7 +11,7 @@
 // stop asked twice, which launchers take in their stride.
 
 import type { Launcher, LaunchResult, PollResult, StopResult } from "./host.ts";
-import { principalJson } from "./auth.ts";
+import { type Principal, principalJson } from "./auth.ts";
 import { abandon } from "./lifecycle.ts";
 import { POOLS, readDefinition } from "./pools.ts";
 import { resolveSecret } from "./secrets.ts";
@@ -257,6 +257,9 @@ export function openSession(
   workspaceId: number,
   provides: Tags,
   accepts: Tags,
+  // Who's asking, which isn't whoever's operation it happens in: a pool's
+  // worker is the engine's own, whatever led to its launch.
+  createdBy: Principal | null,
 ): { session: Session; token: string } {
   const externalId = state.generateId("", "sessions", SESSION_ID_LENGTH);
   const secret = state.randomId(SECRET_LENGTH);
@@ -264,8 +267,8 @@ export function openSession(
   const now = state.now();
   const { id } = state.sql.get<{ id: number }>(
     `INSERT INTO sessions (external_id, secret_hash, workspace_id, provides, accepts,
-       activation_timeout_ms, reconnection_timeout_ms, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
+       activation_timeout_ms, reconnection_timeout_ms, created_at, created_by)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
     externalId,
     secretHash,
     workspaceId,
@@ -274,6 +277,7 @@ export function openSession(
     DEFAULT_ACTIVATION_TIMEOUT_MS,
     DEFAULT_RECONNECTION_TIMEOUT_MS,
     now,
+    principalJson(createdBy),
   )!;
   state.used++;
   const session: Session = {
@@ -296,6 +300,7 @@ export function openSession(
     lastSeenAt: now,
     checkAt: null,
     workerId: null,
+    createdBy,
     activated: false,
     declared: false,
     readyDeadline: null,
@@ -576,7 +581,7 @@ function launch(state: State, pool: Pool): void {
   const now = state.now();
   const provides = (pool.definition["provides"] ?? {}) as Tags;
   const accepts = (pool.definition["accepts"] ?? {}) as Tags;
-  const { session, token } = openSession(state, pool.workspaceId, provides, accepts);
+  const { session, token } = openSession(state, pool.workspaceId, provides, accepts, null);
   const externalId = uuid(state);
   const launcher = launcherOf(pool);
   const { id } = state.sql.get<{ id: number }>(

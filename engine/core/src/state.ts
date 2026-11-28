@@ -111,6 +111,8 @@ export interface Session {
   // it can run, by when it has to have said, and since when it's been idle.
   // See `fleet.ts`.
   workerId: number | null;
+  // Who asked for it, or null for one the engine opened for a pool's worker.
+  createdBy: Principal | null;
   activated: boolean;
   declared: boolean;
   readyDeadline: number | null;
