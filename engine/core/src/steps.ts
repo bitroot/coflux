@@ -1,6 +1,7 @@
 // Creating work: what a step was asked to be, the keys that decide when it can be
 // reused, and the rows for a new run or a new child.
 
+import { type Exceeded, exceeded, queueFull } from "./caps.ts";
 import { sha256 } from "./hash.ts";
 import { type Key, schedule } from "./lifecycle.ts";
 import type {
@@ -335,14 +336,15 @@ export function registerGroup(
   state.touchStep(parent.run, parent.step);
 }
 
-// A step submitted by a running execution, or the one it's memoised to.
+// A step submitted by a running execution, or the one it's memoised to. Or
+// the limit that a new step would be past.
 export function createChild(
   state: State,
   parent: Key,
   workspaceId: number,
   spec: StepSpec,
   group: Json,
-): string {
+): string | Exceeded {
   const run = state.sql.get<{ options: string }>(
     "SELECT options FROM runs WHERE id = ?",
     parent.runId,
@@ -362,6 +364,8 @@ export function createChild(
     "SELECT MAX(number) + 1 AS number FROM steps WHERE run_id = ?",
     parent.runId,
   )!;
+  const past = exceeded(state, "runSteps", number - 1) ?? queueFull(state);
+  if (past) return past;
   const options = stepOptions(
     { ...spec, groupGate: typeof group === "number" ? groupGate(state, parent, group) : undefined },
     runOptions.requires,

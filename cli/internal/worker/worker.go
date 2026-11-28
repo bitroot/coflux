@@ -38,6 +38,9 @@ const (
 	heartbeatInterval    = 5 * time.Second
 	initialReconnectWait = 1 * time.Second
 	maxReconnectWait     = 10 * time.Second
+	// How long to leave it between attempts once the engine has refused the
+	// connection, as it will again until something changes there.
+	maxRefusedWait = 5 * time.Minute
 )
 
 // Worker manages the worker lifecycle
@@ -402,6 +405,8 @@ func (w *Worker) resolveWorkspaceID(ctx context.Context) (string, error) {
 // runWithReconnect runs the WebSocket connection with automatic reconnection
 func (w *Worker) runWithReconnect(ctx context.Context, targets map[string]map[string][]string) error {
 	reconnectWait := initialReconnectWait
+	// Why the engine last refused the connection, if it did.
+	refused := ""
 
 	for {
 		connected, err := w.runConnection(ctx, targets)
@@ -416,17 +421,21 @@ func (w *Worker) runWithReconnect(ctx context.Context, targets map[string]map[st
 			return err
 		}
 
-		// Reset backoff after a successful connection (transient disconnect)
-		if connected {
-			reconnectWait = initialReconnectWait
-		}
-
-		// Exponential backoff with cap
-		reconnectWait = min(reconnectWait*2, maxReconnectWait)
+		reason := refusalReason(err)
+		reconnectWait = nextReconnectWait(reconnectWait, connected, reason != "")
 
 		// Log disconnection and wait before reconnecting
 		delay := reconnectWait + time.Duration(rand.Float64()*float64(reconnectWait)/2)
-		w.logger.Warn("disconnected from the engine, reconnecting", "error", err, "delay", delay)
+		switch {
+		case reason == "":
+			w.logger.Warn("disconnected from the engine, reconnecting", "error", err, "delay", delay)
+		case reason != refused:
+			// Said once: it'll be the same until something changes at the engine.
+			w.logger.Warn("the engine refused the connection, and will be tried again", "reason", reason, "delay", delay)
+		default:
+			w.logger.Debug("the engine refused the connection again", "reason", reason, "delay", delay)
+		}
+		refused = reason
 
 		select {
 		case <-ctx.Done():
@@ -495,6 +504,35 @@ func (w *Worker) runConnection(ctx context.Context, targets map[string]map[strin
 
 	// Wait for connection loop to complete
 	return true, <-errCh
+}
+
+// refusalReason is why the engine turned the connection away, if that's what
+// happened: before it was made, or by closing it for a limit on how many
+// workers may be connected. Empty for anything else.
+func refusalReason(err error) string {
+	var refused *api.RefusedError
+	if errors.As(err, &refused) {
+		return refused.Reason()
+	}
+	var closeErr *websocket.CloseError
+	if errors.As(err, &closeErr) && closeErr.Text == "limit_exceeded" {
+		return closeErr.Text
+	}
+	return ""
+}
+
+// nextReconnectWait is how long to wait before connecting again, given how
+// long was waited last time. A connection that was made and then lost starts
+// from the beginning. One the engine refused doesn't, whether or not it was
+// made first, and is left for much longer.
+func nextReconnectWait(last time.Duration, connected, refused bool) time.Duration {
+	if refused {
+		return min(last*2, maxRefusedWait)
+	}
+	if connected {
+		last = initialReconnectWait
+	}
+	return min(last*2, maxReconnectWait)
 }
 
 // isFatalError checks if an error should prevent reconnection

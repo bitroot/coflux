@@ -466,6 +466,9 @@ function submit(state: State, session: Session, message: WorkerMessage): void {
     },
     group,
   );
+  if (typeof id !== "string") {
+    return state.send(session.conn!, [3, message.id!, "limit_exceeded", id]);
+  }
   state.send(session.conn!, [2, message.id!, [id, module, target]]);
 }
 

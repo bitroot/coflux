@@ -16,6 +16,7 @@ import {
   type EngineConfig,
   type HttpRequest,
   type LaunchResult,
+  type Limits,
   type Need,
   corsHeaders,
   resolveProject,
@@ -347,6 +348,8 @@ export function config(env: NodeJS.ProcessEnv): ServerConfig {
       ...(env["COFLUX_ARCHIVE_THRESHOLD"]
         ? { archiveThreshold: Number(env["COFLUX_ARCHIVE_THRESHOLD"]) }
         : {}),
+      hold: hold(env["COFLUX_HOLD"]),
+      limits: limits(env),
     },
     // Days to keep logs and metrics for, with 0 for ever.
     telemetry: { retentionMs: retention(env["COFLUX_TELEMETRY_RETENTION_DAYS"]) },
@@ -372,6 +375,33 @@ function retention(value: string | undefined): number | null {
   const days = Number(value || 30);
   if (!Number.isFinite(days) || days < 0) throw new Error("invalid COFLUX_TELEMETRY_RETENTION_DAYS");
   return days === 0 ? null : days * DAY_MS;
+}
+
+// Every project is on hold for this reason, if one's given: a word for
+// whoever asks why nothing's running.
+function hold(reason: string | undefined): { reason: string } | null {
+  if (!reason) return null;
+  if (!/^[a-z0-9_]{1,64}$/.test(reason)) throw new Error("invalid COFLUX_HOLD");
+  return { reason };
+}
+
+const LIMITS = {
+  COFLUX_MAX_RUN_STEPS: "runSteps",
+  COFLUX_MAX_WORKERS: "workers",
+  COFLUX_MAX_QUEUED: "queued",
+} as const;
+
+// The limits each project has, which is none that aren't set.
+function limits(env: NodeJS.ProcessEnv): Limits {
+  const found: Limits = {};
+  for (const [name, limit] of Object.entries(LIMITS)) {
+    const value = env[name];
+    if (!value) continue;
+    const max = Number(value);
+    if (!Number.isSafeInteger(max) || max < 1) throw new Error(`invalid ${name}`);
+    found[limit] = max;
+  }
+  return found;
 }
 
 // A comma-separated list, or undefined for one that's unset or empty.

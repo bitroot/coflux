@@ -2,6 +2,7 @@
 
 import { type AssetEntries, assetExists, putAsset } from "./assets.ts";
 import { type Access, coversAny } from "./auth.ts";
+import { queueFull } from "./caps.ts";
 import {
   catalogOption,
   heads,
@@ -612,6 +613,15 @@ const FIELDS: { [operation: string]: [{ [field: string]: Check }, { [field: stri
   ...Object.fromEntries([...POOLS].map((name) => [name, [WORKSPACE]])),
 };
 
+// Why new work can't be asked for from outside, if it can't: the project's on
+// hold, or as much is waiting as it may have. A running execution's own steps
+// are taken while it's on hold, so that what's begun isn't broken off.
+function refusal(state: State): HttpResponse | null {
+  if (state.hold) return failure(403, "held", { reason: state.hold.reason });
+  const past = queueFull(state);
+  return past && failure(429, "limit_exceeded", past);
+}
+
 // Everything that names a workspace, by id or by an input of it, needs a grant
 // that covers it.
 export function operation(
@@ -685,9 +695,9 @@ export function operation(
     case "resume_worker":
       return changeWorkerState(state, body, "active");
     case "submit_workflow":
-      return submitWorkflow(state, body);
+      return refusal(state) ?? submitWorkflow(state, body);
     case "rerun_step":
-      return rerunStep(state, body);
+      return refusal(state) ?? rerunStep(state, body);
     case "get_catalog":
       return getCatalog(state, body);
     case "get_catalog_versions":

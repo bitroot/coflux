@@ -1,5 +1,6 @@
 import { type HttpRequest, type HttpResponse, failure, json, operation } from "./api.ts";
 import { authenticate, coversAny, studioKeysFetched, studioKeysUrl } from "./auth.ts";
+import { exceeded } from "./caps.ts";
 import {
   checkSize,
   coldNeeds,
@@ -46,7 +47,15 @@ import {
   writeSeen,
 } from "./scheduler.ts";
 import { migrate } from "./sql/migrate.ts";
-import { type EngineConfig, type Session, State, type Tags } from "./state.ts";
+import {
+  type EngineConfig,
+  type Hold,
+  type Limits,
+  QUEUE_GROUP,
+  type Session,
+  State,
+  type Tags,
+} from "./state.ts";
 import { loadStreams } from "./streams.ts";
 import { type Json, Topics } from "./topics.ts";
 import { type Usage, usage } from "./usage.ts";
@@ -54,7 +63,7 @@ import { route } from "./views.ts";
 import { type WorkerMessage, namedRuns, workerMessage } from "./worker.ts";
 import { liveWorkspace, loadWorkspaces, WORKSPACES, type WorkspaceRow } from "./workspaces.ts";
 
-export type { EngineConfig, HttpRequest, HttpResponse };
+export type { EngineConfig, Hold, HttpRequest, HttpResponse, Limits };
 
 // What the host has to fetch before making a request: a URL, given to
 // `fetched`, or an object from cold storage, given to `coldLoaded`.
@@ -546,6 +555,14 @@ export class Engine {
       return;
     }
 
+    // One with work running is let back in whatever the limit: it's not one
+    // more worker, and its work would be lost. Nor is one taking over from a
+    // connection it already has.
+    const others = state.workers.size - (session.conn === null ? 0 : 1);
+    if (session.running.size === 0 && exceeded(state, "workers", others)) {
+      state.close(conn, "limit_exceeded");
+      return;
+    }
     if (session.conn !== null) {
       state.workers.delete(session.conn);
       state.close(session.conn, "replaced");
@@ -788,6 +805,18 @@ export class Engine {
     return this.state.workers.size;
   }
 
+  // Puts the project on hold (see `Hold`), or takes it off, which gives out
+  // what was waiting.
+  setHold(value: Hold | null): void {
+    const { state } = this;
+    if ((value?.reason ?? null) === (state.hold?.reason ?? null)) return;
+    this.op(() => {
+      state.hold = value && { reason: value.reason };
+      // Each queue says what's keeping its executions.
+      state.topics.touchGroup(QUEUE_GROUP, "");
+    }, false);
+  }
+
   // What the engine needs fetched before it can answer this request, since it
   // can't wait for anything: Studio's keys, or archived runs the request names.
   // The host fetches each, gives the results to `fetched` and `coldLoaded`, and
@@ -866,6 +895,7 @@ export class Engine {
         version: state.config.version,
         api_version: state.config.apiVersion,
         access: { workspaces: access.workspaces },
+        hold: state.hold,
       });
     }
     if (name === "search" && request.method === "GET") {

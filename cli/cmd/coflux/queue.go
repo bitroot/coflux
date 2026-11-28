@@ -127,6 +127,12 @@ func parseQueueDependency(raw any) (string, bool) {
 			return fmt.Sprintf("concurrency limit %d (held by %s)", int(limit), strings.Join(holders, ", ")), true
 		}
 		return fmt.Sprintf("concurrency limit %d", int(limit)), true
+	case "hold":
+		// The whole project's, rather than anything about this execution.
+		if reason, ok := d["reason"].(string); ok {
+			return fmt.Sprintf("project on hold (%s)", reason), true
+		}
+		return "project on hold", true
 	}
 	return kind, kind != ""
 }

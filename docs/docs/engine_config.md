@@ -79,6 +79,16 @@ The engine is configured via environment variables. When using `coflux engine`, 
 | `COFLUX_CLI_PATH` | `coflux` | CLI binary path for process launcher |
 | `COFLUX_TELEMETRY_RETENTION_DAYS` | `30` | How long logs and metrics are kept (`0` keeps them indefinitely) |
 | `COFLUX_ARCHIVE_THRESHOLD` | 6 GB | Database size, in bytes, beyond which settled runs are archived |
+| `COFLUX_HOLD` | _(none)_ | Puts every project on hold, for this reason (a word, such as `maintenance`) |
+| `COFLUX_MAX_RUN_STEPS` | _(none)_ | The most steps a run may have |
+| `COFLUX_MAX_WORKERS` | _(none)_ | The most workers a project may have connected |
+| `COFLUX_MAX_QUEUED` | _(none)_ | The most executions a project may have waiting for a worker |
+
+## Holds and limits
+
+Setting `COFLUX_HOLD` to a reason (a word, such as `maintenance`) puts every project on hold. Executions that are running carry on, and the steps they submit are accepted, but nothing is given to a worker, pools launch no workers, and new runs and re-runs are refused. Everything can still be read, and the queue shows the hold as what each waiting execution is waiting for. Starting the engine again without the setting lifts it, and what was waiting is given out. This is a way to let an engine drain before stopping it.
+
+`COFLUX_MAX_RUN_STEPS`, `COFLUX_MAX_WORKERS` and `COFLUX_MAX_QUEUED` limit, for each project, how many steps a run may have, how many workers may be connected at once, and how many executions may be waiting for a worker. None is set by default. Whatever would go past a limit is refused with `limit_exceeded`, naming the limit: a run submitted from outside, a step submitted by an execution (which gets an error), or a worker connecting (which keeps trying, less and less often). A worker that still has executions running is always let back in.
 
 ## Data storage
 

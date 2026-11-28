@@ -26,6 +26,35 @@ const (
 	pingPeriod = (pongWait * 9) / 10
 )
 
+// RefusedError is the engine turning a connection away, rather than failing
+// to answer: the project is suspended, say. Trying again straight away gets
+// the same answer.
+type RefusedError struct {
+	StatusCode int
+	// The engine's error code, or empty if it didn't give one.
+	Code string
+}
+
+func (e *RefusedError) Error() string {
+	return "connection refused by the engine: " + e.Reason()
+}
+
+// Reason is the engine's error code, or the status if it gave none.
+func (e *RefusedError) Reason() string {
+	if e.Code != "" {
+		return e.Code
+	}
+	return fmt.Sprintf("HTTP %d", e.StatusCode)
+}
+
+func refusedError(statusCode int, body []byte) *RefusedError {
+	var parsed struct {
+		Error string `json:"error"`
+	}
+	_ = json.Unmarshal(body, &parsed)
+	return &RefusedError{StatusCode: statusCode, Code: parsed.Error}
+}
+
 // Callbacks holds success/error callbacks for a request
 type Callbacks struct {
 	OnSuccess func(result any)
@@ -131,13 +160,12 @@ func (c *Connection) Connect(ctx context.Context) error {
 	if err != nil {
 		if resp != nil {
 			defer resp.Body.Close()
-			if resp.StatusCode == 409 {
-				body, readErr := io.ReadAll(resp.Body)
-				if readErr == nil {
-					if mismatchErr := checkVersionMismatch(resp.StatusCode, body); mismatchErr != nil {
-						return mismatchErr
-					}
-				}
+			body, _ := io.ReadAll(resp.Body)
+			if mismatchErr := checkVersionMismatch(resp.StatusCode, body); mismatchErr != nil {
+				return mismatchErr
+			}
+			if resp.StatusCode >= 400 && resp.StatusCode < 500 {
+				return refusedError(resp.StatusCode, body)
 			}
 		}
 		return fmt.Errorf("failed to connect: %w", err)
@@ -341,7 +369,7 @@ func (c *Connection) handleMessage(msgType int, payload any) error {
 		}
 		c.mu.Unlock()
 		if exists && cb.OnError != nil {
-			cb.OnError(resp.Error)
+			cb.OnError(resp.describe())
 		}
 		return nil
 

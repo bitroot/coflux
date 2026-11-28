@@ -31,6 +31,29 @@ export interface EngineConfig {
   engineHost?: string;
   // The database size, in bytes, past which settled runs go to cold storage.
   archiveThreshold?: number;
+  // Whether the project starts on hold, and the most of each thing it may have.
+  hold?: Hold | null;
+  limits?: Limits;
+}
+
+// A project on hold gives no work out, and takes no new runs from outside.
+// What's running finishes, what it submits waits, and everything can still be
+// read. Why is the host's business: the reason is only passed on, to whoever
+// asks why nothing's running. It isn't stored, so a host that wants it kept
+// says so again whenever it builds the engine.
+export interface Hold {
+  reason: string;
+}
+
+// The most of each thing a project may have, where the host sets a limit (see
+// `caps.ts`).
+export interface Limits {
+  // Steps in a run.
+  runSteps?: number;
+  // Workers connected at once.
+  workers?: number;
+  // Executions waiting to be given to a worker.
+  queued?: number;
 }
 
 // Messages from a connection held until the bundles of the archived runs they
@@ -334,10 +357,15 @@ export class State {
   workerIds = new Map<string, number>();
   nextLaunchAt: number | null = null;
 
+  // Why the project is on hold, if it is. Not rebuilt: it's the host's to say.
+  hold: Hold | null;
+
   constructor(
     readonly host: Host,
     readonly config: EngineConfig,
-  ) {}
+  ) {
+    this.hold = config.hold ?? null;
+  }
 
   get sql() {
     return this.host.sql;
@@ -389,6 +417,12 @@ export class State {
   touchWorkers(workspaceId: number, pool: string): void {
     const workspace = this.workspaces.get(workspaceId);
     if (workspace) this.topics.touch(`workspaces/${workspace.externalId}/pools/${pool}`);
+  }
+
+  // Whether a workspace's work is being given out: not while it's paused, nor
+  // while the project is on hold.
+  gives(workspaceId: number): boolean {
+    return this.hold === null && this.workspaces.get(workspaceId)?.state === WORKSPACE_ACTIVE;
   }
 
   enqueue(queued: Queued): void {

@@ -71,6 +71,10 @@ All optional.
 | `COFLUX_CLI_PATH` | `coflux` | The CLI the process launcher runs |
 | `COFLUX_TELEMETRY_RETENTION_DAYS` | `30` | How long logs and metrics are kept, with `0` for ever |
 | `COFLUX_ARCHIVE_THRESHOLD` | 6 GB | Database size in bytes beyond which settled runs are archived |
+| `COFLUX_HOLD` | | Puts every project on hold, for this reason (a word, such as `maintenance`): what's running finishes, nothing more is given to workers, and no new runs are taken |
+| `COFLUX_MAX_RUN_STEPS` | | The most steps a run may have |
+| `COFLUX_MAX_WORKERS` | | The most workers a project may have connected |
+| `COFLUX_MAX_QUEUED` | | The most executions a project may have waiting for a worker |
 
 A request's project is the one its host names: the subdomain under a `%.` public host,
 or the `COFLUX_PROJECT` the engine is pinned to. Nothing else in a request picks a

@@ -17,7 +17,6 @@ import { POOLS, readDefinition } from "./pools.ts";
 import { resolveSecret } from "./secrets.ts";
 import { sha256, toHex } from "./hash.ts";
 import type { Launches, Pool, Queued, Session, State, Tags, Worker, WorkerState } from "./state.ts";
-import { WORKSPACE_ACTIVE } from "./state.ts";
 import { workspaceName } from "./workspaces.ts";
 import type { Json } from "./topics.ts";
 
@@ -959,7 +958,7 @@ function planLaunches(state: State, now: number): void {
   const counts = poolCounts(state);
   for (const queue of state.queues.values()) {
     const head = queue[0];
-    if (!head || state.workspaces.get(head.workspaceId)?.state !== WORKSPACE_ACTIVE) continue;
+    if (!head || !state.gives(head.workspaceId)) continue;
     const requires = head.options.effectiveRequires ?? {};
     const candidates = [...(state.pools.get(head.workspaceId)?.values() ?? [])].filter(
       (pool) =>

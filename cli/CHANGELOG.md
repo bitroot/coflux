@@ -15,6 +15,9 @@ Changes:
 - `coflux engine` runs the engine without Docker. It downloads the engine executable matching the CLI's version the first time, and keeps it in the user cache directory. `--docker` (or `--image`) runs it in Docker as before, and `--binary` runs a given executable.
 - A worker that stops while a batch of logs or metrics is still being sent waits for it, rather than exiting and losing it. `cf.flush()` waits for it too.
 - `coflux logs` orders what it prints by time, whatever order the engine returns entries in.
+- A worker whose connection the engine refuses says why, once, and leaves it longer before each further attempt, up to five minutes rather than ten seconds. That covers a project that isn't being served, and one that already has as many workers connected as it's allowed.
+- An error from the engine that comes with details shows them, as in `limit_exceeded (limit: runSteps, max: 1000)` for a step that would be one too many for its run.
+- `coflux queue` shows an execution that's waiting because its project is on hold.
 - A worker with nothing running doesn't send heartbeats. A worker that reconnects aborts any execution the engine no longer lists as its own, and stops reporting an execution in heartbeats once its result has been queued.
 - Durations are written as durations. `submit --delay` takes `30s` or `5m` rather than a bare number of seconds, and no longer accepts one; `logs.flush_interval` and `metrics.flush_interval` in `coflux.toml` are duration strings (`"500ms"`) rather than floats, and a bare number is now an error rather than being read as nanoseconds. Both need editing by hand.
 - Follows the engine's rename of duration fields: the manifest and submission payloads carry `delayMs`, `timeoutMs`, `maxAgeMs`, `backoffMinMs` and `backoffMaxMs`, and the worker protocol carries `max_age_ms`, `backoff_min_ms` and `backoff_max_ms`. A CLI of this version needs an engine of this version, as before.

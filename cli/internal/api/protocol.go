@@ -3,6 +3,7 @@ package api
 import (
 	"encoding/json"
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 )
@@ -96,7 +97,12 @@ func ParseEngineMessage(data []byte) (msgType int, payload any, err error) {
 		if err := json.Unmarshal(msg[2], &errMsg); err != nil {
 			return 0, nil, fmt.Errorf("failed to parse error: %w", err)
 		}
-		return msgType, ErrorResponse{RequestID: requestID, Error: errMsg}, nil
+		// Some errors say more: which limit was reached, say.
+		var details map[string]any
+		if len(msg) > 3 {
+			_ = json.Unmarshal(msg[3], &details)
+		}
+		return msgType, ErrorResponse{RequestID: requestID, Error: errMsg, Details: details}, nil
 
 	default:
 		return 0, nil, fmt.Errorf("unknown message type: %d", msgType)
@@ -113,6 +119,25 @@ type SuccessResponse struct {
 type ErrorResponse struct {
 	RequestID int
 	Error     any
+	Details   map[string]any
+}
+
+// describe gives the error as it's shown: its code, with any details after it
+// in a fixed order, as in "limit_exceeded (limit: runSteps, max: 1000)".
+func (r ErrorResponse) describe() any {
+	if len(r.Details) == 0 {
+		return r.Error
+	}
+	keys := make([]string, 0, len(r.Details))
+	for key := range r.Details {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	parts := make([]string, len(keys))
+	for i, key := range keys {
+		parts[i] = fmt.Sprintf("%s: %v", key, r.Details[key])
+	}
+	return fmt.Sprintf("%v (%s)", r.Error, strings.Join(parts, ", "))
 }
 
 // Value types for serialized data

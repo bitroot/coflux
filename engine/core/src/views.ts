@@ -191,6 +191,8 @@ function queueValue(state: State, workspace: string): Json | undefined {
       row.assigned_at === null &&
       (row.execute_after === null || row.execute_after <= state.now());
     if (ready) dependencies.push(...gatesFor(state, id, { workspaceId: ws.id, options }));
+    // As is everything that's ready, while the project's on hold.
+    if (ready && state.hold) dependencies.push({ type: "hold", reason: state.hold.reason });
     value[id] = {
       module: row.module,
       target: row.target,

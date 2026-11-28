@@ -7,7 +7,7 @@ import { hold, holdBack } from "./limits.ts";
 import { started } from "./reuse.ts";
 import type { Queued, Session, State, StreamsConfig, Tags } from "./state.ts";
 import type { Json } from "./topics.ts";
-import { WORKSPACE_ACTIVE, targetKey } from "./state.ts";
+import { targetKey } from "./state.ts";
 import { hourOf } from "./usage.ts";
 import type { Stored } from "./values.ts";
 import { wireValue } from "./values.ts";
@@ -29,7 +29,7 @@ function canRun(session: Session, requires: Tags): boolean {
 }
 
 export function sessionFor(state: State, queued: Queued): Session | null {
-  if (state.workspaces.get(queued.workspaceId)?.state !== WORKSPACE_ACTIVE) return null;
+  if (!state.gives(queued.workspaceId)) return null;
   const key = targetKey(queued.workspaceId, queued.module, queued.target);
   const requires = queued.options.effectiveRequires ?? {};
   const now = state.now();
@@ -48,6 +48,8 @@ export function sessionFor(state: State, queued: Queued): Session | null {
 // Limits are checked before a worker is looked for, so that what's held back by
 // one never takes a worker's slot.
 export function assign(state: State): void {
+  // On hold, nothing's let in under a limit either, to keep a place it can't use.
+  if (state.hold) return;
   for (const [key, queue] of state.queues) {
     while (queue.length > 0) {
       const head = queue[0]!;
