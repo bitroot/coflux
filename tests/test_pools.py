@@ -316,18 +316,23 @@ class TestPoolSecrets:
         host = pool_env["host"]
         worker_dir = pool_env["worker_dir"]
         executor = pool_env["executor"]
-        marker = str(worker_dir / "secret_marker.txt")
+        seen = worker_dir / "seen"
+        seen.mkdir()
         wrapper_script = str(worker_dir / "secret_wrapper.py")
         manifest_path = pool_env["manifest_path"]
         socket_path = pool_env["socket_path"]
 
-        # Writes what it was given before starting the adapter, which then
-        # connects to the executor.
+        # Records what each adapter process was given, in a file of its own
+        # named for its command, before starting the adapter. `manifests
+        # register` runs it too, to discover, outside any worker; only the
+        # launched worker runs it to execute.
         with open(wrapper_script, "w") as f:
             f.write(
                 "import os, sys, subprocess\n"
-                f"with open({marker!r}, 'w') as f:\n"
+                f"name = os.path.join({str(seen)!r}, f'{{sys.argv[-1]}}.{{os.getpid()}}')\n"
+                "with open(name + '.partial', 'w') as f:\n"
                 "    f.write(os.environ.get('TEST_SECRET', ''))\n"
+                "os.replace(name + '.partial', name)\n"
                 "result = subprocess.run(\n"
                 f"    ['python3', {ADAPTER_SCRIPT!r}] + sys.argv[1:],\n"
                 "    stdin=sys.stdin, stdout=sys.stdout, stderr=sys.stderr\n"
@@ -362,12 +367,23 @@ class TestPoolSecrets:
         resp = cli.submit("test/check_env", host=host)
         executor.wait_connections(1, timeout=_LAUNCH_TIMEOUT)
 
-        with open(marker) as f:
-            assert f.read() == "s3cr3t-value"
+        # A connection means at least one process has started to execute.
+        given = {
+            path.name: path.read_text()
+            for path in seen.glob("execute.*")
+            if not path.name.endswith(".partial")
+        }
+        assert given, "no adapter process started to execute"
+        assert set(given.values()) == {"s3cr3t-value"}, given
 
         ex = executor.next_execute(timeout=_EXEC_TIMEOUT)
         ex.conn.complete(ex.execution_id, value="ok")
         poll_result(resp["runId"], host, timeout=_RESULT_TIMEOUT)
+
+        pool = cli.pools_get("secret-pool", host=host)
+        assert pool["launcher"]["envSecrets"] == {"TEST_SECRET": "api-key"}
+        assert "s3cr3t-value" not in json.dumps(pool)
+        assert "s3cr3t-value" not in cli.pools_export(host=host)
 
         pool = cli.pools_get("secret-pool", host=host)
         assert pool["launcher"]["envSecrets"] == {"TEST_SECRET": "api-key"}
