@@ -672,6 +672,21 @@ export function finalResult(state: State, id: string): Stored | null {
   return HANDOFFS.has(result["type"] as string) ? (result["result"] as Stored | null) : result;
 }
 
+// How a run ended, which is how the last attempt at its first step did: a step
+// that's run again replaces what came of it before, though nothing leads
+// there from the attempt it replaced. Null while that attempt is under way.
+// Only attempts in the run's own workspace count, as a re-run in one that
+// inherits from it is that workspace's alone.
+export function runResult(state: State, runId: number, run: string): Stored | null {
+  const { attempt } = state.sql.get<{ attempt: number | null }>(
+    `SELECT MAX(e.attempt) AS attempt FROM executions e JOIN runs r ON r.id = e.run_id
+     WHERE e.run_id = ? AND e.step = 1
+       AND (r.workspace_id IS NULL OR e.workspace_id = r.workspace_id)`,
+    runId,
+  )!;
+  return attempt === null ? null : finalResult(state, `${run}:1:${attempt}`);
+}
+
 // Follows retries forward: a handle may name an attempt that's been replaced.
 export function latest(state: State, id: string): string {
   if (isInputId(id) || isStreamWait(id) || isCatalogWait(id)) return id;

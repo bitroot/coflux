@@ -31,7 +31,7 @@
 
 import { sha256 } from "./hash.ts";
 import type { SqlRow, SqlValue } from "./host.ts";
-import { finalResult } from "./lifecycle.ts";
+import { runResult } from "./lifecycle.ts";
 import type { State } from "./state.ts";
 
 // Runs this new are never archived, as their idempotency keys are still live.
@@ -269,7 +269,7 @@ export function stored(state: State, run: string, ok: boolean): void {
     sql.run("UPDATE runs SET archiving = NULL WHERE id = ?", row.id);
     return;
   }
-  const result = finalResult(state, `${run}:1:1`);
+  const result = runResult(state, row.id, run);
   const archived: Summary = {
     digest: row.archiving,
     outcome: (result?.["type"] as string | undefined) ?? null,

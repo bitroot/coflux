@@ -15,6 +15,7 @@ Enhancements:
 - Adds project limits (`COFLUX_MAX_RUN_STEPS`, `COFLUX_MAX_WORKERS`, `COFLUX_MAX_QUEUED`), refusing what's past one with `limit_exceeded`.
 - Records who started each worker session (`createdBy` in the sessions topic).
 - Adds a topic of a workspace's executions by hour (`workspaces/<id>/executions`).
+- Adds a topic of a workspace's most recent runs, across its workflows (`workspaces/<id>/runs`).
 - Closes a topic connection once its token expires or is revoked.
 
 Changes:

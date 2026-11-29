@@ -6,7 +6,7 @@ import { catalogGate, catalogTopic, isCatalogWait } from "./catalog.ts";
 import { archivedOutcome } from "./cold.ts";
 import { sessionWorker } from "./fleet.ts";
 import { inputValue, isInputId, readInput, workspaceInputs } from "./inputs.ts";
-import { finalResult } from "./lifecycle.ts";
+import { runResult } from "./lifecycle.ts";
 import { gatesFor } from "./limits.ts";
 import { manifest, manifests } from "./manifests.ts";
 import { executionSource, groupSource, runSource, stepsSource } from "./runtopics.ts";
@@ -114,7 +114,11 @@ export function route(
       full: () => queueValue(state, queue[1]!),
     };
   }
-  const runs = /^workspaces\/([^/]+)\/runs\/([^/]+)(?:\/(steps)|\/executions\/([^/]+)(?:\/groups\/([^/]+))?)?$/.exec(path);
+  const recent = /^workspaces\/([^/]+)\/runs$/.exec(path);
+  if (recent) {
+    return { root: [], group: QUEUE_GROUP, full: () => runsValue(state, recent[1]!) };
+  }
+  const runs =/^workspaces\/([^/]+)\/runs\/([^/]+)(?:\/(steps)|\/executions\/([^/]+)(?:\/groups\/([^/]+))?)?$/.exec(path);
   if (!runs) return null;
   const [, workspace, run, steps, execution, group] = runs as unknown as (string | undefined)[];
   const visible = runVisible(state, scopes, workspace!, run!);
@@ -347,6 +351,7 @@ function modulesValue(state: State, workspace: string): Json | undefined {
 }
 
 const MAX_WORKFLOW_RUNS = 50;
+const MAX_WORKSPACE_RUNS = 100;
 
 const OUTCOMES: { [type: string]: string } = {
   value: "completed",
@@ -359,6 +364,63 @@ const OUTCOMES: { [type: string]: string } = {
   crashed: "aborted",
   timeout: "aborted",
 };
+
+interface RunRow {
+  id: number;
+  external_id: string;
+  options: string;
+  created_at: number;
+  archived: string | null;
+}
+
+// A run as a list of them shows it: when it was started and by whom, how it
+// ended, if it has, and whether anything of it is unfinished.
+function runSummary(
+  state: State,
+  run: RunRow,
+  active: "running" | "queued" | undefined,
+): { [key: string]: Json } {
+  const options = JSON.parse(run.options) as RunOptions;
+  const type =
+    run.archived === null
+      ? (runResult(state, run.id, run.external_id)?.["type"] as string | undefined)
+      : archivedOutcome(run.archived);
+  return {
+    id: run.external_id,
+    createdAt: run.created_at,
+    createdBy: (options.createdBy as unknown as Json) ?? null,
+    outcome: (type && OUTCOMES[type]) ?? null,
+    active: active ?? null,
+  };
+}
+
+// The runs most recently started in the workspace, whatever they're of. Only
+// those started in it: a run that a workspace it inherits from started isn't
+// one of its own.
+function runsValue(state: State, workspace: string): Json | undefined {
+  const id = liveWorkspaceId(state, workspace);
+  if (id === undefined) return undefined;
+  const recent = state.sql.all<RunRow & { module: string; target: string }>(
+    `SELECT id, external_id, module, target, options, created_at, archived FROM runs
+     WHERE workspace_id = ?
+     ORDER BY created_at DESC LIMIT ?`,
+    id,
+    MAX_WORKSPACE_RUNS,
+  );
+  const active = new Map<string, "running" | "queued">();
+  for (const runs of activeRuns(state, id).values()) {
+    for (const [run, status] of runs) active.set(run, status);
+  }
+  const value: { [id: string]: Json } = {};
+  for (const run of recent) {
+    value[run.external_id] = {
+      ...runSummary(state, run, active.get(run.external_id)),
+      module: run.module,
+      target: run.target,
+    };
+  }
+  return value;
+}
 
 function workflowConfiguration(definition: Stored): Json {
   const streams = definition["streams"] as Stored | null | undefined;
@@ -409,13 +471,8 @@ function workflowValue(
   if (id === undefined) return undefined;
   const targets = manifest(state, id, module);
   const definition = targets && (JSON.parse(targets) as { [name: string]: Stored })[target];
-  const recent = state.sql.all<{
-    external_id: string;
-    options: string;
-    created_at: number;
-    archived: string | null;
-  }>(
-    `SELECT external_id, options, created_at, archived FROM runs
+  const recent = state.sql.all<RunRow>(
+    `SELECT id, external_id, options, created_at, archived FROM runs
      WHERE workspace_id = ? AND module = ? AND target = ?
      ORDER BY created_at DESC LIMIT ?`,
     id,
@@ -426,18 +483,7 @@ function workflowValue(
   const active = activeRuns(state, id, { module, target }).get(`${module}\0${target}`);
   const runs: { [id: string]: Json } = {};
   for (const run of recent) {
-    const options = JSON.parse(run.options) as RunOptions;
-    const type =
-      run.archived === null
-        ? (finalResult(state, `${run.external_id}:1:1`)?.["type"] as string | undefined)
-        : archivedOutcome(run.archived);
-    runs[run.external_id] = {
-      id: run.external_id,
-      createdAt: run.created_at,
-      createdBy: (options.createdBy as unknown as Json) ?? null,
-      outcome: (type && OUTCOMES[type]) ?? null,
-      active: active?.get(run.external_id) ?? null,
-    };
+    runs[run.external_id] = runSummary(state, run, active?.get(run.external_id));
   }
   return {
     parameters: definition

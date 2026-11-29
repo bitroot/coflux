@@ -5,6 +5,7 @@ Enhancements:
 - Adds `--type ecs` and `--type lambda` to `pools create` and `pools update`.
 - Adds the `launchPolicy`, `maxWorkers`, `maxExecutions`, `maxDuration` and `idleTimeout` pool fields.
 - Adds `secrets set`, `secrets list` and `secrets delete`. Pools refer to secrets by name, so `pools export` no longer needs `--include-secrets`.
+- Adds `runs list`, for the runs most recently started in a workspace (`--module` and `--status` to filter).
 - Stops a worker when the engine asks it to, draining first.
 - Shows who started each session in `sessions list`.
 - Shows a project that's on hold in `coflux queue`.

@@ -608,4 +608,9 @@ export const migrations: readonly string[] = [
   -- worker. Written with the session, so it costs nothing more.
   ALTER TABLE sessions ADD COLUMN created_by TEXT;
   `,
+  `
+  -- A workspace's most recent runs, whatever they're of, found without a scan
+  -- (runs_target being by target before it's by when).
+  CREATE INDEX runs_workspace ON runs (workspace_id, created_at);
+  `,
 ];
