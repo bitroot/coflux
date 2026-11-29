@@ -122,6 +122,8 @@ Because the execution re-runs from the beginning on resumption, any work perform
 
 Inputs are automatically memoised within a run by their template and placeholder values, so a prompt that's submitted twice (e.g., after a re-run of a step) returns the same input handle and reuses the existing response.
 
+A step that's re-run in a workspace that inherits from another reuses a response that was given there. If the prompt hasn't been answered there, the re-run asks it again as its own workspace's, so that it's answered where the re-run is.
+
 If a placeholder varies between submissions - say a timestamp shown in the prompt - the auto-generated key will vary with it, and deduplication won't kick in. Set an explicit key with `with_key` to dedupe on a stable subset of the submission:
 
 ```python

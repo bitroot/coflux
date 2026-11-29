@@ -274,6 +274,7 @@ export function stored(state: State, run: string, ok: boolean): void {
     digest: row.archiving,
     outcome: (result?.["type"] as string | undefined) ?? null,
   };
+  touchInputLists(state, row.id);
   for (const { name } of [...TABLES].reverse()) {
     sql.run(`DELETE FROM ${name} WHERE run_id = ?`, row.id);
   }
@@ -545,5 +546,18 @@ export function rehydrate(state: State, run: string): boolean {
   // Hot from now on, so a copy would only go stale.
   state.bundles.delete(run);
   state.topics.resetGroup(run);
+  touchInputLists(state, row.id);
   return true;
+}
+
+// A workspace lists its inputs from what's hot, so a run's inputs leave its
+// workspaces' lists as it's archived, and are back in them once it is.
+function touchInputLists(state: State, runId: number): void {
+  for (const { workspace_id } of state.sql.all<{ workspace_id: number }>(
+    "SELECT DISTINCT workspace_id FROM inputs WHERE run_id = ?",
+    runId,
+  )) {
+    const workspace = state.workspaces.get(workspace_id);
+    if (workspace) state.topics.touch(`workspaces/${workspace.externalId}/inputs`);
+  }
 }

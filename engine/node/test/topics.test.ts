@@ -289,6 +289,103 @@ test("a run's outcome is that of the last attempt at its first step in its own w
   assert.deepEqual(stands(), ["completed", null]);
 });
 
+// Asks a question from an execution, as a worker would, with a key or without.
+function ask(harness: Harness, conn: string, id: number, from: string, key: string | null = null) {
+  harness.call(conn, id, "submit_input", [from, "Name?", {}, null, key, "Name", null, null, null]);
+  const input = harness.reply(conn, id)[2] as string;
+  return { input, handle: { type: "input", id: input } };
+}
+
+test("a workspace lists its inputs: those being waited on, and how the rest have ended up", () => {
+  const { harness, workspace } = setup();
+  const path = `workspaces/${workspace}/inputs`;
+  const held = harness.subscribe("t", 1, path);
+  harness.worker("a", workspace);
+  const { runId: run, executionId: root } = harness.submit(workspace);
+  const stands = (input: string) => {
+    assert.deepEqual(held(), harness.get(path));
+    const { active, response } = held()[input];
+    return [active, response?.type ?? null];
+  };
+
+  // Asked, and not waited on yet.
+  const first = ask(harness, "a", 1, root);
+  assert.deepEqual(held()[first.input], {
+    runId: run,
+    createdAt: harness.now,
+    title: "Name",
+    requires: {},
+    active: false,
+    response: null,
+  });
+  harness.call("a", 2, "select", [[first.handle], root, null, true, false]);
+  assert.deepEqual(stands(first.input), [true, null]);
+
+  harness.now += 5;
+  harness.post("respond_input", { inputId: first.input, value: "Alice" });
+  assert.deepEqual(stands(first.input), [false, "value"]);
+  // Without the answer itself, which the input's own topic has.
+  assert.deepEqual(Object.keys(held()[first.input].response).sort(), ["createdAt", "createdBy", "type"]);
+  assert.equal(held()[first.input].response.createdAt, harness.now);
+
+  // What was waiting ends without an answer, and the input is left as it was.
+  const second = ask(harness, "a", 3, root);
+  harness.call("a", 4, "select", [[second.handle], root, null, true, false]);
+  assert.deepEqual(stands(second.input), [true, null]);
+  harness.finish("a", root);
+  assert.deepEqual(stands(second.input), [false, null]);
+  assert.deepEqual(stands(first.input), [false, "value"]);
+});
+
+test("besides those being waited on, a workspace lists its fifty most recent inputs, by when they were answered or else asked", () => {
+  const { harness, workspace } = setup();
+  const path = `workspaces/${workspace}/inputs`;
+  harness.worker("a", workspace);
+  const root = harness.submit(workspace).executionId as string;
+  const inputs: string[] = [];
+  for (let i = 0; i < 52; i++) {
+    harness.now += 1;
+    inputs.push(ask(harness, "a", i + 1, root).input);
+  }
+  const held = harness.subscribe("t", 1, path);
+  const listed = () => {
+    assert.deepEqual(held(), harness.get(path));
+    return Object.keys(held()).sort();
+  };
+  assert.deepEqual(listed(), inputs.slice(2).sort());
+
+  // The oldest is the most recent once it's answered, and one that's waited
+  // on is listed whatever else is.
+  harness.now += 1;
+  harness.post("dismiss_input", { inputId: inputs[0] });
+  harness.call("a", 100, "select", [[{ type: "input", id: inputs[1] }], root, null, true, false]);
+  assert.deepEqual(listed(), [inputs[0]!, inputs[1]!, ...inputs.slice(3)].sort());
+  assert.equal(held()[inputs[1]!].active, true);
+});
+
+test("an answer is inherited from a workspace's base, and a question that's still open there isn't", () => {
+  const { harness, workspace } = setup();
+  const { id: derived } = harness.post("create_workspace", { name: "derived", baseId: workspace });
+  harness.worker("a", workspace);
+  harness.worker("b", derived);
+  const { stepId, executionId: root } = harness.submit(workspace);
+  const answered = ask(harness, "a", 1, root, "answered");
+  const open = ask(harness, "a", 2, root, "open");
+  harness.post("respond_input", { inputId: answered.input, value: "Alice" });
+
+  const { executionId: rerun } = harness.post("rerun_step", { workspaceId: derived, stepId });
+  assert.equal(ask(harness, "b", 1, rerun, "answered").input, answered.input);
+  const own = ask(harness, "b", 2, rerun, "open");
+  assert.notEqual(own.input, open.input);
+  // Which is then the one that's found there, and the base's in the base.
+  assert.equal(ask(harness, "b", 3, rerun, "open").input, own.input);
+  assert.equal(ask(harness, "a", 3, root, "open").input, open.input);
+
+  const listed = (id: string) => Object.keys(harness.get(`workspaces/${id}/inputs`)).sort();
+  assert.deepEqual(listed(workspace), [answered.input, open.input].sort());
+  assert.deepEqual(listed(derived), [own.input]);
+});
+
 test("a workspace's runs are those started in it, not in one it inherits from", () => {
   const { harness, workspace } = setup();
   const { id: derived } = harness.post("create_workspace", { name: "derived", baseId: workspace });

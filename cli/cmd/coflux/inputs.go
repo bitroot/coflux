@@ -21,17 +21,44 @@ func init() {
 
 // inputs list
 
-var inputsListRun string
+var (
+	inputsListRun string
+	inputsListAll bool
+)
 
 var inputsListCmd = &cobra.Command{
 	Use:   "list",
 	Short: "List pending inputs",
-	Long:  `List inputs with active dependencies (executions waiting for a response).`,
-	RunE:  runInputsList,
+	Long: `List inputs with active dependencies (executions waiting for a response).
+
+With --all, the workspace's most recent other inputs are listed too: those that
+have been responded to, dismissed or cancelled, and those that are unanswered
+with nothing waiting on them.`,
+	RunE: runInputsList,
 }
 
 func init() {
 	inputsListCmd.Flags().StringVar(&inputsListRun, "run", "", "Filter by run ID")
+	inputsListCmd.Flags().BoolVar(&inputsListAll, "all", false, "Include recent inputs that aren't pending")
+}
+
+// inputState names how an input in a workspace's list stands: by its
+// response, or else by whether anything is waiting on it.
+func inputState(entry map[string]any) string {
+	if response, ok := entry["response"].(map[string]any); ok {
+		switch getString(response, "type") {
+		case "value":
+			return "responded"
+		case "dismissed":
+			return "dismissed"
+		case "cancelled":
+			return "cancelled"
+		}
+	}
+	if active, _ := entry["active"].(bool); active {
+		return "pending"
+	}
+	return "not waited on"
 }
 
 func runInputsList(cmd *cobra.Command, args []string) error {
@@ -55,25 +82,34 @@ func runInputsList(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
-	// Filter by run if requested
-	if inputsListRun != "" {
-		filtered := make(map[string]any)
-		for id, v := range data {
-			if entry, ok := v.(map[string]any); ok {
-				if getString(entry, "runId") == inputsListRun {
-					filtered[id] = v
-				}
-			}
+	// The topic lists recent inputs besides the pending ones, which are left
+	// out unless asked for. Filter by run too, if requested.
+	filtered := make(map[string]any)
+	for id, v := range data {
+		entry, ok := v.(map[string]any)
+		if !ok {
+			continue
 		}
-		data = filtered
+		if !inputsListAll && inputState(entry) != "pending" {
+			continue
+		}
+		if inputsListRun != "" && getString(entry, "runId") != inputsListRun {
+			continue
+		}
+		filtered[id] = v
 	}
+	data = filtered
 
 	if isOutput("json") {
 		return outputJSON(data)
 	}
 
 	if len(data) == 0 {
-		fmt.Println("No pending inputs.")
+		if inputsListAll {
+			fmt.Println("No inputs.")
+		} else {
+			fmt.Println("No pending inputs.")
+		}
 		return nil
 	}
 
@@ -96,17 +132,25 @@ func runInputsList(cmd *cobra.Command, args []string) error {
 			key = "-"
 		}
 
-		rows = append(rows, []string{
+		row := []string{
 			id,
 			runID,
 			executionID,
 			key,
 			requires,
 			formatMillis(createdAt),
-		})
+		}
+		if inputsListAll {
+			row = append(row, inputState(entry))
+		}
+		rows = append(rows, row)
 	}
 
-	printTable([]string{"ID", "Run", "Execution", "Key", "Requires", "Created"}, rows)
+	headers := []string{"ID", "Run", "Execution", "Key", "Requires", "Created"}
+	if inputsListAll {
+		headers = append(headers, "State")
+	}
+	printTable(headers, rows)
 	return nil
 }
 

@@ -9,6 +9,7 @@ Enhancements:
 - Stops a worker when the engine asks it to, draining first.
 - Shows who started each session in `sessions list`.
 - Shows a project that's on hold in `coflux queue`.
+- Adds `--all` to `inputs list`, for a workspace's recent inputs that aren't pending.
 
 Changes:
 
