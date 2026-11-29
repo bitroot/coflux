@@ -64,7 +64,7 @@ def capture_output(execution_id: str) -> Iterator[None]:
     original_stderr = sys.stderr
 
     # Create capture streams
-    # Level 1 = stdout, Level 3 = stderr (matching server convention)
+    # Level 1 = stdout, Level 3 = stderr (matching engine convention)
     stdout_capture = OutputCapture(execution_id, 1, original_stdout)
     stderr_capture = OutputCapture(execution_id, 3, original_stderr)
 

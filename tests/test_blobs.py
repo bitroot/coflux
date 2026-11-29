@@ -8,15 +8,15 @@ import os
 import pytest
 
 
-def _conn(server, project_id):
+def _conn(engine, project_id):
     """A raw HTTP connection with the project Host header."""
-    c = http.client.HTTPConnection("127.0.0.1", server.port, timeout=5)
-    return c, {"Host": f"{project_id}.localhost:{server.port}"}
+    c = http.client.HTTPConnection("127.0.0.1", engine.port, timeout=5)
+    return c, {"Host": f"{project_id}.localhost:{engine.port}"}
 
 
-def _request(server, project_id, method, raw_path, body=None):
+def _request(engine, project_id, method, raw_path, body=None):
     """Send a request with the path passed verbatim (no normalisation)."""
-    conn, headers = _conn(server, project_id)
+    conn, headers = _conn(engine, project_id)
     try:
         conn.request(method, raw_path, body=body, headers=headers)
         resp = conn.getresponse()
@@ -26,9 +26,9 @@ def _request(server, project_id, method, raw_path, body=None):
         conn.close()
 
 
-def _request_headers(server, project_id, method, raw_path, headers=None):
+def _request_headers(engine, project_id, method, raw_path, headers=None):
     """Like ``_request``, but also returns the response headers (lowercased)."""
-    conn, request_headers = _conn(server, project_id)
+    conn, request_headers = _conn(engine, project_id)
     if headers:
         request_headers = {**request_headers, **headers}
     try:
@@ -55,62 +55,62 @@ INVALID_KEYS = [
 ]
 
 
-def test_put_then_get_roundtrip(server, project_id):
+def test_put_then_get_roundtrip(engine, project_id):
     """A blob written with its real SHA-256 key can be read back."""
     body = b"hello, blobs"
     key = _hex_sha256(body)
 
-    status, _ = _request(server, project_id, "PUT", f"/blobs/{key}", body=body)
+    status, _ = _request(engine, project_id, "PUT", f"/blobs/{key}", body=body)
     assert status == 204
 
-    status, data = _request(server, project_id, "GET", f"/blobs/{key}")
+    status, data = _request(engine, project_id, "GET", f"/blobs/{key}")
     assert status == 200
     assert data == body
 
-    status, _ = _request(server, project_id, "HEAD", f"/blobs/{key}")
+    status, _ = _request(engine, project_id, "HEAD", f"/blobs/{key}")
     assert status == 200
 
 
-def test_put_rejects_hash_mismatch(server, project_id):
+def test_put_rejects_hash_mismatch(engine, project_id):
     """A valid-format key that doesn't match the body content is rejected."""
     # Format-valid key, but not the hash of the body.
     bogus_key = "0" * 64
     status, data = _request(
-        server, project_id, "PUT", f"/blobs/{bogus_key}", body=b"some body"
+        engine, project_id, "PUT", f"/blobs/{bogus_key}", body=b"some body"
     )
     assert status == 400
     assert json.loads(data)["error"] == "hash_mismatch"
 
 
 @pytest.mark.parametrize("key", INVALID_KEYS)
-def test_get_rejects_invalid_key(server, project_id, key):
-    status, _ = _request(server, project_id, "GET", f"/blobs/{key}")
+def test_get_rejects_invalid_key(engine, project_id, key):
+    status, _ = _request(engine, project_id, "GET", f"/blobs/{key}")
     assert status == 404
 
 
 @pytest.mark.parametrize("key", INVALID_KEYS)
-def test_head_rejects_invalid_key(server, project_id, key):
-    status, _ = _request(server, project_id, "HEAD", f"/blobs/{key}")
+def test_head_rejects_invalid_key(engine, project_id, key):
+    status, _ = _request(engine, project_id, "HEAD", f"/blobs/{key}")
     assert status == 404
 
 
 @pytest.mark.parametrize("key", INVALID_KEYS)
-def test_put_rejects_invalid_key(server, project_id, key):
+def test_put_rejects_invalid_key(engine, project_id, key):
     status, data = _request(
-        server, project_id, "PUT", f"/blobs/{key}", body=b"anything"
+        engine, project_id, "PUT", f"/blobs/{key}", body=b"anything"
     )
     assert status == 400
     assert json.loads(data)["error"] == "invalid_key"
 
 
-def test_no_files_created_outside_blobs_dir(isolated_server):
+def test_no_files_created_outside_blobs_dir(isolated_engine):
     """Malicious keys must not create any files or dirs on disk.
 
-    Uses an isolated server so we can inspect the data dir in isolation
+    Uses an isolated engine so we can inspect the data dir in isolation
     and assert that only the expected ``blobs/<aa>/<bb>/<rest>`` layout
     (or nothing at all) appears.
     """
-    srv, host, _pid = isolated_server
+    srv, host, _pid = isolated_engine
     project_id = host.split(".", 1)[0]
 
     # Hit every invalid-key vector across all three verbs.
@@ -120,7 +120,7 @@ def test_no_files_created_outside_blobs_dir(isolated_server):
 
     data_dir = srv.data_dir
     # No traversal should have created files outside ``data_dir``.
-    assert os.path.isdir(data_dir), "server data dir disappeared"
+    assert os.path.isdir(data_dir), "engine data dir disappeared"
 
     # If a ``blobs`` dir exists at all, it must contain only well-formed
     # two-char subdirs (none of the invalid keys above start with two hex
@@ -133,36 +133,36 @@ def test_no_files_created_outside_blobs_dir(isolated_server):
             )
 
 
-def _put_blob(server, project_id, body):
+def _put_blob(engine, project_id, body):
     """PUT a blob and return its key."""
     key = _hex_sha256(body)
-    status, _ = _request(server, project_id, "PUT", f"/blobs/{key}", body=body)
+    status, _ = _request(engine, project_id, "PUT", f"/blobs/{key}", body=body)
     assert status == 204
     return key
 
 
 @pytest.fixture
-def sample_blob(server, project_id):
+def sample_blob(engine, project_id):
     """A ~1000 byte blob, returning ``(key, body)``."""
     body = (bytes(range(256)) * 4)[:1000]
-    return _put_blob(server, project_id, body), body
+    return _put_blob(engine, project_id, body), body
 
 
-def test_get_full_advertises_ranges(server, project_id, sample_blob):
+def test_get_full_advertises_ranges(engine, project_id, sample_blob):
     """A rangeless GET returns the whole blob and advertises range support."""
     key, body = sample_blob
-    status, headers, data = _request_headers(server, project_id, "GET", f"/blobs/{key}")
+    status, headers, data = _request_headers(engine, project_id, "GET", f"/blobs/{key}")
     assert status == 200
     assert headers["accept-ranges"] == "bytes"
     assert headers["content-length"] == str(len(body))
     assert data == body
 
 
-def test_head_returns_size(server, project_id, sample_blob):
+def test_head_returns_size(engine, project_id, sample_blob):
     """HEAD reports the size without a body."""
     key, body = sample_blob
     status, headers, data = _request_headers(
-        server, project_id, "HEAD", f"/blobs/{key}"
+        engine, project_id, "HEAD", f"/blobs/{key}"
     )
     assert status == 200
     assert headers["content-length"] == str(len(body))
@@ -170,10 +170,10 @@ def test_head_returns_size(server, project_id, sample_blob):
     assert data == b""
 
 
-def test_get_range_prefix(server, project_id, sample_blob):
+def test_get_range_prefix(engine, project_id, sample_blob):
     key, body = sample_blob
     status, headers, data = _request_headers(
-        server, project_id, "GET", f"/blobs/{key}", {"Range": "bytes=0-9"}
+        engine, project_id, "GET", f"/blobs/{key}", {"Range": "bytes=0-9"}
     )
     assert status == 206
     assert data == body[:10]
@@ -181,41 +181,41 @@ def test_get_range_prefix(server, project_id, sample_blob):
     assert headers["content-length"] == "10"
 
 
-def test_get_range_open_ended(server, project_id, sample_blob):
+def test_get_range_open_ended(engine, project_id, sample_blob):
     key, body = sample_blob
     status, headers, data = _request_headers(
-        server, project_id, "GET", f"/blobs/{key}", {"Range": "bytes=990-"}
+        engine, project_id, "GET", f"/blobs/{key}", {"Range": "bytes=990-"}
     )
     assert status == 206
     assert data == body[990:]
     assert headers["content-range"] == f"bytes 990-999/{len(body)}"
 
 
-def test_get_range_suffix(server, project_id, sample_blob):
+def test_get_range_suffix(engine, project_id, sample_blob):
     key, body = sample_blob
     status, headers, data = _request_headers(
-        server, project_id, "GET", f"/blobs/{key}", {"Range": "bytes=-10"}
+        engine, project_id, "GET", f"/blobs/{key}", {"Range": "bytes=-10"}
     )
     assert status == 206
     assert data == body[-10:]
     assert headers["content-range"] == f"bytes 990-999/{len(body)}"
 
 
-def test_get_range_clamped_to_size(server, project_id, sample_blob):
+def test_get_range_clamped_to_size(engine, project_id, sample_blob):
     """A last-byte beyond the end is clamped rather than rejected."""
     key, body = sample_blob
     status, headers, data = _request_headers(
-        server, project_id, "GET", f"/blobs/{key}", {"Range": "bytes=990-5000"}
+        engine, project_id, "GET", f"/blobs/{key}", {"Range": "bytes=990-5000"}
     )
     assert status == 206
     assert data == body[990:]
     assert headers["content-range"] == f"bytes 990-999/{len(body)}"
 
 
-def test_get_range_beyond_end_unsatisfiable(server, project_id, sample_blob):
+def test_get_range_beyond_end_unsatisfiable(engine, project_id, sample_blob):
     key, body = sample_blob
     status, headers, data = _request_headers(
-        server, project_id, "GET", f"/blobs/{key}", {"Range": "bytes=1000-"}
+        engine, project_id, "GET", f"/blobs/{key}", {"Range": "bytes=1000-"}
     )
     assert status == 416
     assert headers["content-range"] == f"bytes */{len(body)}"
@@ -231,38 +231,38 @@ def test_get_range_beyond_end_unsatisfiable(server, project_id, sample_blob):
         "bytes=abc",  # unparsable
     ],
 )
-def test_get_ignores_unsupported_ranges(server, project_id, sample_blob, range_header):
+def test_get_ignores_unsupported_ranges(engine, project_id, sample_blob, range_header):
     """Ranges we don't support fall back to serving the whole blob."""
     key, body = sample_blob
     status, headers, data = _request_headers(
-        server, project_id, "GET", f"/blobs/{key}", {"Range": range_header}
+        engine, project_id, "GET", f"/blobs/{key}", {"Range": range_header}
     )
     assert status == 200
     assert data == body
     assert "content-range" not in headers
 
 
-def test_empty_blob_ranges(server, project_id):
+def test_empty_blob_ranges(engine, project_id):
     """An empty blob serves a zero-length 200, and any range is unsatisfiable."""
-    key = _put_blob(server, project_id, b"")
+    key = _put_blob(engine, project_id, b"")
 
-    status, headers, data = _request_headers(server, project_id, "GET", f"/blobs/{key}")
+    status, headers, data = _request_headers(engine, project_id, "GET", f"/blobs/{key}")
     assert status == 200
     assert headers["content-length"] == "0"
     assert data == b""
 
     status, headers, _ = _request_headers(
-        server, project_id, "GET", f"/blobs/{key}", {"Range": "bytes=0-"}
+        engine, project_id, "GET", f"/blobs/{key}", {"Range": "bytes=0-"}
     )
     assert status == 416
     assert headers["content-range"] == "bytes */0"
 
 
-def test_options_advertises_range_cors(server, project_id):
+def test_options_advertises_range_cors(engine, project_id):
     """Preflight allows the Range header and exposes the range response headers."""
     key = "0" * 64
     status, headers, _ = _request_headers(
-        server, project_id, "OPTIONS", f"/blobs/{key}"
+        engine, project_id, "OPTIONS", f"/blobs/{key}"
     )
     assert status == 204
     assert "range" in headers["access-control-allow-headers"].split(",")

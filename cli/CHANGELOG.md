@@ -2,21 +2,33 @@
 
 Enhancements:
 
-- Adds `--type ecs` support for `pools create` and `pools update`, including the `roleArn` and `roleExternalId` fields for a role to assume before calling ECS.
-- Adds `--type lambda` support for `pools create` and `pools update` (`function`, `qualifier`).
-- Adds the `launchPolicy`, `maxWorkers`, `maxExecutions` and `maxDuration` pool fields (exported as `launch_policy`, `max_workers`, `max_executions` and `max_duration`).
-- Adds the `idleTimeout` pool field, for how long a pool keeps an idle worker before stopping it (`--set idleTimeout=5m`, exported as `idle_timeout = "5m"`).
-- Adds `secrets set`, `secrets list` and `secrets delete`. Pools refer to secrets by name (`tokenSecret`, `credentialsSecret`, `envSecrets`) instead of holding credentials, so `pools export` no longer needs `--include-secrets`. Each secret is set for one or more workspace patterns, given as a required `--workspaces`, in the same language `tokens create --workspaces` uses.
-- The worker exits when the server asks it to (a `stop` command over its connection, sent to a pool worker that has been idle past its pool's timeout), draining in-flight executions first as it does on SIGTERM.
+- Adds `--type ecs` and `--type lambda` to `pools create` and `pools update`.
+- Adds the `launchPolicy`, `maxWorkers`, `maxExecutions`, `maxDuration` and `idleTimeout` pool fields.
+- Adds `secrets set`, `secrets list` and `secrets delete`. Pools refer to secrets by name, so `pools export` no longer needs `--include-secrets`.
+- Stops a worker when the engine asks it to, draining first.
+- Shows who started each session in `sessions list`.
+- Shows a project that's on hold in `coflux queue`.
 
 Changes:
 
-- Durations are written as durations. `submit --delay` takes `30s` or `5m` rather than a bare number of seconds, and no longer accepts one; `logs.flush_interval` and `metrics.flush_interval` in `coflux.toml` are duration strings (`"500ms"`) rather than floats, and a bare number is now an error rather than being read as nanoseconds. Both need editing by hand.
-- Follows the server's rename of duration fields: the manifest and submission payloads carry `delayMs`, `timeoutMs`, `maxAgeMs`, `backoffMinMs` and `backoffMaxMs`, and the worker protocol carries `max_age_ms`, `backoff_min_ms` and `backoff_max_ms`. A CLI of this version needs a server of this version, as before.
+- Renames `coflux server` to `coflux engine`, with `[server]` becoming `[engine]` in `coflux.toml` and `COFLUX_SERVER_*` becoming `COFLUX_ENGINE_*`. The old names still work, with a warning.
+- Runs the engine without Docker, downloading the executable for the CLI's version. `--docker` (or `--image`) runs it in Docker, and `--binary` runs a given executable.
+- Addresses a project by its host alone. `--project`, and `project` in `coflux.toml`, are removed.
+- Takes durations as durations: `submit --delay 30s`, and `flush_interval = "500ms"` in `coflux.toml`. A bare number is no longer accepted.
+- Follows the engine's renamed duration fields. A CLI of this version needs an engine of this version.
+- Renames the pool fields `serverHost` and `serverSecure` to `engineHost` and `engineSecure`. The old names are still accepted.
+- Keeps a login for each Studio, and sends a device token only to the Studio that gave it. `logout` has Studio revoke the token (`--all` for every Studio). An existing login is kept.
+- Finds the team from the host when authenticating through Studio, where just one of your teams has a project there.
+- Says why when something's refused: Studio's reason for not giving a token, how to authenticate when a request is `unauthorized` with no token sent, and the details of an engine error such as `limit_exceeded`.
+- Leaves up to five minutes between attempts when the engine refuses a worker's connection.
+- Waits for a batch of logs or metrics that's being sent when a worker stops.
+- Orders what `coflux logs` prints by time.
+- Sends no heartbeats from a worker with nothing running, and aborts executions the engine no longer lists as the worker's after a reconnect.
 
 Fixes:
 
-- `manifests register` sends each target's timeout, as a worker registering its own manifests already did. Workflows registered this way had been left without one.
+- Sends each target's timeout from `manifests register`.
+- Prints the right dates in `inputs list` and `inputs inspect`.
 
 ## 0.12.0
 

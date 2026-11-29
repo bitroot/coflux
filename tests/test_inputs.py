@@ -1,9 +1,11 @@
 """Tests for input submission, resolution, and lifecycle."""
 
 import json
+import re
 import subprocess
 import threading
 import time
+from datetime import datetime, timezone
 
 from support import cli, protocol
 from support.helpers import api_post, managed_worker, poll_result
@@ -74,6 +76,50 @@ def test_input_no_schema(worker):
 
         result = ex.conn.resolve_input(input_id, ex.execution_id)
         assert result["value"] == {"nested": "data"}
+
+        ex.conn.complete(ex.execution_id, value="ok")
+        assert ctx.result(resp["runId"])["type"] == "value"
+
+
+def test_input_times_are_printed_as_when_they_happened(worker):
+    """The CLI prints when an input was created and answered, not a date far off."""
+    targets = [workflow("test", "ask")]
+
+    def printed(output):
+        times = re.findall(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} UTC", output)
+        return [
+            datetime.strptime(t, "%Y-%m-%d %H:%M:%S %Z").replace(tzinfo=timezone.utc)
+            for t in times
+        ]
+
+    with worker(targets) as ctx:
+        resp = ctx.submit("test", "ask")
+        ex = ctx.executor.next_execute()
+        input_id = ex.conn.submit_input(ex.execution_id, "What is your name?")
+
+        # An input is listed once something is waiting on it.
+        thread = threading.Thread(
+            target=lambda: ex.conn.resolve_input(input_id, ex.execution_id)
+        )
+        thread.start()
+        deadline = time.time() + 5
+        while True:
+            listed = cli._coflux("inputs", "list", host=ctx.host, output=None).stdout
+            if input_id in listed or time.time() > deadline:
+                break
+            time.sleep(0.1)
+
+        cli.inputs_respond(input_id, "Alice", host=ctx.host)
+        thread.join(timeout=5)
+        inspected = cli._coflux(
+            "inputs", "inspect", input_id, host=ctx.host, output=None
+        ).stdout
+
+        now = datetime.now(timezone.utc)
+        assert len(printed(listed)) == 1
+        assert len(printed(inspected)) == 2
+        for at in printed(listed) + printed(inspected):
+            assert abs((now - at).total_seconds()) < 60
 
         ex.conn.complete(ex.execution_id, value="ok")
         assert ctx.result(resp["runId"])["type"] == "value"
@@ -177,7 +223,7 @@ def test_input_suspends_execution(worker):
         msg["id"] = 999
         ex.conn.send(msg)
 
-        # Give the server time to process the suspend
+        # Give the engine time to process the suspend
         time.sleep(0.5)
 
         # Respond to the input via CLI
@@ -368,14 +414,14 @@ def test_input_schema_validation_reject(worker):
             ex.execution_id, "Enter a number", schema=schema
         )
 
-        # Respond with a string — should be rejected by the server
+        # Respond with a string — should be rejected by the engine
         try:
             cli.inputs_respond(input_id, "not a number", host=ctx.host)
             rejected = False
         except subprocess.CalledProcessError:
             rejected = True
 
-        assert rejected, "Server should reject value that doesn't match schema"
+        assert rejected, "Engine should reject value that doesn't match schema"
 
         # Clean up — respond with valid value so execution can complete
         cli.inputs_respond(input_id, 99, host=ctx.host)
@@ -605,9 +651,9 @@ def _rotate_epoch(port, project_id):
     api_post(port, project_id, "rotate_epoch")
 
 
-def test_input_survives_epoch_rotation(isolated_server, tmp_path):
+def test_input_survives_epoch_rotation(isolated_engine, tmp_path):
     """Input and response are copied when a run is rerun across epoch boundary."""
-    server, host, project_id = isolated_server
+    engine, host, project_id = isolated_engine
     targets = [workflow("test", "ask")]
 
     with managed_worker(targets, host, tmp_path) as executor:
@@ -628,7 +674,7 @@ def test_input_survives_epoch_rotation(isolated_server, tmp_path):
         assert poll_result(run_id, host)["type"] == "value"
 
         # Rotate epoch
-        _rotate_epoch(server.port, project_id)
+        _rotate_epoch(engine.port, project_id)
 
         # Rerun the step — triggers copy_run from old epoch
         rerun = cli.runs_rerun(step_id, host=host)
@@ -651,9 +697,9 @@ def test_input_survives_epoch_rotation(isolated_server, tmp_path):
         assert result_final["value"]["data"] == "done2"
 
 
-def test_input_resolve_across_epoch(isolated_server, tmp_path):
+def test_input_resolve_across_epoch(isolated_engine, tmp_path):
     """Input created in epoch 1 can be resolved by a new run in epoch 2."""
-    server, host, project_id = isolated_server
+    engine, host, project_id = isolated_engine
     targets = [
         workflow("test", "creator"),
         workflow("test", "resolver"),
@@ -676,7 +722,7 @@ def test_input_resolve_across_epoch(isolated_server, tmp_path):
         assert result1["value"]["data"] == input_id
 
         # Rotate — input now in old epoch
-        _rotate_epoch(server.port, project_id)
+        _rotate_epoch(engine.port, project_id)
 
         # --- Epoch 2: resolve the old input ---
         resp2 = cli.submit("test/resolver", host=host)

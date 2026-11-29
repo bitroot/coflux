@@ -1,7 +1,7 @@
 """Service tokens.
 
 Tokens live in the admin store, which isn't rotated, so a token outlives
-epoch rotations and server restarts, and is gone for good once revoked.
+epoch rotations and engine restarts, and is gone for good once revoked.
 """
 
 import json
@@ -11,14 +11,14 @@ import uuid
 
 import pytest
 from support.helpers import api_post
-from support.server import ManagedServer
+from support.engine import ManagedEngine
 
 
 @pytest.fixture(scope="module")
-def token_server(tmp_path_factory):
-    """A server with authentication on and a secret to sign tokens with."""
-    srv = ManagedServer(
-        str(tmp_path_factory.mktemp("token-server")),
+def token_engine(tmp_path_factory):
+    """An engine with authentication on and a secret to sign tokens with."""
+    srv = ManagedEngine(
+        str(tmp_path_factory.mktemp("token-engine")),
         extra_env={
             "COFLUX_REQUIRE_AUTH": "true",
             "COFLUX_SECRET": "test-secret-for-service-tokens",
@@ -62,8 +62,8 @@ def _revoke(port, project_id, external_id, token=None):
 
 
 class TestServiceTokens:
-    def test_token_grants_its_workspaces_until_revoked(self, token_server):
-        port = token_server.port
+    def test_token_grants_its_workspaces_until_revoked(self, token_engine):
+        port = token_engine.port
         project_id = f"tok-{uuid.uuid4().hex[:8]}"
 
         created = _create(port, project_id, name="ci", workspaces=["staging"])
@@ -72,17 +72,17 @@ class TestServiceTokens:
         assert _revoke(port, project_id, created["externalId"]) == 204
         assert _discover(port, project_id, created["token"]) == (401, None)
 
-    def test_token_outlives_rotation_and_restart(self, token_server):
+    def test_token_outlives_rotation_and_restart(self, token_engine):
         """The admin store isn't an epoch: rotating one, or restarting the
-        server, changes nothing about which tokens exist."""
-        port = token_server.port
+        engine, changes nothing about which tokens exist."""
+        port = token_engine.port
         project_id = f"tok-{uuid.uuid4().hex[:8]}"
 
         created = _create(port, project_id, name="deploy")
         api_post(port, project_id, "rotate_epoch")
         assert _discover(port, project_id, created["token"]) == (200, ["*"])
 
-        token_server.restart(timeout=30)
+        token_engine.restart(timeout=30)
         assert _discover(port, project_id, created["token"]) == (200, ["*"])
 
     def _set_secret(self, port, project_id, token, workspaces):
@@ -100,11 +100,11 @@ class TestServiceTokens:
         except urllib.error.HTTPError as e:
             return e.code
 
-    def test_setting_a_secret_takes_a_grant_containing_the_whole_scope(self, token_server):
+    def test_setting_a_secret_takes_a_grant_containing_the_whole_scope(self, token_engine):
         """A token for 'development/*' can set a secret for that, or for
         anything inside it - but not for the project, and not for a
         workspace outside it."""
-        port = token_server.port
+        port = token_engine.port
         project_id = f"tok-{uuid.uuid4().hex[:8]}"
         restricted = _create(port, project_id, name="dev", workspaces=["development/*"])
 
@@ -123,12 +123,12 @@ class TestServiceTokens:
         assert set_secret("development/joe", "production") == 403
 
     def test_holding_a_workspace_is_not_holding_a_scope_that_reaches_past_it(
-        self, token_server
+        self, token_engine
     ):
         """The case that used to leak: a token for exactly 'staging' can
         set a secret there, but not one reaching the workspaces beneath
         it, which it has no access to."""
-        port = token_server.port
+        port = token_engine.port
         project_id = f"tok-{uuid.uuid4().hex[:8]}"
         restricted = _create(port, project_id, name="staging", workspaces=["staging"])
 
@@ -140,9 +140,9 @@ class TestServiceTokens:
         assert set_secret("staging/*") == 403
         assert set_secret("staging/feature-1") == 403
 
-    def test_a_token_cannot_be_granted_more_than_its_creator_has(self, token_server):
+    def test_a_token_cannot_be_granted_more_than_its_creator_has(self, token_engine):
         """A token can hand on a scope its own contains, and no more."""
-        port = token_server.port
+        port = token_engine.port
         project_id = f"tok-{uuid.uuid4().hex[:8]}"
         parent = _create(port, project_id, name="parent", workspaces=["development/*"])
 
@@ -171,10 +171,10 @@ class TestServiceTokens:
         # A pattern that names no scope is rejected outright.
         assert create([""]) == 400
 
-    def test_only_the_creator_or_full_access_can_revoke(self, token_server):
+    def test_only_the_creator_or_full_access_can_revoke(self, token_engine):
         """Who created a token is kept with it, and resolved to a principal
         in whichever epoch asks - here, after a rotation."""
-        port = token_server.port
+        port = token_engine.port
         project_id = f"tok-{uuid.uuid4().hex[:8]}"
 
         parent = _create(port, project_id, name="parent", workspaces=["staging"])

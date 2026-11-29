@@ -23,7 +23,7 @@ import (
 var workerCmd = &cobra.Command{
 	Use:   "worker [modules...]",
 	Short: "Start a Coflux worker",
-	Long: `Start a worker that connects to the Coflux server, registers discovered
+	Long: `Start a worker that connects to the Coflux engine, registers discovered
 targets, and executes workflows and tasks as assigned.
 
 Modules can be specified as arguments or via 'worker.modules' in coflux.toml.
@@ -54,7 +54,7 @@ var (
 
 func init() {
 	workerCmd.Flags().BoolVar(&workerWatch, "watch", false, "Watch for file changes and reload")
-	workerCmd.Flags().BoolVar(&workerRegister, "register", false, "Automatically register modules with the server")
+	workerCmd.Flags().BoolVar(&workerRegister, "register", false, "Automatically register modules with the engine")
 	workerCmd.Flags().BoolVar(&workerDev, "dev", false, "Enable development mode (implies --watch and --register)")
 	workerCmd.Flags().BoolVar(&workerAllModules, "all-modules", false, "Host every module in the working directory, ignoring 'worker.modules' in coflux.toml")
 	workerCmd.Flags().IntVar(&workerConcurrency, "concurrency", 0, "Number of concurrent executors (default: CPU count + 4)")
@@ -94,13 +94,9 @@ func runWorker(cmd *cobra.Command, args []string) error {
 	}
 
 	// Resolve token (may involve auth flow)
-	token, err := resolveToken()
+	token, err := workerToken(session)
 	if err != nil {
 		return err
-	}
-	// For pool-launched workers, the session token doubles as the auth token
-	if token == "" && session != "" {
-		token = session
 	}
 	cfg.Token = token
 
@@ -189,7 +185,7 @@ func runWorker(cmd *cobra.Command, args []string) error {
 		workerDone <- w.Run(ctx, modules, shouldRegister)
 	}()
 
-	// A stop the server asks for is handled the way a signal is: drain
+	// A stop the engine asks for is handled the way a signal is: drain
 	// what's running, then leave.
 	select {
 	case <-shutdownCh:
@@ -210,6 +206,24 @@ func runWorker(cmd *cobra.Command, args []string) error {
 
 // drainWorker runs a graceful drain with the configured timeout, aborting
 // early if abortCh is closed.
+// workerToken resolves the token a worker asks the engine with. A worker
+// launched for a pool has its session's token, which does for everything it
+// asks, so unless it's been given a token or a team, nothing else is looked
+// for: not the login of whoever's machine it's on.
+func workerToken(session string) (string, error) {
+	if session != "" && getToken() == "" && getTeam() == "" {
+		return session, nil
+	}
+	token, err := resolveToken()
+	if err != nil {
+		return "", err
+	}
+	if token == "" {
+		token = session
+	}
+	return token, nil
+}
+
 func drainWorker(w *worker.Worker, timeout time.Duration, abortCh <-chan struct{}, logger *slog.Logger) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -268,7 +282,7 @@ func runWorkerWithWatch(
 
 	for {
 		// Re-resolve token before each run (project tokens may have expired)
-		token, err := resolveToken()
+		token, err := workerToken(session)
 		if err != nil {
 			return fmt.Errorf("failed to refresh token: %w", err)
 		}

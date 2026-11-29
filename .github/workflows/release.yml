@@ -162,7 +162,7 @@ jobs:
           name: coflux-${{ matrix.goos }}-${{ matrix.goarch }}
           path: cli/coflux-*
 
-  build-server:
+  build-engine-image:
     runs-on: ubuntu-latest
     needs: [bump-version]
     steps:
@@ -191,6 +191,67 @@ jobs:
           name: coflux-image
           path: /tmp/coflux-image.tar.gz
 
+  # The executable `coflux engine` downloads. Each is built on its own platform,
+  # from that platform's Node.
+  build-engine-binary:
+    needs: [bump-version]
+    strategy:
+      matrix:
+        include:
+          - os: linux
+            arch: amd64
+            runner: ubuntu-latest
+          - os: linux
+            arch: arm64
+            runner: ubuntu-24.04-arm
+          - os: darwin
+            arch: amd64
+            runner: macos-15-intel
+          - os: darwin
+            arch: arm64
+            runner: macos-latest
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.bump-version.outputs.release_sha }}
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "26"
+          cache: npm
+          cache-dependency-path: engine/package-lock.json
+
+      - name: Build
+        working-directory: engine
+        env:
+          NAME: coflux-engine-${{ matrix.os }}-${{ matrix.arch }}
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build:binary -- --output "dist/$NAME"
+
+      # Injecting the application invalidates Node's signature, and macOS won't run
+      # an executable without one.
+      - name: Sign
+        if: matrix.os == 'darwin'
+        working-directory: engine/dist
+        run: codesign --force --sign - coflux-engine-darwin-${{ matrix.arch }}
+
+      - name: Compress
+        working-directory: engine/dist
+        env:
+          NAME: coflux-engine-${{ matrix.os }}-${{ matrix.arch }}
+        run: |
+          gzip -9 "$NAME"
+          shasum -a 256 "$NAME.gz" > "$NAME.gz.sha256"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: coflux-engine-${{ matrix.os }}-${{ matrix.arch }}
+          path: engine/dist/coflux-engine-*.gz*
+
   build-adapter:
     runs-on: ubuntu-latest
     needs: [bump-version]
@@ -217,7 +278,7 @@ jobs:
 
   finalize:
     runs-on: ubuntu-latest
-    needs: [prepare, bump-version, build-cli, build-server, build-adapter]
+    needs: [prepare, bump-version, build-cli, build-engine-image, build-engine-binary, build-adapter]
     steps:
       - name: Generate app token
         id: app-token
@@ -256,7 +317,8 @@ jobs:
         with:
           ref: ${{ needs.bump-version.outputs.release_sha }}
 
-      - name: Download CLI artifacts
+      # The CLI's executables and the engine's, which `coflux engine` downloads.
+      - name: Download CLI and engine artifacts
         uses: actions/download-artifact@v4
         with:
           path: artifacts
@@ -269,7 +331,7 @@ jobs:
           name: python-adapter
           path: adapter-dist
 
-      - name: Download server image
+      - name: Download engine image
         uses: actions/download-artifact@v4
         with:
           name: coflux-image
@@ -373,7 +435,7 @@ jobs:
 
           # Add empty changelog sections
           changelogs = [
-              "server/CHANGELOG.md",
+              "engine/CHANGELOG.md",
               "cli/CHANGELOG.md",
               "adapters/python/CHANGELOG.md",
           ]
@@ -386,7 +448,7 @@ jobs:
         env:
           NEXT: ${{ needs.prepare.outputs.next_version }}
         run: |
-          git add VERSION adapters/python/pyproject.toml server/CHANGELOG.md cli/CHANGELOG.md adapters/python/CHANGELOG.md
+          git add VERSION adapters/python/pyproject.toml engine/CHANGELOG.md cli/CHANGELOG.md adapters/python/CHANGELOG.md
           git commit -m "Begin $NEXT development"
           git push
 
@@ -429,7 +491,7 @@ jobs:
 
           # Add empty changelog sections
           changelogs = [
-              "server/CHANGELOG.md",
+              "engine/CHANGELOG.md",
               "cli/CHANGELOG.md",
               "adapters/python/CHANGELOG.md",
           ]
@@ -439,6 +501,6 @@ jobs:
               p.write_text(f"## {release_version}\n\nNo changes.\n\n{content}")
           PYEOF
 
-          git add VERSION adapters/python/pyproject.toml server/CHANGELOG.md cli/CHANGELOG.md adapters/python/CHANGELOG.md
+          git add VERSION adapters/python/pyproject.toml engine/CHANGELOG.md cli/CHANGELOG.md adapters/python/CHANGELOG.md
           git commit -m "Begin $PATCH_DEV development"
           git push -u origin "$BRANCH"

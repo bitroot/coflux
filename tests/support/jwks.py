@@ -1,7 +1,7 @@
 """Helpers for testing Studio JWT authentication.
 
 Provides an in-process JWKS HTTP server and JWT minting utilities so that
-E2E tests can exercise the server's Studio auth path without a real Studio
+E2E tests can exercise the engine's Studio auth path without a real Studio
 instance.
 """
 
@@ -49,7 +49,7 @@ def mint_jwt(
     not_before=None,
     extra_claims=None,
 ):
-    """Create a signed JWT matching the format the Coflux server expects.
+    """Create a signed JWT matching the format the Coflux engine expects.
 
     Returns the encoded JWT string.
     """
@@ -79,6 +79,9 @@ class JWKSHandler(BaseHTTPRequestHandler):
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
+            # Said, as it's closed either way: a client that reuses
+            # connections would otherwise take this one to be still there.
+            self.send_header("Connection", "close")
             self.end_headers()
             self.wfile.write(body)
         else:

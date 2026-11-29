@@ -4,11 +4,11 @@
 // ``time.Timer`` that resets on every ``stream_append`` and clears on
 // ``stream_close`` (or when the producer execution ends). When the
 // timer fires, the owning pool reports a close with reason="timeout"
-// to the server and tells the adapter to stop producing via a
+// to the engine and tells the adapter to stop producing via a
 // ``stream_force_close`` notification.
 //
-// The timer lives in the CLI (rather than the server) so the check is
-// local to the process producing the stream, without a server
+// The timer lives in the CLI (rather than the engine) so the check is
+// local to the process producing the stream, without an engine
 // round-trip. Server-side we just record the outcome.
 
 package pool

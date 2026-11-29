@@ -27,4 +27,4 @@ Apart from the convenience of separating templates from labels in code, doing so
 
 ## Stdout/stderr
 
-Tasks are run in sub-processes, and Coflux makes a best effort to capture output that's sent to stdout/stderr (e.g., via `print`) streams and send it back to the server. These appear amongst logs.
+Tasks are run in sub-processes, and Coflux makes a best effort to capture output that's sent to stdout/stderr (e.g., via `print`) streams and send it back to the engine. These appear amongst logs.

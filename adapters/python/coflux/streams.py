@@ -7,7 +7,7 @@ async (``async def`` + ``yield``) generators are supported; async
 generators get a fresh event loop confined to their worker thread.
 
 A stream belongs to the step, not the execution. Registering is a
-round-trip: the server allocates the stream's index within the step and
+round-trip: the engine allocates the stream's index within the step and
 tells the driver whether this registration resumes a stream a suspended
 predecessor left paused — in which case items continue the existing
 sequence, and consumers see one unbroken stream across the suspension.
@@ -17,7 +17,7 @@ write a producer that pauses and carries on.
 The consumer side owns a module-level ``StreamRegistry``: open consumer
 subscriptions are keyed by subscription id. The registry's dispatcher
 handlers (``stream_items``/``stream_closed``) route incoming pushes from
-the server to the right iterator's queue, which yields as the user
+the engine to the right iterator's queue, which yields as the user
 iterates. Readers come in two flavours — a blocking one for ``for`` and
 a loop-native one for ``async for`` — sharing their acknowledgement and
 release bookkeeping via ``_Subscription``; only the queue they deliver
@@ -90,7 +90,7 @@ def stream(
     handles the registration automatically — you don't need to call
     ``cf.stream`` explicitly.
 
-    Registration happens at call time: the server is asked to register
+    Registration happens at call time: the engine is asked to register
     the stream (a round-trip, like ``submit``), the driver thread starts,
     and any later serialisation sees a regular ``Stream`` handle. That
     means ``cf.stream`` must be called inside a task or workflow body
@@ -162,7 +162,7 @@ class StreamDriver:
 
     def __init__(self, execution_id: str) -> None:
         self._execution_id = execution_id
-        # Registration order within this execution. The server matches a
+        # Registration order within this execution. The engine matches a
         # resuming execution's k-th registration onto the paused stream a
         # suspended predecessor registered k-th.
         self._next_position = 0
@@ -171,13 +171,13 @@ class StreamDriver:
         self._lock = threading.Lock()
         # Demand tracking: each registered stream gets a per-index slot in
         # `_demand`. Drivers wait on `_demand_cv` until credit is granted
-        # by the server (via stream_demand notifications) or the driver is
+        # by the engine (via stream_demand notifications) or the driver is
         # asked to close. ``None`` means unbounded demand (buffer=None at
         # registration time); the driver never waits.
         self._demand_cv = threading.Condition()
         self._demand: dict[int, int | None] = {}
         # Credits granted for an index we haven't been told about yet. The
-        # server grants demand while it handles a registration — before
+        # engine grants demand while it handles a registration — before
         # the reply carrying the stream's index reaches us — so the grant
         # can overtake the reply. Held here until ``register`` learns the
         # index, then applied.
@@ -194,7 +194,7 @@ class StreamDriver:
         # Indexes of streams the worker (CLI) has force-closed — typically
         # because their idle timeout elapsed. Read by ``_acquire_demand``
         # and by the producer loop so the driver thread exits promptly
-        # and skips sending its own stream_close (the server already
+        # and skips sending its own stream_close (the engine already
         # recorded the closure).
         self._force_closed: dict[int, str] = {}
         # Per-index generator entry, for clean close on force-close.
@@ -213,7 +213,7 @@ class StreamDriver:
         async generators run inside a fresh event loop confined to that
         thread.
 
-        Registration is a request to the server, which replies with the
+        Registration is a request to the engine, which replies with the
         stream's id, its index within the step, and the head to sequence
         from. A new stream starts at 0; one resumed after a suspend
         continues from where the suspended execution left it.
@@ -254,7 +254,7 @@ class StreamDriver:
 
         with self._demand_cv:
             # Unbounded ⇒ driver never waits. Bounded ⇒ starts from whatever
-            # the server has already granted: it issues a credit grant while
+            # the engine has already granted: it issues a credit grant while
             # handling the registration when demand warrants it (a larger
             # buffer to pre-warm, or — for a resumed stream — subscribers
             # already waiting), and that grant may have arrived ahead of
@@ -300,7 +300,7 @@ class StreamDriver:
         self._force_close_handler_registered = True
 
     def _on_stream_demand(self, params: dict[str, Any]) -> None:
-        """Server granted additional demand for one of our streams.
+        """Engine granted additional demand for one of our streams.
 
         The notification carries the delta (``n`` extra credits). We add
         to the per-stream counter and wake any waiter.
@@ -325,10 +325,10 @@ class StreamDriver:
         """CLI is telling us to stop producing for a specific stream.
 
         Fires when the worker's stream-timer has elapsed and it has
-        already informed the server. We mark the stream force-closed so
+        already informed the engine. We mark the stream force-closed so
         ``_acquire_demand`` returns False and the producer thread winds
         the generator down and exits without sending its own
-        ``stream_close`` (that would race the closure the server already
+        ``stream_close`` (that would race the closure the engine already
         recorded).
 
         Only the flag is set here. The generator itself is closed by the
@@ -376,7 +376,7 @@ class StreamDriver:
         try:
             iterator = iter(generator)
             while True:
-                # Block until the server grants a credit (or the driver is
+                # Block until the engine grants a credit (or the driver is
                 # asked to close). For unbounded streams this returns
                 # immediately without consuming any credit.
                 if not self._acquire_demand(index):
@@ -401,7 +401,7 @@ class StreamDriver:
                 sequence += 1
         except GeneratorExit:
             # The body re-raised the GeneratorExit from its own close
-            # (above). Skip send_stream_close — the server either records
+            # (above). Skip send_stream_close — the engine either records
             # a lifecycle closure on execution-end, or has already
             # recorded the force-close reason (e.g. "timeout").
             return
@@ -540,7 +540,7 @@ class StreamDriver:
         return: they would otherwise keep producing, and nothing else is
         going to interrupt them. Their streams stay open — paused — because
         the driver skips ``send_stream_close`` on ``GeneratorExit`` and the
-        server leaves a suspended execution's streams alone.
+        engine leaves a suspended execution's streams alone.
 
         First request wins; a second generator suspending while we tear
         down is the same suspension.
@@ -606,10 +606,10 @@ class _Closed:
         self.error = error
 
 
-# Delivery window for a consumer subscription: the server won't push
+# Delivery window for a consumer subscription: the engine won't push
 # more than this many items beyond what we've acknowledged. This is what
 # bounds the iterator's queue, and it's deliberately independent of the
-# producer's ``buffer`` — the item log is durable, so the server can hold
+# producer's ``buffer`` — the item log is durable, so the engine can hold
 # items back without anything being lost. A producer allowed to run far
 # ahead doesn't oblige its consumers to buffer that far ahead in memory.
 _PREFETCH = 16
@@ -658,7 +658,7 @@ class _Resume:
 
         A composed stride is a linear map, so item k of any view sits at
         ``start + k*step``. That's both where a resumed subscription starts
-        and what the server gates a suspension on — no stride needed at the
+        and what the engine gates a suspension on — no stride needed at the
         far end, just the one number.
         """
         start, _stop, step = self.stride
@@ -690,7 +690,7 @@ class _Subscription:
 
     Everything here is independent of how items reach the caller: the
     acknowledgement accounting that drives the producer's backpressure,
-    and the release path that hands the subscription back to the server.
+    and the release path that hands the subscription back to the engine.
     Only delivery differs between the two readers — a ``queue.Queue`` fed
     from the dispatcher thread for the sync one, an ``asyncio.Queue``
     filled via the consumer's event loop for the async one.
@@ -700,7 +700,7 @@ class _Subscription:
         self._subscription_id = subscription_id
         self._execution_id = execution_id
         self._done = False
-        # Cumulative progress, as reported to the server.
+        # Cumulative progress, as reported to the engine.
         self._acked_count = 0
         self._acked_sequence = -1
         # Sequence of the item handed to the caller by the previous
@@ -720,7 +720,7 @@ class _Subscription:
         self._resume = resume
 
     def on_items(self, items: list[list[Any]]) -> None:
-        """Called by the registry when the server pushes items for this
+        """Called by the registry when the engine pushes items for this
         subscription. ``items`` is a list of ``[sequence, value_wire]``.
 
         Runs on the dispatcher reader thread — keep it cheap. The raw wire
@@ -738,9 +738,9 @@ class _Subscription:
 
         Mirrors ``generator.close()``: a consumer that stops iterating
         early — ``break``, an exception in the loop body, or just dropping
-        the last reference — has to tell the server. Otherwise the
+        the last reference — has to tell the engine. Otherwise the
         subscription lives on until the whole consumer execution
-        terminates (``drop_execution_subscriptions``, server-side), which
+        terminates (``drop_execution_subscriptions``, in the engine), which
         is far later.
 
         That's not merely a leak. An abandoned subscription's
@@ -841,11 +841,11 @@ class _Subscription:
         """Give up the worker slot until there is more to read. Never returns.
 
         The subscription is released first. An abandoned one keeps holding
-        the producer's backpressure watermark down until the server tears
+        the producer's backpressure watermark down until the engine tears
         it down, and this execution is about to go away regardless.
 
         No delay: the successor is gated on the stream instead, and the
-        server releases it when the item lands or the stream closes. Every
+        engine releases it when the item lands or the stream closes. Every
         way an execution can end closes its open streams, so a producer
         that dies still wakes us rather than leaving us gated forever.
         """
@@ -884,7 +884,7 @@ class _Subscription:
 class _StreamIterator(_Subscription, Iterator[Any]):
     """Drains items for one active subscription, synchronously.
 
-    Delivery is credit-gated: the server sends at most ``_PREFETCH``
+    Delivery is credit-gated: the engine sends at most ``_PREFETCH``
     items beyond what we've acknowledged, so the queue is bounded even
     if the consumer is much slower than the producer.
     """
@@ -917,7 +917,7 @@ class _StreamIterator(_Subscription, Iterator[Any]):
             except queue.Empty:
                 pass
         # An empty queue says nothing about the stream — items arrive
-        # asynchronously — so the server decides, exactly as it does for a
+        # asynchronously — so the engine decides, exactly as it does for a
         # result. If the item is already there its push is in flight, and
         # blocking for it is bounded: a dispatcher EOF wakes every
         # iterator with a synthetic close.
@@ -950,7 +950,7 @@ class _StreamIterator(_Subscription, Iterator[Any]):
             item = self._wait_for_item()
 
         if isinstance(item, _Closed):
-            # Same release path as an early exit — the server has already
+            # Same release path as an early exit — the engine has already
             # dropped its side, but the unsubscribe is harmless and keeps
             # the two paths from drifting apart.
             self.close()
@@ -1107,14 +1107,14 @@ class StreamRegistry:
             d = get_dispatcher()
             d.register_notification("stream_items", self._on_items)
             d.register_notification("stream_closed", self._on_closed)
-            # If stdin goes away before the server sends close messages,
+            # If stdin goes away before the engine sends close messages,
             # blocked iterators would hang on their queues forever. Push
             # a synthetic closed sentinel into each so ``__next__`` raises.
             d.add_close_callback(self._on_dispatcher_closed)
             self._installed = True
 
     def _on_dispatcher_closed(self) -> None:
-        """Wake all active iterators — connection to the server is gone
+        """Wake all active iterators — connection to the engine is gone
         so no close message is going to arrive. Treat as ``abandoned``
         (we don't know anything more specific from this side)."""
         with self._lock:
@@ -1182,13 +1182,13 @@ def _open_subscription(
     stride: tuple[int, int | None, int],
     factory: type[_Subscription],
 ) -> Any:
-    """Allocate a subscription and tell the server about it.
+    """Allocate a subscription and tell the engine about it.
 
     ``stride`` is a ``(start, stop, step)`` tuple — any chain of
     slice/partition/stride calls on the handle collapses to a single
     stride before this point. The wire message is the same whichever
     reader the caller asked for; only local delivery differs. The stream
-    id is opaque here — the server resolves it.
+    id is opaque here — the engine resolves it.
     """
     ctx = get_context()
     execution_id = ctx.execution_id
@@ -1210,7 +1210,7 @@ def _open_subscription(
 
     start, stop, step = stride
     if resume is not None and resume.position:
-        # Resume where the last attempt stopped, so the server begins
+        # Resume where the last attempt stopped, so the engine begins
         # delivery there rather than the consumer reading a backlog in
         # order to discard it.
         start = resume.next_sequence()

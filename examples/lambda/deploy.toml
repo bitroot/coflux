@@ -3,7 +3,7 @@
 [image]
 platform = "linux/amd64"
 # The CLI, built for the function's architecture, at the repo's version
-# (the server turns away a worker whose version doesn't match its own).
+# (the engine turns away a worker whose version doesn't match its own).
 before = [
   "cd ../../cli && GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -ldflags \"-X github.com/bitroot/coflux/cli/internal/version.Version=$(cat ../VERSION)\" -o ../examples/lambda/.build/coflux ./cmd/coflux",
 ]

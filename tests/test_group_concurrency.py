@@ -39,7 +39,7 @@ def wait_for_single_gate(host, gate_type, timeout=30):
         try:
             queue = cli.queue(host=host)
         except Exception:
-            queue = {}  # server still coming back up
+            queue = {}  # engine still coming back up
 
         gated = {
             execution_id: gates[0]
@@ -447,11 +447,11 @@ def test_queue_topic_reports_group_gate(worker):
         assert ctx.result(resp["runId"])["value"]["data"] == "done"
 
 
-def test_ledger_rebuilt_on_server_restart(isolated_server, tmp_path):
+def test_ledger_rebuilt_on_engine_restart(isolated_engine, tmp_path):
     """A group place held across a restart is still held afterwards. Held
     permits are derived from assignments without completions, and the
     group key is stored on the step, so nothing is lost with the process."""
-    server, host, _project_id = isolated_server
+    engine, host, _project_id = isolated_engine
     targets = [
         workflow("test", "main"),
         task("test", "item", parameters=["x"]),
@@ -469,13 +469,13 @@ def test_ledger_rebuilt_on_server_restart(isolated_server, tmp_path):
         with pytest.raises(TimeoutError):
             executor.next_execute(timeout=1)
 
-        server.stop()
+        engine.stop()
         time.sleep(0.5)
-        server.start()
+        engine.start()
 
         # The group place is derived from the holder's
         # assignment-without-completion and the group key on its step, so the
-        # rebuilt ledger is right as soon as the server is up - it does not
+        # rebuilt ledger is right as soon as the engine is up - it does not
         # depend on the worker having reconnected. Asserted by reading the
         # gate rather than by watching for an absence of dispatch.
         _, gate = wait_for_single_gate(host, "group")

@@ -80,7 +80,7 @@ func parseQueueEntries(data map[string]any) []queueEntry {
 // a stream — and an unrecognised kind still has to count, otherwise the status
 // falls through to "unknown" for an execution that is plainly waiting.
 func parseQueueDependency(raw any) (string, bool) {
-	// Pre-0.12 servers send bare execution IDs.
+	// Pre-0.12 engines send bare execution IDs.
 	if s, ok := raw.(string); ok {
 		return s, true
 	}
@@ -127,6 +127,12 @@ func parseQueueDependency(raw any) (string, bool) {
 			return fmt.Sprintf("concurrency limit %d (held by %s)", int(limit), strings.Join(holders, ", ")), true
 		}
 		return fmt.Sprintf("concurrency limit %d", int(limit)), true
+	case "hold":
+		// The whole project's, rather than anything about this execution.
+		if reason, ok := d["reason"].(string); ok {
+			return fmt.Sprintf("project on hold (%s)", reason), true
+		}
+		return "project on hold", true
 	}
 	return kind, kind != ""
 }
@@ -309,7 +315,7 @@ func runQueue(cmd *cobra.Command, args []string) error {
 		return nil
 	}
 
-	return watchQueue(cmd.Context(), getHost(), isSecure(), token, getProject(), workspaceID, workspace)
+	return watchQueue(cmd.Context(), getHost(), isSecure(), token, workspaceID)
 }
 
 func printQueueTable(entries []queueEntry, sessions []sessionEntry, workspaceState string) {
@@ -324,8 +330,8 @@ func printQueueTable(entries []queueEntry, sessions []sessionEntry, workspaceSta
 	}
 }
 
-func watchQueue(ctx context.Context, host string, secure bool, token string, project string, workspaceID string, workspaceName string) error {
-	return watchTopics(ctx, host, secure, token, project,
+func watchQueue(ctx context.Context, host string, secure bool, token string, workspaceID string) error {
+	return watchTopics(ctx, host, secure, token,
 		[]string{
 			"workspaces/" + workspaceID + "/queue",
 			"workspaces/" + workspaceID + "/sessions",
@@ -341,15 +347,8 @@ func watchQueue(ctx context.Context, host string, secure bool, token string, pro
 			sessions := parseSessionEntriesWithTargets(sessionsData)
 
 			workspaceState := ""
-			if workspacesData != nil {
-				for _, ws := range workspacesData {
-					if wsMap, ok := ws.(map[string]any); ok {
-						if name, _ := wsMap["name"].(string); name == workspaceName {
-							workspaceState, _ = wsMap["state"].(string)
-							break
-						}
-					}
-				}
+			if wsMap, ok := workspacesData[workspaceID].(map[string]any); ok {
+				workspaceState, _ = wsMap["state"].(string)
 			}
 
 			return renderQueueTable(entries, sessions, workspaceState)

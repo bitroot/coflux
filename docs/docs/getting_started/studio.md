@@ -1,11 +1,11 @@
 # 6. Connecting from Studio
 
-Coflux Studio provides a web UI for monitoring and exploring workflow runs, managing access to projects, and sharing them within a team. It connects to your self-hosted Coflux server at runtime — your data stays in your infrastructure.
+Coflux Studio provides a web UI for monitoring and exploring workflow runs, managing access to projects, and sharing them within a team. It connects to your self-hosted Coflux engine at runtime — your data stays in your infrastructure.
 
 ## Connecting
 
 1. Visit [studio.coflux.com](https://studio.coflux.com).
-2. Create a project, entering your server address (`localhost:7777`).
+2. Create a project, entering your engine address (`localhost:7777`).
 3. You should see your project and workspace, along with the workflow you registered.
 
 ## Exploring a run

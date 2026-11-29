@@ -10,8 +10,7 @@ These flags are available on all commands:
 
 | Flag | Short | Default | Description |
 |------|-------|---------|-------------|
-| `--host` | | `localhost:7777` | Server host |
-| `--project` | | | Project ID |
+| `--host` | | `localhost:7777` | Engine host (on a multi-project engine, the project's subdomain, e.g. `myproject.localhost:7777`) |
 | `--token` | | | Authentication token |
 | `--team` | `-t` | | Team ID (for Studio auth) |
 | `--workspace` | `-w` | `default` | Workspace name |
@@ -101,7 +100,7 @@ Start a worker. Modules can be given as arguments or as `worker.modules` in `cof
 | `--dev` | Development mode (implies `--watch` and `--register`) |
 | `--all-modules` | Host every module in the working directory, even if `coflux.toml` sets `worker.modules` |
 | `--watch` | Watch for file changes and reload |
-| `--register` | Register modules with server |
+| `--register` | Register modules with engine |
 | `--concurrency` | Max concurrent executions (default: CPU count + 4, max 32) |
 | `--provides` | Features worker provides (e.g., `gpu:A100`) |
 | `--accepts` | Tags executions must have |
@@ -117,26 +116,28 @@ Interactive configuration wizard. Creates `coflux.toml`.
 
 | Flag | Short | Description |
 |------|-------|-------------|
-| `--host` | `-H` | Server host |
+| `--host` | `-H` | Engine host |
 | `--workspace` | `-w` | Workspace name |
 | `--adapter` | | Adapter command |
 | `--detect` | | Auto-detect adapter |
 
-## `coflux server`
+## `coflux engine`
 
-Start a local server using Docker.
+Start a local engine. It's downloaded the first time, to match the CLI's version, or run in Docker with `--docker`. See [engine configuration](/engine_config). (`coflux server` is a deprecated alias.)
 
 | Flag | Short | Default | Description |
 |------|-------|---------|-------------|
-| `--port` | `-p` | `7777` | Server port |
+| `--port` | `-p` | `7777` | Engine port |
 | `--data-dir` | `-d` | `./data` | Data directory |
-| `--image` | | | Docker image |
+| `--docker` | | | Run the engine in Docker |
+| `--image` | | | Docker image (implies `--docker`) |
+| `--binary` | | | Engine executable to run, instead of the one downloaded |
 | `--project` | | | Single-project mode |
 | `--public-host` | | | Public host (use `%` prefix for subdomain routing) |
 | `--no-auth` | | | Disable authentication |
 | `--super-token` | | | Super token |
 | `--super-token-hash` | | | Pre-hashed super token (SHA-256 hex) |
-| `--secret` | | | Server secret for signing service tokens |
+| `--secret` | | | Engine secret for signing service tokens |
 | `--team` | | | Allowed team IDs for Studio auth |
 | `--launcher` | | | Allowed launcher types (`docker`, `process`, `kubernetes`, `ecs`, `lambda`) |
 
@@ -164,7 +165,7 @@ Authenticate with Coflux Studio using a device authorization flow.
 | Command | Description |
 |---------|-------------|
 | `manifests discover [modules...]` | Discover targets without registering |
-| `manifests register [modules...]` | Register targets with the server |
+| `manifests register [modules...]` | Register targets with the engine |
 | `manifests archive <module>` | Archive a module |
 | `manifests inspect` | List registered modules and targets (`--watch`) |
 

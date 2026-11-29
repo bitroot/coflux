@@ -1,9 +1,9 @@
 """A Lambda handler that runs a Coflux worker for a Lambda pool.
 
-The server invokes the function with the worker's arguments (the modules
+The engine invokes the function with the worker's arguments (the modules
 to host) and environment (what it needs to connect back). This runs
 ``coflux worker`` with them and returns when it exits - normally when the
-server asks it to, once it has done what it was launched for.
+engine asks it to, once it has done what it was launched for.
 """
 
 import os

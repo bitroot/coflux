@@ -1,0 +1,252 @@
+## 0.13.0
+
+Enhancements:
+
+- Rewrites the server in TypeScript, as the engine. It speaks the same worker protocol, HTTP API and topics, and is published as a single executable for Linux and macOS as well as a Docker image.
+- Migrates a data directory from an earlier version the first time it starts on it, leaving the old files in place (see "Upgrading from 0.12" in the engine configuration docs).
+- Archives settled runs once a project's database passes `COFLUX_ARCHIVE_THRESHOLD` (6 GB by default), in place of epochs. Archived runs are still served.
+- Keeps logs and metrics for 30 days (`COFLUX_TELEMETRY_RETENTION_DAYS`).
+- Adds a Lambda launcher (`lambda`).
+- Adds pool launch policies and limits: `launchPolicy`, `maxWorkers`, `maxExecutions` and `maxDuration`.
+- Adds role assumption to the ECS launcher (`roleArn`, `roleExternalId`), and the tail of a failed ECS worker's logs.
+- Asks a worker to stop over its own connection before asking its launcher.
+- Holds a pool back briefly when a launch is throttled, rather than counting it as a failure.
+- Adds project holds (`COFLUX_HOLD`): running work finishes, nothing new starts, and new runs are refused with `403 held`.
+- Adds project limits (`COFLUX_MAX_RUN_STEPS`, `COFLUX_MAX_WORKERS`, `COFLUX_MAX_QUEUED`), refusing what's past one with `limit_exceeded`.
+- Records who started each worker session (`createdBy` in the sessions topic).
+- Adds a topic of a workspace's executions by hour (`workspaces/<id>/executions`).
+- Closes a topic connection once its token expires or is revoked.
+
+Changes:
+
+- Renames duration fields to carry their unit, all in milliseconds: `delayMs`, `timeoutMs`, `maxAgeMs`, `backoffMinMs`, `backoffMaxMs` and `idleTimeoutMs`.
+- Chooses a project by its host alone. The `X-Project` header and `?project=` parameter are no longer read.
+- Follows logs and metrics over a WebSocket rather than server-sent events. `coflux logs --follow` from an earlier CLI doesn't work against this engine.
+- Renames the pool fields `serverHost` and `serverSecure` to `engineHost` and `engineSecure`. The old names are still accepted.
+- Sets secrets for workspace patterns (`workspaces`, replacing `scope`), the nearest pattern winning. Setting one needs access to every pattern given.
+- Gives workspace patterns one meaning everywhere: `name`, `name/*` (at any depth), or `*`.
+- Checks requests before acting on them, refusing a missing or wrongly typed field with `400 bad_request`.
+- Limits request bodies to 16 MiB, and closes a topic connection that falls more than 8 MiB behind.
+- Restricts a project id to one label of a hostname.
+- Requires a run's topics, and `cancel_execution`, to name a workspace the run belongs to.
+- Refuses input schema patterns that can take exponential time to match.
+- Keeps the engine's `COFLUX_*` variables from process-launched workers, and removes Docker-launched containers once they've exited.
+- Gives a launched worker no work until its launch is confirmed.
+- Sets a pool worker's `stoppedAt` when its launcher confirms it has gone, and adds `stoppingAt` and `stopError`.
+- Sends a browser that opens the engine's root to Studio.
+- Gives the engine's version in a `version_mismatch` error as `engine`, as well as `server`.
+
+## 0.12.0
+
+Enhancements:
+
+- Adds streams — ordered sequences of values that one execution produces and others consume as they're produced. Items are stored as they arrive, so a stream can be read by several consumers, more than once, and after the producer has finished. Supports credit-based backpressure (`buffer`), idle timeouts, and strided views (`slice`/`partition`).
+- Streams belong to the step that produces them: a producer that suspends leaves its streams paused, and the execution that resumes the step continues them.
+- Supports consumers suspending while iterating a stream, holding the successor until the stream reaches the awaited item (or closes). The producer's idle countdown is paused while every consumer is waiting on it.
+- Adds checkpoints — named values scoped to a step within a workspace, carried across retries, suspensions, recurrences and re-runs. Reads fall back through the workspace's bases; writes stay in the writing workspace. History is compacted to the effective state at epoch rotation.
+- Exposes the dependencies that a queued or suspended execution is waiting on (executions, inputs, stream items) from the run and queue topics.
+- Supports HTTP range requests on the blob endpoint.
+- Adds an API endpoint for creating an asset from uploaded blobs (used by Studio's run dialog).
+- Validates the shape of worker messages before they reach the orchestration process.
+
+Fixes:
+
+- Fixes a path traversal issue in the built-in blob store.
+- Fixes request body handling for large bodies and malformed JSON in the API, logs and metrics endpoints.
+- Fixes inputs staying active after their execution was retried, and the modules topic's active-run tracking.
+
+## 0.11.0
+
+Enhancements:
+
+- Adds support for tasks requesting structured inputs from users.
+- Adds a generalised `select` operation for waiting for results, with support for specifying multiple handles, and optional cancellation of the other items.
+
+## 0.10.0
+
+Enhancements:
+
+- Adds support for storing metrics and their definitions.
+- Adds support for execution timeouts on tasks and workflows.
+- Adds `suspend` flag to `get_result` for non-suspending result polling.
+- Adds experimental Kubernetes launcher for launching workers as Kubernetes jobs.
+- Adds support for run-level memoisation (`memo` on workflows sets default for all steps).
+- Adds `accepts` tags on pools/workers, restricting which executions can be assigned.
+- Workflow `requires` tags now apply to the entire run (merged with step-level tags).
+- Adds support for disabling and re-enabling pools (disabled pools drain workers).
+- Prevents concurrent executions of the same step; re-running cancels in-progress execution.
+- Recurrent targets now only recur when the result is `None`.
+- Adds support for exporting and importing pool configurations.
+- Adds support for overriding workflow options (`requires`, `memo`, `delay`, `retries`) at submission time.
+- Adds support for specifying project via header (in addition to subdomain/server config).
+- Tracks total execution count on sessions and workers.
+- Updates modules topic to track in-progress workflow runs.
+
+## 0.9.0
+
+Enhancements:
+
+- Adds authentication to worker connections and blob/log endpoints.
+- Adds support for project-level tokens and Studio authentication.
+- Introduces epochs for managing data retention.
+- Supports conditional retries on tasks.
+- Supports cancelling executions across workspaces.
+- Returns API version in the discover endpoint for client compatibility validation.
+- Automatically stops idle orchestration servers to reduce resource usage.
+- Workspaces are auto-created on first worker connection.
+
+Fixes:
+
+- Fixes idempotency key handling for duplicate run submissions.
+- Fixes manifest hashing for consistent change detection.
+- Fixes result delivery for suspended executions.
+- Makes argument waiting recursive for deeply nested dependencies.
+
+Changes:
+
+- Removes the bundled frontend (use Coflux Studio instead).
+- Replaces sensors and checkpoints with recurrent targets.
+- Renames 'spaces' back to 'workspaces'.
+- Removes namespaces in favour of a simplified project model.
+- Reworks ID generation for shorter, URL-friendly identifiers.
+
+## 0.8.1
+
+Enhancements:
+
+- Improvements to asset dialog, including supporting markdown/PDF previews.
+- Improvements to group selection UI.
+- Added support for validating expected API version.
+
+Changes:
+
+- Reverses prioritisation of execution (oldest first).
+
+## 0.8.0
+
+Enhancements:
+
+- Modernises the UI.
+- Updates implementation of suspense to be managed by the server.
+- Reworks assets so that listings are managed by the server, and improves UI integration.
+- Removes the need to JSON-encode run arguments.
+
+Fixes:
+
+- Switching a workflow to a sensor and vice versa.
+
+Changes:
+
+- Renames 'agents' to 'workers'.
+- Renamed 'workspaces' (previously 'environments') to 'spaces'.
+
+## 0.7.0
+
+Enhancements:
+
+- Adds support for steps to be associated with 'groups'.
+
+Changes:
+
+- Renames 'environments' to 'spaces'.
+- Renames 'repositories' to 'modules'.
+
+## 0.6.1
+
+Enhancements:
+
+- Adds further support for the experimental (and undocumented) 'pools' functionality.
+
+Fixes:
+
+- Handling saving blobs when the data directory is on a different device to the temporary directory (e.g., when mounting the data directory as a Docker volume).
+
+## 0.6.0
+
+Enhancements:
+
+- Introduces the concept of 'spawned' runs.
+- Improved sensor observability.
+- Adds a search box to the UI for jumping to a workflow/task/etc.
+- Instructions for workflow/sensor specified during registration are shown in the 'run' dialog.
+- Repositories can be 'archived' (hidden from the sidebar until they're re-registered).
+- Sorts the list of targets in the sidebar alphabetically.
+- Indicates when steps in the graph are 'stale'.
+- Shows caching information in the step detail panel.
+
+## 0.5.0
+
+Enhancements:
+
+- Displays assets as nodes in the graph view of the UI.
+- Handles updated serialisation approach.
+- Adds project settings dialog to UI (supports configuring blob stores).
+- Supports fetching blobs from S3 blob store in UI.
+
+## 0.4.0
+
+Enhancements:
+
+- Separates registration of manifests from initialisation of agent sessions.
+- Adds support for pausing an environment (no new executions will be assigned until unpaused).
+- Adds support for executions to 'suspend'.
+- Adds experimental support for previewing the contents of directory assets in the UI.
+- Adds an initial experimental implementation for 'pools'.
+
+## 0.3.0
+
+Enhancements:
+
+- Re-works environments so that results can be shared across environments, based on a hierarchy.
+
+## 0.2.5
+
+Fixes:
+
+- Upgrades and pins versions of the base images used in the Docker image.
+
+## 0.2.4
+
+Fixes:
+
+- Handling (file-based) repositories containing slashes in the frontend.
+
+## 0.2.3
+
+Fixes:
+
+- Creating Git tag as part of the release.
+
+## 0.2.2
+
+Fixes:
+
+- Handling of 'wait' arguments that aren't present (e.g., because they have default values).
+
+## 0.2.1
+
+Enhancements:
+
+- Updated graph rendering in web UI, using elkjs.
+
+Fixes:
+
+- Reliable cancellation of recurrent (i.e., sensor) runs.
+- Rendering of sensor runs page in web UI.
+
+## 0.2.0
+
+Enhancements:
+
+- Supports persisting and restorig assets (files or directories) within tasks, and previewing these in the web UI.
+- Supports explicitly waiting for executions in specific parameters before starting a task.
+
+## 0.1.1
+
+Enhancements:
+
+- Supports configuring the data directory from an environment variable.
+
+## 0.1.0
+
+First public release.

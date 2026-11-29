@@ -19,11 +19,11 @@ Configure a project interactively:
 coflux setup
 ```
 
-This creates a `coflux.toml` with server host, workspace, adapter, and modules.
+This creates a `coflux.toml` with engine host, workspace, adapter, and modules.
 
 ### Worker
 
-Start a worker that connects to the Coflux server:
+Start a worker that connects to the Coflux engine:
 
 ```bash
 # Uses modules from coflux.toml
@@ -38,7 +38,7 @@ coflux worker --dev
 
 ### Register
 
-Register module manifests with the server (without starting a worker):
+Register module manifests with the engine (without starting a worker):
 
 ```bash
 coflux register
@@ -54,14 +54,15 @@ Submit a workflow to be run:
 coflux submit mymodule.my_workflow '["arg1", "arg2"]'
 ```
 
-### Server
+### Engine
 
-Start a local Coflux server using Docker:
+Start a local Coflux engine:
 
 ```bash
-coflux server
-coflux server --port 8080
-coflux server --data-dir ./my-data
+coflux engine
+coflux engine --port 8080
+coflux engine --data-dir ./my-data
+coflux engine --docker
 ```
 
 ### Authentication
@@ -108,7 +109,7 @@ The CLI uses a plugin-style architecture:
 ┌─────────────────────────────────────────────────────────────────────┐
 │   CLI (Go)                                                          │
 │   ┌───────────────┬──────────────┬─────────────────┬──────────────┐│
-│   │ Server API    │ Studio Auth  │ Executor Pool   │ Blob/Log     ││
+│   │ Engine API    │ Studio Auth  │ Executor Pool   │ Blob/Log     ││
 │   │ Client        │ (device flow)│ Manager         │ Stores       ││
 │   └───────────────┴──────────────┴────────┬────────┴──────────────┘│
 └───────────────────────────────────────────┼─────────────────────────┘
@@ -126,7 +127,7 @@ The CLI uses a plugin-style architecture:
 - `cmd/coflux/` - CLI entry point and commands
 - `internal/config/` - Configuration parsing
 - `internal/auth/` - Studio authentication (device flow)
-- `internal/api/` - Server HTTP/WebSocket client
+- `internal/api/` - Engine HTTP/WebSocket client
 - `internal/worker/` - Worker session management
 - `internal/pool/` - Executor pool management
 - `internal/adapter/` - Language adapter protocol

@@ -25,7 +25,7 @@ var setupCmd = &cobra.Command{
 	Long: `Sets up the coflux.toml configuration file for this project.
 
 This command helps configure your project to work with Coflux by:
-- Setting the server host and workspace
+- Setting the engine host and workspace
 - Detecting your Python environment (venv, poetry, uv)
 
 Examples:
@@ -36,7 +36,7 @@ Examples:
 }
 
 func init() {
-	setupCmd.Flags().StringVarP(&setupHost, "host", "H", "", "Server host")
+	setupCmd.Flags().StringVarP(&setupHost, "host", "H", "", "Engine host")
 	setupCmd.Flags().StringVarP(&setupWorkspace, "workspace", "w", "", "Workspace name")
 	setupCmd.Flags().StringVar(&setupAdapter, "adapter", "", "Adapter command (e.g., 'python -m coflux')")
 	setupCmd.Flags().BoolVar(&setupDetect, "detect", false, "Auto-detect adapter without prompting")
@@ -161,7 +161,7 @@ func runSetup(cmd *cobra.Command, args []string) error {
 		}
 	}
 
-	fmt.Println("=== Server ===")
+	fmt.Println("=== Engine ===")
 
 	// Get host
 	host := setupHost

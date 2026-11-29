@@ -114,7 +114,7 @@ def execute_target(
     inside the body.
 
     ``checkpoints`` is the step's effective checkpoint state, resolved by the
-    server. It's kept in protocol form until read, so a target that never
+    engine. It's kept in protocol form until read, so a target that never
     touches a checkpoint doesn't pay to deserialise it.
     """
     original_dir = os.getcwd()
@@ -216,7 +216,7 @@ def execute_target(
         )
 
     except Exception as e:  # noqa: BLE001
-        # Any failure in user code is reported back to the server as an
+        # Any failure in user code is reported back to the engine as an
         # execution error rather than crashing the adapter.
         # Evaluate retry 'when' callback if present
         # None = no callback configured, True/False = callback result
@@ -234,7 +234,7 @@ def execute_target(
                     e = callback_exc
 
         # Stop any in-flight stream producers and wait for their driver
-        # threads to exit before reporting the execution error. The server's
+        # threads to exit before reporting the execution error. The engine's
         # close_open_streams will then synthesise a Coflux.ExecutionErrored
         # close for any streams still open when the error is recorded.
         if ctx is not None:

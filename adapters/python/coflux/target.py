@@ -90,7 +90,7 @@ class Streams:
     The budget is measured against what consumers have acknowledged,
     not against what's been sent to them, so it bounds how far ahead of
     actual consumption the producer runs. It's separate from how much a
-    consumer buffers in memory — the item log is durable, so the server
+    consumer buffers in memory — the item log is durable, so the engine
     holds items back rather than pushing a whole backlog at a slow
     consumer.
 

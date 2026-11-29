@@ -1,0 +1,406 @@
+// The launchers, against stand-ins for what they call. The e2e suite runs the
+// process, ECS and Lambda launchers for real (against fakes of the AWS APIs);
+// these cover what it can't reach.
+
+import assert from "node:assert/strict";
+import { chmodSync, mkdtempSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import {
+  Aws,
+  EcsLauncher,
+  type HttpClient,
+  type HttpRequest,
+  HttpError,
+  KubernetesLauncher,
+  LambdaLauncher,
+  fetchClient,
+  sign,
+  truncateBytes,
+} from "@coflux/launchers";
+import { DockerLauncher } from "../src/launchers/docker.ts";
+import { ProcessLauncher } from "../src/launchers/process.ts";
+
+test("requests are signed as AWS's own example is", async () => {
+  const headers = await sign(
+    {
+      method: "GET",
+      url: "https://iam.amazonaws.com/?Action=ListUsers&Version=2010-05-08",
+      headers: { "content-type": "application/x-www-form-urlencoded; charset=utf-8" },
+      body: "",
+    },
+    { accessKeyId: "AKIDEXAMPLE", secretAccessKey: "wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY" },
+    "us-east-1",
+    "iam",
+    new Date("2015-08-30T12:36:00Z"),
+  );
+  assert.equal(headers["x-amz-date"], "20150830T123600Z");
+  assert.equal(
+    headers["authorization"],
+    "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20150830/us-east-1/iam/aws4_request, " +
+      "SignedHeaders=content-type;host;x-amz-date, " +
+      "Signature=5d672d79c15b13162d9279b0855cfba6789a8edb4c82c400e06b5924a6f2b5d7",
+  );
+});
+
+// An HTTP client that answers from a function, keeping what it was asked.
+function stub(answer: (request: HttpRequest) => Promise<{ status: number; headers?: any; body?: string }>) {
+  const requests: HttpRequest[] = [];
+  const http: HttpClient = async (request) => {
+    requests.push(request);
+    const { status, headers = {}, body = "" } = await answer(request);
+    return { status, headers, body };
+  };
+  return { http, requests };
+}
+
+const CREDENTIALS = { accessKeyId: "AKIATEST", secretAccessKey: "secret" };
+const LAMBDA = { type: "lambda", function: "fn", region: "eu-west-2", credentials: CREDENTIALS };
+
+test("a Lambda invocation is held until the function returns, and its error and log read from the response", async () => {
+  const finishers: ((value: { status: number; headers: any; body: string }) => void)[] = [];
+  const { http, requests } = stub(async (request) => {
+    if (request.url.includes("/configuration")) return { status: 200, body: '{"Timeout": 120}' };
+    return new Promise((resolve) => finishers.push(resolve));
+  });
+  const launcher = new LambdaLauncher(new Aws(http));
+  let exited = false;
+  const launch = await launcher.launch({
+    worker: "w",
+    pool: "p",
+    launcher: LAMBDA,
+    env: { COFLUX_SESSION: "s" },
+    args: ["test"],
+    onExit: () => (exited = true),
+  });
+  assert.ok(launch.ok);
+  assert.equal(launch.expiresAt! - launch.launchedAt!, 120_000);
+  const invoke = requests.find((r) => r.url.includes("/invocations"))!;
+  assert.equal(invoke.headers!["x-amz-invocation-type"], "RequestResponse");
+  assert.equal(invoke.timeoutMs, 150_000, "held past the function's timeout");
+  assert.deepEqual(await launcher.poll(launch.data), { status: "running" });
+
+  // A second launch reuses the configuration.
+  await launcher.launch({ worker: "w2", pool: "p", launcher: LAMBDA, env: {}, args: [] });
+  assert.equal(requests.filter((r) => r.url.includes("/configuration")).length, 1);
+
+  finishers[0]!({
+    status: 200,
+    headers: {
+      "x-amz-function-error": "Unhandled",
+      "x-amz-log-result": Buffer.from("starting\nworker exited with code 1\n").toString("base64"),
+    },
+    body: JSON.stringify({ errorType: "RuntimeError", errorMessage: "worker exited with code 1" }),
+  });
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(exited, true, "the host is told without waiting for a poll");
+  assert.deepEqual(await launcher.poll(launch.data), {
+    status: "exited",
+    error: "function_error",
+    logs: "starting\nworker exited with code 1",
+  });
+  // A host that has restarted has no request to ask, and goes by the deadline.
+  const fresh = new LambdaLauncher(new Aws(http));
+  assert.deepEqual(await fresh.poll(launch.data), { status: "running" });
+  const expired = { ...(launch.data as object), expiresAt: Date.now() - 61_000 };
+  assert.deepEqual(await fresh.poll(expired), { status: "exited", error: null, logs: null });
+});
+
+test("a Lambda invocation turned down at once fails the launch, with throttling told apart", async () => {
+  const { http } = stub(async (request) => {
+    if (request.url.includes("/configuration")) return { status: 200, body: '{"Timeout": 60}' };
+    return {
+      status: 429,
+      headers: { "x-amzn-errortype": "TooManyRequestsException" },
+      body: '{"message": "Rate exceeded"}',
+    };
+  });
+  const result = await new LambdaLauncher(new Aws(http)).launch({
+    worker: "w",
+    pool: "p",
+    launcher: { ...LAMBDA, function: "arn:aws:lambda:eu-west-2:123456789012:function:fn" },
+    env: {},
+    args: [],
+  });
+  assert.deepEqual(result, { ok: false, error: "launch_throttled", detail: "Rate exceeded" });
+});
+
+test("a Lambda request that never reached Lambda is a failed launch, not a running worker", async () => {
+  const { http } = stub(async (request) => {
+    if (request.url.includes("/configuration")) return { status: 200, body: '{"Timeout": 60}' };
+    throw new HttpError("connect ECONNREFUSED", true);
+  });
+  const result = await new LambdaLauncher(new Aws(http)).launch({
+    worker: "w",
+    pool: "p",
+    launcher: LAMBDA,
+    env: {},
+    args: [],
+  });
+  assert.deepEqual(result, {
+    ok: false,
+    error: "launch_request_failed",
+    detail: "connect ECONNREFUSED",
+  });
+});
+
+test("a role named by a pool is assumed through STS, once until it nears expiry", async () => {
+  const expiration = new Date(Date.now() + 3_600_000).toISOString();
+  const { http, requests } = stub(async (request) => {
+    if (request.url.startsWith("https://sts.")) {
+      return {
+        status: 200,
+        body:
+          `<AssumeRoleResponse><AssumeRoleResult><Credentials><AccessKeyId>ASIAROLE</AccessKeyId>` +
+          `<SecretAccessKey>s</SecretAccessKey><SessionToken>t&amp;k</SessionToken>` +
+          `<Expiration>${expiration}</Expiration></Credentials></AssumeRoleResult></AssumeRoleResponse>`,
+      };
+    }
+    return { status: 200, body: '{"tasks": [{"lastStatus": "RUNNING"}]}' };
+  });
+  const ecs = new EcsLauncher(new Aws(http));
+  const launcher = {
+    type: "ecs",
+    region: "us-east-1",
+    cluster: "c",
+    taskDefinition: "t",
+    credentials: CREDENTIALS,
+    roleArn: "arn:aws:iam::123456789012:role/launcher",
+    roleExternalId: "ext",
+  };
+  const data = { taskArn: "arn", cluster: "c", containerName: "worker" };
+  assert.deepEqual(await ecs.poll(data, launcher), { status: "running" });
+  assert.deepEqual(await ecs.poll(data, launcher), { status: "running" });
+  const sts = requests.filter((r) => r.url.startsWith("https://sts."));
+  assert.equal(sts.length, 1);
+  assert.match(sts[0]!.body!, /Action=AssumeRole&.*ExternalId=ext/);
+  const call = requests.find((r) => r.url.startsWith("https://ecs."))!;
+  assert.match(call.headers!["authorization"]!, /^AWS4-HMAC-SHA256 Credential=ASIAROLE\//);
+  assert.equal(call.headers!["x-amz-security-token"], "t&k");
+  // The same key ID with another secret doesn't get the cached credentials.
+  await ecs.poll(data, { ...launcher, credentials: { ...CREDENTIALS, secretAccessKey: "other" } });
+  assert.equal(requests.filter((r) => r.url.startsWith("https://sts.")).length, 2);
+});
+
+test("a Kubernetes job is created from the pool, and read back for how its pod ended", async () => {
+  const { http, requests } = stub(async (request) => {
+    if (request.method === "POST") return { status: 201, body: '{"metadata": {"name": "coflux-p-abc"}}' };
+    if (request.url.includes("/jobs/")) {
+      return {
+        status: 200,
+        body: JSON.stringify({ status: { conditions: [{ type: "Failed", status: "True" }] } }),
+      };
+    }
+    if (request.url.includes("/log")) return { status: 200, body: "out of memory\n" };
+    return {
+      status: 200,
+      body: JSON.stringify({
+        items: [
+          {
+            metadata: { name: "pod-1" },
+            status: {
+              containerStatuses: [{ state: { terminated: { reason: "OOMKilled", exitCode: 137 } } }],
+            },
+          },
+        ],
+      }),
+    };
+  });
+  const k8s = new KubernetesLauncher(http);
+  const launcher = {
+    type: "kubernetes",
+    image: "worker:1",
+    namespace: "work",
+    apiServer: "https://k8s.example.com/",
+    token: "bearer",
+    insecure: true,
+    resources: { cpu: "1", gpu: 1, limits: { memory: "1Gi" } },
+    labels: { team: "a" },
+  };
+  const launch = await k8s.launch({ worker: "w", pool: "p", launcher, env: { A: "1" }, args: ["--all-modules"] });
+  assert.deepEqual(launch, { ok: true, data: { jobName: "coflux-p-abc", namespace: "work" } });
+  const [create] = requests;
+  assert.equal(create!.url, "https://k8s.example.com/apis/batch/v1/namespaces/work/jobs");
+  assert.equal(create!.headers!["authorization"], "Bearer bearer");
+  assert.deepEqual(create!.tls, { insecure: true });
+  const job = JSON.parse(create!.body!);
+  assert.match(job.metadata.name, /^coflux-p-[0-9a-v]{8}$/);
+  assert.equal(job.metadata.labels.team, "a");
+  const container = job.spec.template.spec.containers[0];
+  assert.deepEqual(container.args, ["--all-modules"]);
+  assert.deepEqual(container.env, [{ name: "A", value: "1" }]);
+  assert.deepEqual(container.resources, {
+    requests: { cpu: "1", "nvidia.com/gpu": 1 },
+    limits: { "nvidia.com/gpu": 1, memory: "1Gi" },
+  });
+  assert.deepEqual(await k8s.poll(launch.ok ? launch.data : null, launcher), {
+    status: "exited",
+    error: "oom_killed",
+    logs: "out of memory\n",
+  });
+});
+
+test("a cluster that needs trust `fetch` can't give fails to launch, without a request", async () => {
+  const k8s = new KubernetesLauncher(fetchClient);
+  const pool = { type: "kubernetes", image: "worker:1", apiServer: "https://127.0.0.1:1" };
+  for (const trust of [{ insecure: true }, { caCert: "-----BEGIN CERTIFICATE-----" }]) {
+    const launcher = { ...pool, ...trust };
+    const launch = await k8s.launch({ worker: "w", pool: "p", launcher, env: {}, args: [] });
+    assert.deepEqual(launch, {
+      ok: false,
+      error: "launch_tls_unsupported",
+      detail: "caCert and insecure aren't supported by this engine",
+    });
+    const data = { jobName: "coflux-p-abc", namespace: "default" };
+    assert.deepEqual(await k8s.poll(data, launcher), { status: "failed", reason: "tls_unsupported" });
+    assert.deepEqual(await k8s.stop(data, launcher), { ok: false, error: "tls_unsupported" });
+  }
+});
+
+test("a pool that names no API server fails to launch on a host that knows of no cluster", async () => {
+  const k8s = new KubernetesLauncher(fetchClient);
+  const launcher = { type: "kubernetes", image: "worker:1" };
+  assert.deepEqual(await k8s.launch({ worker: "w", pool: "p", launcher, env: {}, args: [] }), {
+    ok: false,
+    error: "launch_cluster_missing",
+    detail: "the pool names no apiServer, and the engine knows of no cluster",
+  });
+});
+
+// A stand-in for `coflux`: `worker` runs whatever the script says.
+function fakeCli(script: string): string {
+  const dir = mkdtempSync(join(tmpdir(), "coflux-process-"));
+  const path = join(dir, "coflux");
+  writeFileSync(path, `#!/bin/sh\nshift\n${script}\n`);
+  chmodSync(path, 0o755);
+  return path;
+}
+
+const until = async (condition: () => Promise<boolean>) => {
+  for (let i = 0; i < 100 && !(await condition()); i++) {
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+};
+
+test("a process that fails is reported with its exit code and output", async () => {
+  const launcher = new ProcessLauncher(
+    fakeCli('sleep 0.5; echo "no adapter: $COFLUX_SESSION $1" >&2; exit 3'),
+    mkdtempSync(join(tmpdir(), "coflux-logs-")),
+  );
+  let exited = false;
+  const config = { type: "process", directory: tmpdir() };
+  const launch = await launcher.launch({
+    worker: "w",
+    pool: "p",
+    launcher: config,
+    env: { COFLUX_SESSION: "abc" },
+    args: ["test"],
+    onExit: () => (exited = true),
+  });
+  assert.ok(launch.ok);
+  await until(async () => exited);
+  assert.deepEqual(await launcher.poll(launch.data), {
+    status: "exited",
+    error: "exit_code:3",
+    logs: "no adapter: abc test\n",
+  });
+});
+
+test("a process from before a restart is told apart from one that took its pid, and can be stopped", async () => {
+  const before = new ProcessLauncher(fakeCli("exec sleep 30"), mkdtempSync(join(tmpdir(), "coflux-logs-")));
+  const config = { type: "process", directory: tmpdir() };
+  const launch = await before.launch({ worker: "w", pool: "p", launcher: config, env: {}, args: [] });
+  assert.ok(launch.ok);
+  const data = launch.data as { osPid: number; started: string | null };
+  assert.ok(data.started, "ps gives a start time here");
+
+  const after = new ProcessLauncher("coflux", tmpdir());
+  assert.deepEqual(await after.poll(data), { status: "running" });
+  assert.deepEqual(await after.poll({ ...data, started: "Thu Jan  1 00:00:00 1970" }), {
+    status: "exited",
+    error: "process_lost",
+    logs: null,
+  });
+  assert.deepEqual(await after.stop(data), { ok: true });
+  let polled: unknown;
+  await until(async () => ((polled = await after.poll(data)) as { status: string }).status !== "running");
+  assert.deepEqual(polled, { status: "exited", error: null, logs: null }, "stopped, not lost");
+});
+
+test("a Docker worker is a container made and started on the socket, and read back when it's gone", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "coflux-docker-"));
+  const socketPath = join(dir, "docker.sock");
+  const requests: { method: string; url: string; body: string }[] = [];
+  let startStatus = 204;
+  // Frames of a multiplexed log: stream, padding, size, then the bytes.
+  const frame = (text: string) => {
+    const payload = Buffer.from(text);
+    const header = Buffer.alloc(8);
+    header[0] = 2;
+    header.writeUInt32BE(payload.length, 4);
+    return Buffer.concat([header, payload]);
+  };
+  const server = createServer((request, response) => {
+    let body = "";
+    request.on("data", (chunk) => (body += chunk));
+    request.on("end", () => {
+      requests.push({ method: request.method!, url: request.url!, body });
+      const url = request.url!;
+      if (url.endsWith("/containers/create")) response.writeHead(201).end('{"Id": "c1"}');
+      else if (url.endsWith("/start")) response.writeHead(startStatus).end();
+      else if (url.endsWith("/json")) {
+        response.writeHead(200).end(JSON.stringify({ State: { Running: false, OOMKilled: false, ExitCode: 2 } }));
+      } else if (url.includes("/logs")) {
+        response.writeHead(200).end(Buffer.concat([frame("starting\n"), frame("bad adapter\n")]));
+      } else response.writeHead(404).end();
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(socketPath, resolve));
+  try {
+    const docker = new DockerLauncher();
+    const launcher = { type: "docker", image: "worker:1", dockerHost: `unix://${socketPath}` };
+    const launch = await docker.launch({ worker: "w", pool: "p", launcher, env: { A: "1" }, args: ["test"] });
+    assert.deepEqual(launch, { ok: true, data: { container: "c1", dockerHost: `unix://${socketPath}` } });
+    assert.deepEqual(JSON.parse(requests[0]!.body), {
+      Image: "worker:1",
+      HostConfig: { NetworkMode: "host" },
+      Cmd: ["test"],
+      Env: ["A=1"],
+    });
+    assert.equal(requests[1]!.url, "/v1.47/containers/c1/start");
+    assert.deepEqual(await docker.poll(launch.ok ? launch.data : null), {
+      status: "exited",
+      error: "exit_code:2",
+      logs: "starting\nbad adapter\n",
+    });
+    // Removed once it's gone, after its logs are read.
+    const calls = requests.map((r) => `${r.method} ${r.url.replace(/[?].*/, "")}`);
+    assert.deepEqual(calls.slice(2), [
+      "GET /v1.47/containers/c1/json",
+      "GET /v1.47/containers/c1/logs",
+      "DELETE /v1.47/containers/c1",
+    ]);
+
+    // One that won't start is removed, rather than left behind.
+    requests.length = 0;
+    startStatus = 500;
+    const failed = await docker.launch({ worker: "w", pool: "p", launcher, env: {}, args: [] });
+    assert.equal(failed.ok, false);
+    assert.deepEqual(requests.map((r) => r.method).slice(-1), ["DELETE"]);
+  } finally {
+    server.close();
+  }
+});
+
+test("output cut inside a character is kept, from the next whole one", () => {
+  // "é" is two bytes, so a cut at every other offset lands inside one.
+  const text = `first\n${"é".repeat(10)}`;
+  for (let max = 5; max < 20; max++) {
+    const tail = truncateBytes(text, max);
+    assert.ok(tail !== null, `cut at ${max}`);
+    assert.ok(new TextEncoder().encode(tail).length <= max);
+    assert.ok(text.endsWith(tail));
+  }
+});

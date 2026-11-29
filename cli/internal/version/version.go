@@ -35,16 +35,16 @@ func APIVersion() string {
 	return strconv.Itoa(major)
 }
 
-// VersionMismatchError is returned when the server rejects a request
+// VersionMismatchError is returned when the engine rejects a request
 // due to an API version mismatch.
 type VersionMismatchError struct {
-	ServerVersion string
+	EngineVersion string
 	ClientVersion string
 }
 
 func (e *VersionMismatchError) Error() string {
 	return fmt.Sprintf(
-		"version mismatch: this CLI expects API version %s, but the server is version %s — upgrade the server or use a compatible CLI version",
-		e.ClientVersion, e.ServerVersion,
+		"version mismatch: this CLI expects API version %s, but the engine is version %s — upgrade the engine or use a compatible CLI version",
+		e.ClientVersion, e.EngineVersion,
 	)
 }

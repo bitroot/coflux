@@ -20,7 +20,7 @@
 - **Plain Python**: workflows are regular Python functions with decorators - no DSLs, no YAML, no static DAGs.
 - **Low latency**: millisecond task startup using warm executor processes.
 - **Real-time observability**: watch workflows execute live using the CLI, or in [Coflux Studio](https://studio.coflux.com), with graph visualisation, logs, metrics, and results.
-- **Self-hosted**: you run the server; your data stays in your infrastructure.
+- **Self-hosted**: you run the engine; your data stays in your infrastructure.
 - **Workspace inheritance**: branch production into development workspaces and re-run individual steps with real data.
 
 ## Quick example
@@ -184,15 +184,15 @@ curl -fsSL https://coflux.com/install.sh | sh
 
 Or download a binary from the [releases page](https://github.com/bitroot/coflux/releases).
 
-### 2. Start the server
+### 2. Start the engine
 
-Use the CLI to start the server:
+Use the CLI to start the engine:
 
 ```bash
-coflux server --no-auth
+coflux engine --no-auth
 ```
 
-Or [run it with Docker](https://docs.coflux.com/getting_started/server).
+Or [run it with Docker](https://docs.coflux.com/getting_started/engine).
 
 ### 3. Create a workflow
 
@@ -232,4 +232,4 @@ coflux submit myapp/hello '"world"'
 
 ### 6. Open Studio
 
-Visit [studio.coflux.com](https://studio.coflux.com) and create a project with your server address (`localhost:7777`) - a Studio account isn't required. Submit workflows runs and watch them execute in real time.
+Visit [studio.coflux.com](https://studio.coflux.com) and create a project with your engine address (`localhost:7777`) - a Studio account isn't required. Submit workflows runs and watch them execute in real time.

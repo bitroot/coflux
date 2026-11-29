@@ -15,11 +15,16 @@ import (
 type HTTPStore struct {
 	baseURL       string
 	token         string
-	project       string
 	client        *http.Client
 	batchSize     int
 	flushInterval time.Duration
 	logger        *slog.Logger
+
+	// Held for the whole of a flush, so that one waits for another already
+	// sending: otherwise Close or Flush could find the buffer empty and return
+	// while a timer's flush was still sending what it took, and a worker
+	// exiting then would lose it.
+	sending sync.Mutex
 
 	mu      sync.Mutex
 	buffer  []Entry
@@ -30,14 +35,13 @@ type HTTPStore struct {
 }
 
 // NewHTTPStore creates a new HTTP metric store
-func NewHTTPStore(baseURL string, token string, project string, batchSize int, flushInterval time.Duration, logger *slog.Logger) *HTTPStore {
+func NewHTTPStore(baseURL string, token string, batchSize int, flushInterval time.Duration, logger *slog.Logger) *HTTPStore {
 	if logger == nil {
 		logger = slog.Default()
 	}
 	s := &HTTPStore{
 		baseURL:       baseURL,
 		token:         token,
-		project:       project,
 		client:        &http.Client{Timeout: 30 * time.Second},
 		batchSize:     batchSize,
 		flushInterval: flushInterval,
@@ -96,6 +100,9 @@ func (s *HTTPStore) flushLoop() {
 }
 
 func (s *HTTPStore) doFlush() {
+	s.sending.Lock()
+	defer s.sending.Unlock()
+
 	s.mu.Lock()
 	if len(s.buffer) == 0 {
 		s.mu.Unlock()
@@ -149,9 +156,6 @@ func (s *HTTPStore) send(entries []Entry) error {
 	req.Header.Set("Content-Type", "application/json")
 	if s.token != "" {
 		req.Header.Set("Authorization", "Bearer "+s.token)
-	}
-	if s.project != "" {
-		req.Header.Set("X-Project", s.project)
 	}
 
 	resp, err := s.client.Do(req)

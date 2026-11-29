@@ -41,7 +41,7 @@ var manifestsDiscoverCmd = &cobra.Command{
 	Long: `Discover @task and @workflow decorated functions from the specified modules.
 
 This runs the adapter's discovery process and displays the results without
-registering anything with the server. A package is scanned recursively. If
+registering anything with the engine. A package is scanned recursively. If
 no modules are specified, uses 'worker.modules' from coflux.toml, or, when
 that isn't set either, every module in the working directory.
 
@@ -56,11 +56,11 @@ Examples:
 
 var manifestsRegisterCmd = &cobra.Command{
 	Use:   "register [modules...]",
-	Short: "Register modules with the server",
-	Long: `Register workflow manifests from the specified modules with the server.
+	Short: "Register modules with the engine",
+	Long: `Register workflow manifests from the specified modules with the engine.
 
 This discovers @task and @workflow decorated functions and registers
-their definitions with the Coflux server. A package is scanned
+their definitions with the Coflux engine. A package is scanned
 recursively. If no modules are specified, uses 'worker.modules' from
 coflux.toml, or, when that isn't set either, every module in the working
 directory.
@@ -190,7 +190,7 @@ func runManifestsDiscover(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
-	// Filter to workflows only (matching what register sends to the server)
+	// Filter to workflows only (matching what register sends to the engine)
 	var workflows []adapter.TargetDefinition
 	for _, t := range manifest.Targets {
 		if t.Type == "workflow" {
@@ -300,7 +300,7 @@ func runManifestsInspect(cmd *cobra.Command, args []string) error {
 	}
 
 	if manifestsInspectWatch {
-		return watchTopics(cmd.Context(), getHost(), isSecure(), token, getProject(),
+		return watchTopics(cmd.Context(), getHost(), isSecure(), token,
 			[]string{"workspaces/" + workspaceID + "/manifests"},
 			func(data []map[string]any) []string {
 				if data[0] == nil {
@@ -451,7 +451,7 @@ func buildManifests(manifest *adapter.DiscoveryManifest) map[string]map[string]a
 			concurrency = concurrencyMap
 		}
 
-		// Delay is already in milliseconds from the adapter (0 if not set - server requires integer, not nil)
+		// Delay is already in milliseconds from the adapter (0 if not set - the engine requires an integer, not nil)
 		delay := 0
 		if t.DelayMs != nil {
 			delay = int(*t.DelayMs)

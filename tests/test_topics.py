@@ -234,15 +234,34 @@ def test_workspaces_topic(worker):
         assert topic()[ws] == {"name": "default", "baseId": None, "state": "active"}
 
         cli.workspaces_create("child", base="default", host=ctx.host)
-        child = wait_for(
-            lambda: next((v for v in topic().values() if v["name"] == "child"), None)
+        child_id = wait_for(
+            lambda: next((k for k, v in topic().items() if v["name"] == "child"), None)
         )
-        assert child == {"name": "child", "baseId": ws, "state": "active"}
+        assert topic()[child_id] == {"name": "child", "baseId": ws, "state": "active"}
 
         ctx.pause()
         wait_for(lambda: True if topic()[ws]["state"] == "paused" else None)
         ctx.resume()
         wait_for(lambda: True if topic()[ws]["state"] == "active" else None)
+
+        # An archived workspace stays listed, under the name it had, and the
+        # name can be taken again by a new one.
+        cli.workspaces_archive(host=ctx.host, workspace="child")
+        wait_for(lambda: True if topic()[child_id]["state"] == "archived" else None)
+        assert topic()[child_id] == {"name": "child", "baseId": ws, "state": "archived"}
+        cli.workspaces_create("child", base="default", host=ctx.host)
+        recreated = wait_for(
+            lambda: next(
+                (
+                    k
+                    for k, v in topic().items()
+                    if v["name"] == "child" and k != child_id
+                ),
+                None,
+            )
+        )
+        assert topic()[recreated]["state"] == "active"
+        assert workspace_id(ctx.host, "child") == recreated
 
 
 def test_sessions_topic(worker):
@@ -263,6 +282,8 @@ def test_sessions_topic(worker):
             "accepts": {},
             "workerState": None,
             "executions": 0,
+            # Nobody in particular, with authentication off.
+            "createdBy": None,
         }
 
         run_id = ctx.submit("test", "main")["runId"]
@@ -306,7 +327,7 @@ def test_manifests_topic(worker):
         wait_for(lambda: True if topic() == {} else None)
 
 
-def test_pools_topics(worker, tmp_path):
+def test_pools_topics(worker, tmp_path, pool_launcher):
     with worker([workflow("test", "main")]) as ctx:
         ws = workspace_id(ctx.host, ctx.workspace)
 
@@ -316,15 +337,30 @@ def test_pools_topics(worker, tmp_path):
         def pool():
             return get_topic(ctx.host, "workspaces", ws, "pools", "p1")
 
+        # Nothing is launched, so any launcher the engine has will do.
+        launcher = {
+            "process": {"type": "process", "directory": str(tmp_path)},
+            "ecs": {
+                "type": "ecs",
+                "cluster": "test-cluster",
+                "taskDefinition": "worker-task",
+                "region": "us-east-1",
+            },
+        }[pool_launcher]
+
         assert pools() == {}
         cli.pools_create(
-            "p1", "process", modules=["test"], process_dir=str(tmp_path), host=ctx.host
+            "p1",
+            launcher["type"],
+            modules=["test"],
+            sets=[f"{k}={v}" for k, v in launcher.items() if k != "type"],
+            host=ctx.host,
         )
         expected = {
             "modules": ["test"],
             "provides": {},
             "accepts": {},
-            "launcher": {"type": "process", "directory": str(tmp_path)},
+            "launcher": launcher,
             "state": "active",
         }
         assert wait_for(lambda: pools().get("p1")) == expected

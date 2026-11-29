@@ -25,7 +25,7 @@ var logsCmd = &cobra.Command{
 	Long: `Fetch and display log entries for a run.
 
 Optionally filter to a single execution by providing [step-id:attempt].
-Supports a --follow flag for real-time SSE streaming.
+Supports a --follow flag for real-time streaming.
 
 Examples:
   coflux logs abc123
@@ -224,7 +224,7 @@ func runLogs(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
-	lc := logclient.NewClient(baseURL, token, getProject())
+	lc := logclient.NewClient(baseURL, token)
 
 	if logsFollow {
 		return runLogsFollow(cmd, lc, params, labelMap)
@@ -237,6 +237,7 @@ func runLogsQuery(cmd *cobra.Command, lc *logclient.Client, params url.Values, l
 	if err != nil {
 		return fmt.Errorf("failed to fetch logs: %w", err)
 	}
+	byTimestamp(result.Logs)
 
 	if isOutput("json") {
 		return outputJSON(result)
@@ -254,6 +255,7 @@ func runLogsFollow(cmd *cobra.Command, lc *logclient.Client, params url.Values, 
 	color := term.IsTerminal(int(os.Stdout.Fd()))
 	state := logState{}
 	return lc.Stream(cmd.Context(), params, func(entries []logclient.LogEntry) error {
+		byTimestamp(entries)
 		if isOutput("json") {
 			for _, entry := range entries {
 				data, err := json.Marshal(entry)
@@ -268,6 +270,14 @@ func runLogsFollow(cmd *cobra.Command, lc *logclient.Client, params url.Values, 
 			state = printLogEntry(entry, labelMap, color, state)
 		}
 		return nil
+	})
+}
+
+// byTimestamp orders entries by time. An engine may return them in another
+// order, such as the order they arrived in.
+func byTimestamp(entries []logclient.LogEntry) {
+	sort.SliceStable(entries, func(i, j int) bool {
+		return entries[i].Timestamp < entries[j].Timestamp
 	})
 }
 

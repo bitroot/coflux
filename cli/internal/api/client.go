@@ -16,7 +16,7 @@ import (
 	"github.com/bitroot/coflux/cli/internal/version"
 )
 
-// reasonText renders the server's validation vocabulary. Anything not
+// reasonText renders the engine's validation vocabulary. Anything not
 // listed is printed as-is, so a new reason degrades to its own name
 // rather than disappearing.
 var reasonText = map[string]string{
@@ -32,7 +32,7 @@ var reasonText = map[string]string{
 	"reserved":      "uses a reserved name",
 }
 
-// flattenDetails turns the server's nested `details` into one line per
+// flattenDetails turns the engine's nested `details` into one line per
 // field: {"pools": {"mypool": {"launcher": {"region": "required"}}}}
 // becomes "pools.mypool.launcher.region: required".
 func flattenDetails(prefix string, details map[string]any) []string {
@@ -58,7 +58,7 @@ func flattenDetails(prefix string, details map[string]any) []string {
 	return lines
 }
 
-// apiError renders an error response. The server names the field it
+// apiError renders an error response. The engine names the field it
 // rejected and why, so print that rather than the raw JSON: a bad region
 // in a pool's launcher reads as
 //
@@ -89,16 +89,43 @@ func apiError(statusCode int, body []byte) error {
 	return fmt.Errorf("%s\n  %s", headline, strings.Join(lines, "\n  "))
 }
 
-// Client provides HTTP API access to the Coflux server
+// errorFor renders an error response, as apiError does. A request refused
+// for want of a token that was never sent says so as well: "unauthorized"
+// alone doesn't say that nothing was set up to give one.
+func (c *Client) errorFor(statusCode int, body []byte) error {
+	err := apiError(statusCode, body)
+	if statusCode == http.StatusUnauthorized && c.token == "" {
+		return fmt.Errorf("%w\n  no token was sent: set a team to authenticate through Studio (--team, COFLUX_TEAM, or team in coflux.toml), or give a token (--token)", err)
+	}
+	return err
+}
+
+// Client provides HTTP API access to the Coflux engine
 type Client struct {
 	baseURL string
 	token   string
-	project string
 	client  *http.Client
 }
 
+// WantsToken reports whether the engine refuses a request that comes without
+// a token: one with authentication off doesn't, and one that can't be reached
+// isn't known to.
+func (c *Client) WantsToken(ctx context.Context) bool {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.baseURL+"/api/discover", nil)
+	if err != nil {
+		return false
+	}
+	c.setCommonHeaders(req)
+	resp, err := c.client.Do(req)
+	if err != nil {
+		return false
+	}
+	_ = resp.Body.Close()
+	return resp.StatusCode == http.StatusUnauthorized
+}
+
 // NewClient creates a new API client
-func NewClient(host string, secure bool, token string, project string) *Client {
+func NewClient(host string, secure bool, token string) *Client {
 	scheme := "http"
 	if secure {
 		scheme = "https"
@@ -106,7 +133,6 @@ func NewClient(host string, secure bool, token string, project string) *Client {
 	return &Client{
 		baseURL: fmt.Sprintf("%s://%s", scheme, host),
 		token:   token,
-		project: project,
 		client:  &http.Client{},
 	}
 }
@@ -197,12 +223,16 @@ func (c *Client) GetAssetByID(ctx context.Context, assetID string) (map[string]a
 
 // Workspaces API
 
-// GetWorkspaces lists all workspaces
+// GetWorkspaces lists the workspaces that haven't been archived. The topic
+// includes archived ones too, which can share a name with a live one.
 func (c *Client) GetWorkspaces(ctx context.Context) (map[string]map[string]any, error) {
 	var result map[string]map[string]any
 	if err := c.get(ctx, "/topics/workspaces", nil, &result); err != nil {
 		return nil, err
 	}
+	maps.DeleteFunc(result, func(_ string, ws map[string]any) bool {
+		return ws["state"] == "archived"
+	})
 	return result, nil
 }
 
@@ -384,7 +414,7 @@ func (c *Client) UpdatePools(ctx context.Context, workspaceID string, pools map[
 		if err := checkVersionMismatch(resp.StatusCode, respBody); err != nil {
 			return err
 		}
-		return apiError(resp.StatusCode, respBody)
+		return c.errorFor(resp.StatusCode, respBody)
 	}
 
 	return nil
@@ -444,7 +474,7 @@ func (c *Client) RevokeToken(ctx context.Context, externalID string) error {
 
 // Secrets API
 
-// SetSecretResult is what the server says about the secrets it has set -
+// SetSecretResult is what the engine says about the secrets it has set -
 // one entry per workspace pattern the value was stored for.
 type SetSecretResult struct {
 	Name    string `json:"name"`
@@ -637,9 +667,6 @@ func (c *Client) setCommonHeaders(req *http.Request) {
 	if c.token != "" {
 		req.Header.Set("Authorization", "Bearer "+c.token)
 	}
-	if c.project != "" {
-		req.Header.Set("X-Project", c.project)
-	}
 }
 
 func (c *Client) get(ctx context.Context, path string, params url.Values, result any) error {
@@ -670,7 +697,7 @@ func (c *Client) get(ctx context.Context, path string, params url.Values, result
 		if err := checkVersionMismatch(resp.StatusCode, respBody); err != nil {
 			return err
 		}
-		return apiError(resp.StatusCode, respBody)
+		return c.errorFor(resp.StatusCode, respBody)
 	}
 
 	if result != nil && len(respBody) > 0 {
@@ -711,7 +738,7 @@ func (c *Client) post(ctx context.Context, path string, body any, result any) (h
 		if err := checkVersionMismatch(resp.StatusCode, respBody); err != nil {
 			return nil, err
 		}
-		return nil, apiError(resp.StatusCode, respBody)
+		return nil, c.errorFor(resp.StatusCode, respBody)
 	}
 
 	if result != nil && len(respBody) > 0 {
@@ -732,13 +759,18 @@ func checkVersionMismatch(statusCode int, body []byte) error {
 	var errResp struct {
 		Error   string `json:"error"`
 		Details struct {
-			Server   string `json:"server"`
+			Engine   string `json:"engine"`
+			Server   string `json:"server"` // Older engines' name for engine
 			Expected string `json:"expected"`
 		} `json:"details"`
 	}
 	if json.Unmarshal(body, &errResp) == nil && errResp.Error == "version_mismatch" {
+		engineVersion := errResp.Details.Engine
+		if engineVersion == "" {
+			engineVersion = errResp.Details.Server
+		}
 		return &version.VersionMismatchError{
-			ServerVersion: errResp.Details.Server,
+			EngineVersion: engineVersion,
 			ClientVersion: version.APIVersion(),
 		}
 	}

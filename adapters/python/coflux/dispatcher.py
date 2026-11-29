@@ -69,7 +69,7 @@ class Dispatcher:
         self._thread.start()
 
     def wait_closed(self) -> None:
-        """Block until stdin closes (server disconnected / aborted us)."""
+        """Block until stdin closes (engine disconnected / aborted us)."""
         self._closed.wait()
 
     def register_notification(

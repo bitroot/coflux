@@ -21,25 +21,25 @@ first time), then creates or updates the pool and registers
 
 ```bash
 # From this directory, with AWS credentials for the account in your
-# environment, and coflux configured for the server and workspace
+# environment, and coflux configured for the engine and workspace
 ../../scripts/deploy-pool.py
 ../../scripts/deploy-pool.py --dry-run   # show what it would do
 ```
 
 `--set` overrides launcher fields for this deploy, as `coflux pools
-update --set` does - for a server host that changes between sessions,
+update --set` does - for an engine host that changes between sessions,
 say. The pool is imported as the file (plus any `--set`) describes it, so
 an override left off a later deploy is removed from the pool. Run it
 again whenever the code changes.
 
-The server needs `lambda:InvokeFunction` and
+The engine needs `lambda:InvokeFunction` and
 `lambda:GetFunctionConfiguration` on the function. The worker connects
-out to the server, so the server has to be reachable from the function.
+out to the engine, so the engine has to be reachable from the function.
 
-## Trying it against a local server
+## Trying it against a local engine
 
-The function has to reach the server, so expose it with a tunnel. A dev
-server restricted to one project (`COFLUX_PROJECT`) answers on any host,
+The function has to reach the engine, so expose it with a tunnel. A dev
+engine restricted to one project (`COFLUX_PROJECT`) answers on any host,
 so a quick Cloudflare tunnel will do:
 
 ```bash
@@ -47,7 +47,7 @@ cloudflared tunnel --url http://localhost:7777
 # ... prints https://<something>.trycloudflare.com
 ```
 
-The server calls Lambda with its own credentials. It doesn't read AWS
+The engine calls Lambda with its own credentials. It doesn't read AWS
 profiles, so export the profile's credentials into a secret (these are
 temporary - repeat this when they expire):
 
@@ -59,7 +59,7 @@ Then deploy, pointing the workers at the tunnel:
 
 ```bash
 ../../scripts/deploy-pool.py \
-  --set serverHost=<something>.trycloudflare.com --set serverSecure=true \
+  --set engineHost=<something>.trycloudflare.com --set engineSecure=true \
   --set credentialsSecret=aws-sandbox
 
 coflux submit lambda_demo/fan_out 10

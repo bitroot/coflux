@@ -1,19 +1,21 @@
-"""Tests for pool management and the process launcher.
+"""Tests for pool management and the launchers.
 
-A pool with a process launcher causes the server to automatically start
-worker processes when executions are submitted for matching modules.
+A pool with a launcher causes the engine to automatically start workers
+when executions are submitted for matching modules. Tests that aren't about
+one launcher use whichever the engine has (see ``pool_launcher``).
 """
 
 import json
 import os
 import subprocess
 import time
+from contextlib import contextmanager
 
 import pytest
 from support import cli
 from support.ecs import FakeEcs
 from support.executor import Executor
-from support.helpers import ADAPTER_SCRIPT, poll_result
+from support.helpers import ADAPTER_SCRIPT, api_post, poll_result, workspace_id
 from support.lambda_fake import FakeLambda
 from support.manifest import manifest, task, workflow
 from support.protocol import json_args
@@ -24,15 +26,27 @@ _EXEC_TIMEOUT = 15  # next_execute: execution dispatch after worker is ready
 _RESULT_TIMEOUT = 15  # poll_result: result propagation
 
 
+@contextmanager
+def _fake_ecs(worker_dir):
+    """A running stand-in for the ECS API (see support.ecs)."""
+    cli_path = os.path.abspath(os.environ.get("COFLUX_BIN", "coflux"))
+    fake = FakeEcs(cli_path, cwd=str(worker_dir))
+    fake.start()
+    try:
+        yield fake
+    finally:
+        fake.close()
+
+
 @pytest.fixture
-def pool_env(server, project_id, tmp_path):
+def pool_env(engine, project_id, tmp_path, pool_launcher):
     """Provide helpers for pool-based tests.
 
     Sets up an Executor and manifest file, and yields a context dict
     with everything needed to configure a pool and interact with
     launched workers.
     """
-    host = f"{project_id}.localhost:{server.port}"
+    host = f"{project_id}.localhost:{engine.port}"
     worker_dir = tmp_path / "pool-worker"
     worker_dir.mkdir()
     socket_path = str(worker_dir / "executor.sock")
@@ -41,14 +55,21 @@ def pool_env(server, project_id, tmp_path):
     executor = Executor(socket_path)
     executor.start()
 
+    env = {
+        "host": host,
+        "worker_dir": worker_dir,
+        "socket_path": socket_path,
+        "manifest_path": manifest_path,
+        "executor": executor,
+        "launcher": pool_launcher,
+        "ecs": None,
+    }
     try:
-        yield {
-            "host": host,
-            "worker_dir": worker_dir,
-            "socket_path": socket_path,
-            "manifest_path": manifest_path,
-            "executor": executor,
-        }
+        if pool_launcher == "ecs":
+            with _fake_ecs(worker_dir) as fake:
+                yield {**env, "ecs": fake}
+        else:
+            yield env
     finally:
         executor.close()
 
@@ -65,13 +86,74 @@ def _adapter(pool_env):
     ]
 
 
+def _ecs_fields(fake):
+    """The ``--set`` fields of a pool that the stand-in for ECS launches for."""
+    return [
+        f"cluster={fake.cluster}",
+        "taskDefinition=worker-task",
+        "region=us-east-1",
+        f"endpoint={fake.endpoint}",
+        "credentialsSecret=aws-test",
+        'subnets=["subnet-1", "subnet-2"]',
+        "securityGroups=sg-1",
+        "assignPublicIp=true",
+    ]
+
+
+def _ecs_credentials(host):
+    """Set the secret that ``_ecs_fields`` names."""
+    # In the shape `aws configure export-credentials` produces.
+    cli.secrets_set(
+        "aws-test",
+        json.dumps({"AccessKeyId": "AKIATEST", "SecretAccessKey": "test-secret-key"}),
+        workspaces="*",
+        host=host,
+    )
+
+
+def _create_pool(pool_env, pool_name, adapter=None, sets=(), **kwargs):
+    """Create a pool whose workers are started in the worker directory, by
+    the launcher the engine has.
+
+    Extra keyword arguments are forwarded to ``cli.pools_create``.
+    """
+    host = pool_env["host"]
+    if pool_env["launcher"] == "process":
+        cli.pools_create(
+            pool_name,
+            type="process",
+            process_dir=str(pool_env["worker_dir"]),
+            adapter=adapter,
+            sets=sets,
+            host=host,
+            **kwargs,
+        )
+    else:
+        _ecs_credentials(host)
+        cli.pools_create(
+            pool_name,
+            type="ecs",
+            adapter=adapter,
+            sets=[*_ecs_fields(pool_env["ecs"]), *sets],
+            host=host,
+            **kwargs,
+        )
+
+
+def _launcher_fields(pool_env):
+    """What a pool made by ``_create_pool`` has that's its launcher's own."""
+    if pool_env["launcher"] == "process":
+        return {"type": "process", "directory": str(pool_env["worker_dir"])}
+    return {"type": "ecs", "cluster": pool_env["ecs"].cluster}
+
+
 def _setup_pool(
     pool_env, targets, modules=None, pool_name="test-pool", provides=None, **kwargs
 ):
-    """Write manifest and create a process-launcher pool.
+    """Write manifest and create a pool.
 
     Creates the workspace (if needed) and configures a pool whose launcher
-    starts a ``coflux worker`` process pointing at the test adapter.
+    starts a ``coflux worker`` pointing at the test adapter.
     Extra keyword arguments are forwarded to ``cli.pools_create``.
     """
     if modules is None:
@@ -84,18 +166,16 @@ def _setup_pool(
 
     adapter = _adapter(pool_env)
 
-    cli.pools_create(
+    _create_pool(
+        pool_env,
         pool_name,
-        type="process",
+        adapter=adapter,
         modules=modules,
         provides=provides,
-        process_dir=str(pool_env["worker_dir"]),
-        adapter=adapter,
-        host=host,
         **kwargs,
     )
 
-    # Register manifests so the server knows about the workflows
+    # Register manifests so the engine knows about the workflows
     adapter_str = ",".join(adapter)
     cli.manifests_register(*modules, adapter=adapter_str, host=host)
 
@@ -117,8 +197,7 @@ class TestPoolLifecycle:
         _setup_pool(pool_env, targets)
 
         pool = cli.pools_get("test-pool", host=host)
-        assert pool["launcher"]["type"] == "process"
-        assert pool["launcher"]["directory"] == str(pool_env["worker_dir"])
+        assert _launcher_fields(pool_env).items() <= pool["launcher"].items()
         assert "test" in pool["modules"]
 
     def test_pool_delete(self, pool_env):
@@ -149,7 +228,7 @@ class TestPoolLifecycle:
         assert "not_found" in exc_info.value.stderr
 
 
-class TestProcessLauncher:
+class TestLaunchedWorkers:
     def test_auto_launch_worker(self, pool_env):
         """Submitting a workflow for a pooled module auto-launches a worker
         that executes the workflow and returns the result."""
@@ -160,7 +239,7 @@ class TestProcessLauncher:
 
         resp = cli.submit("test/greet", '"world"', host=host)
 
-        # The server should launch a worker process which connects to our
+        # The engine should launch a worker which connects to our
         # executor.  Wait for that connection.
         executor.wait_connections(1, timeout=_LAUNCH_TIMEOUT)
 
@@ -400,8 +479,61 @@ class TestCommonLauncherFields:
         assert pool["launcher"]["concurrency"] == 8
         assert pool["launcher"]["env"]["EXTRA"] == "val"
         # Original fields should be preserved
-        assert pool["launcher"]["type"] == "process"
-        assert pool["launcher"]["directory"] == str(pool_env["worker_dir"])
+        assert _launcher_fields(pool_env).items() <= pool["launcher"].items()
+
+    def test_engine_host_is_accepted_by_its_old_name(
+        self, pool_env, engine, project_id, tmp_path
+    ):
+        """``engineHost``/``engineSecure`` were ``serverHost``/``serverSecure``:
+        the old names are still accepted by the CLI and the API, and only the
+        new ones are given back."""
+        host = pool_env["host"]
+        _setup_pool(
+            pool_env,
+            [workflow("test", "greet")],
+            sets=["serverHost=old.example.com", "serverSecure=true"],
+        )
+        launcher = cli.pools_get("test-pool", host=host)["launcher"]
+        assert launcher["engineHost"] == "old.example.com"
+        assert launcher["engineSecure"] is True
+        assert "serverHost" not in launcher and "serverSecure" not in launcher
+
+        # The API takes the old names directly, the new one winning over the old.
+        api_post(
+            engine.port,
+            project_id,
+            "update_pool",
+            body={
+                "workspaceId": workspace_id(host),
+                "poolName": "test-pool",
+                "pool": {
+                    "launcher": {
+                        "serverHost": "ignored.example.com",
+                        "engineHost": "new.example.com",
+                        "serverSecure": False,
+                    }
+                },
+            },
+        )
+        launcher = cli.pools_get("test-pool", host=host)["launcher"]
+        assert launcher["engineHost"] == "new.example.com"
+        assert launcher["engineSecure"] is False
+
+        exported = cli.pools_export(host=host)
+        assert 'engine_host = "new.example.com"\n' in exported
+        assert "engine_secure = false\n" in exported
+        assert "server_" not in exported
+
+        path = tmp_path / "pools.toml"
+        path.write_text(
+            exported.replace("engine_host", "server_host").replace(
+                "engine_secure = false", "server_secure = true"
+            )
+        )
+        cli.pools_import(path, host=host)
+        launcher = cli.pools_get("test-pool", host=host)["launcher"]
+        assert launcher["engineHost"] == "new.example.com"
+        assert launcher["engineSecure"] is True
 
     def test_env_reaches_worker(self, pool_env):
         """Custom env vars set on a pool are visible in the launched worker."""
@@ -412,7 +544,7 @@ class TestCommonLauncherFields:
         # Use a marker file to prove env vars reach the adapter process.
         # The adapter script doesn't use env vars directly, but we can
         # verify the worker launches successfully with them set, since
-        # the server injects them into the process environment.
+        # the engine injects them into the process environment.
         marker = str(worker_dir / "env_marker.txt")
         targets = [workflow("test", "check_env")]
 
@@ -437,11 +569,9 @@ class TestCommonLauncherFields:
         with open(manifest_path, "w") as f:
             json.dump(manifest(targets), f)
 
-        cli.pools_create(
+        _create_pool(
+            pool_env,
             "env-worker-pool",
-            type="process",
-            modules=["test"],
-            process_dir=str(worker_dir),
             adapter=[
                 "python3",
                 wrapper_script,
@@ -450,8 +580,8 @@ class TestCommonLauncherFields:
                 "--socket",
                 socket_path,
             ],
+            modules=["test"],
             env={"TEST_POOL_VAR": "pool-env-works"},
-            host=host,
         )
 
         # Register manifests using the real adapter (not the env wrapper)
@@ -508,7 +638,7 @@ class TestWorkerReadiness:
     def test_slow_starting_worker_is_not_drained(self, pool_env):
         """A worker slower to start than the idle timeout still gets work.
 
-        The server creates the session when it launches the worker, but the
+        The engine creates the session when it launches the worker, but the
         worker can't accept anything until it has connected and declared
         its targets. Anything that measures idleness from before that point
         drains the worker while it is still starting, and it is stopped
@@ -531,17 +661,10 @@ class TestWorkerReadiness:
             socket_path,
         ]
 
-        # Comfortably longer than the server's 5s idle timeout.
+        # Comfortably longer than the engine's 5s idle timeout.
         slow_adapter = base_adapter + ["--discover-delay", "8"]
 
-        cli.pools_create(
-            "test-pool",
-            type="process",
-            modules=["test"],
-            process_dir=str(pool_env["worker_dir"]),
-            adapter=slow_adapter,
-            host=host,
-        )
+        _create_pool(pool_env, "test-pool", adapter=slow_adapter, modules=["test"])
 
         # Registered with the prompt adapter: only the launched worker
         # should be slow.
@@ -685,13 +808,7 @@ class TestPoolModules:
         host = pool_env["host"]
 
         with pytest.raises(subprocess.CalledProcessError) as exc_info:
-            cli.pools_create(
-                "pattern-pool",
-                type="process",
-                modules=["myapp.*"],
-                process_dir=str(pool_env["worker_dir"]),
-                host=host,
-            )
+            _create_pool(pool_env, "pattern-pool", modules=["myapp.*"])
         assert "bad_request" in exc_info.value.stderr
 
         assert "pattern-pool" not in cli.pools_list(host=host)
@@ -760,14 +877,7 @@ class TestPoolSecrets:
         # Set for the current workspace, which is where the pool is.
         cli.secrets_set("api-key", "s3cr3t-value", workspaces="default", host=host)
 
-        cli.pools_create(
-            "secret-pool",
-            type="process",
-            modules=["test"],
-            process_dir=str(worker_dir),
-            adapter=adapter,
-            host=host,
-        )
+        _create_pool(pool_env, "secret-pool", adapter=adapter, modules=["test"])
         cli._coflux(
             "pools",
             "update",
@@ -1073,13 +1183,11 @@ def _wait_for_count(host, pool_name, count, timeout=30):
 @pytest.fixture
 def ecs_env(pool_env):
     """A pool environment with a stand-in for the ECS API (see support.ecs)."""
-    cli_path = os.path.abspath(os.environ.get("COFLUX_BIN", "coflux"))
-    fake = FakeEcs(cli_path, cwd=str(pool_env["worker_dir"]))
-    fake.start()
-    try:
-        yield {**pool_env, "ecs": fake}
-    finally:
-        fake.close()
+    if pool_env["ecs"]:
+        yield pool_env
+    else:
+        with _fake_ecs(pool_env["worker_dir"]) as fake:
+            yield {**pool_env, "ecs": fake}
 
 
 def _setup_ecs_pool(ecs_env, targets, modules=None, pool_name="ecs-pool", sets=()):
@@ -1103,25 +1211,8 @@ def _setup_ecs_pool(ecs_env, targets, modules=None, pool_name="ecs-pool", sets=(
         ecs_env["socket_path"],
     ]
 
-    fields = [
-        f"cluster={fake.cluster}",
-        "taskDefinition=worker-task",
-        "region=us-east-1",
-        f"endpoint={fake.endpoint}",
-        "credentialsSecret=aws-test",
-        'subnets=["subnet-1", "subnet-2"]',
-        "securityGroups=sg-1",
-        "assignPublicIp=true",
-        f"adapter={json.dumps(adapter)}",
-        *sets,
-    ]
-    # In the shape `aws configure export-credentials` produces.
-    cli.secrets_set(
-        "aws-test",
-        json.dumps({"AccessKeyId": "AKIATEST", "SecretAccessKey": "test-secret-key"}),
-        workspaces="*",
-        host=host,
-    )
+    fields = [*_ecs_fields(fake), f"adapter={json.dumps(adapter)}", *sets]
+    _ecs_credentials(host)
 
     args = ["pools", "create", pool_name, "--type", "ecs"]
     for field in fields:

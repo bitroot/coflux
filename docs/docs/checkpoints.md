@@ -53,7 +53,7 @@ n = count.update(lambda x: x + 1)
 
 `fn` receives the declared default when the checkpoint isn't set, so an unset checkpoint needs no special case at the call site. It's a read then a write rather than an atomic swap, so if you share one checkpoint between a task body and a `cf.stream` generator, guard it yourself.
 
-Reads are served locally: the effective state arrives with the execution, and an execution always sees its own writes. Nothing round-trips to the server.
+Reads are served locally: the effective state arrives with the execution, and an execution always sees its own writes. Nothing round-trips to the engine.
 
 `set(None)` and `reset()` are different. `set(None)` stores `None`, and `get()` returns `None`. `reset()` removes the checkpoint, so `get()` falls back to the declared default.
 
@@ -113,7 +113,7 @@ cf.flush()
 send_notification()
 ```
 
-`cf.flush()` returns once the server has acknowledged the write.
+`cf.flush()` returns once the engine has acknowledged the write.
 
 ## Consistency
 

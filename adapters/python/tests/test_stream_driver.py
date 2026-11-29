@@ -1,9 +1,9 @@
-"""Producer-side driver tests: registration is a request the server answers
+"""Producer-side driver tests: registration is a request the engine answers
 with the stream's identity and resume point, and a suspend from inside a
 generator leaves the stream open.
 
-The driver talks to the server through ``protocol`` and waits on the
-``dispatcher``; both are faked here, so no CLI or server is involved.
+The driver talks to the engine through ``protocol`` and waits on the
+``dispatcher``; both are faked here, so no CLI or engine is involved.
 """
 
 from __future__ import annotations
@@ -93,7 +93,7 @@ def test_new_stream_sequences_from_zero(harness):
 
 
 def test_resumed_stream_continues_from_the_head(harness):
-    # The server says this registration resumes a paused stream whose
+    # The engine says this registration resumes a paused stream whose
     # last item was sequence 4, under the step's index 3.
     h = harness({"id": "run1:2_3", "index": 3, "head": 4})
     driver = StreamDriver("run1:2:2")
@@ -272,7 +272,7 @@ def test_recurrent_generator_target_is_rejected():
 
 
 def test_demand_granted_before_the_register_reply_is_not_lost(harness):
-    """The server grants demand while handling a registration, so the
+    """The engine grants demand while handling a registration, so the
     grant can reach the adapter before the reply that names the stream's
     index. That's the normal case for a resumed stream (its subscribers
     are already waiting) and for a pre-warming buffer. The credits must

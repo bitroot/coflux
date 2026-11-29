@@ -2,7 +2,7 @@
 
 Changes:
 
-- The manifest and submission payloads name durations with their unit: `delay` and `timeout` are `delay_ms` and `timeout_ms`, matching `max_age_ms` and `backoff_min_ms`/`backoff_max_ms`, which already did. Decorator arguments are unchanged — `delay`, `timeout` and `cache` still take seconds or a `timedelta`.
+- Renames `delay` and `timeout` to `delay_ms` and `timeout_ms` in the manifest and submission payloads. Decorator arguments are unchanged.
 
 ## 0.12.0
 

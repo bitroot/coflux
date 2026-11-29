@@ -102,7 +102,7 @@ func runInputsList(cmd *cobra.Command, args []string) error {
 			executionID,
 			key,
 			requires,
-			formatTimestamp(createdAt),
+			formatMillis(createdAt),
 		})
 	}
 
@@ -142,7 +142,7 @@ func runInputsInspect(cmd *cobra.Command, args []string) error {
 		fmt.Printf("Key: %s\n", key)
 	}
 
-	fmt.Printf("Created: %s\n", formatTimestamp(getInt64(input, "createdAt")))
+	fmt.Printf("Created: %s\n", formatMillis(getInt64(input, "createdAt")))
 
 	if r, ok := input["requires"].(map[string]any); ok && len(r) > 0 {
 		fmt.Printf("Requires: %s\n", formatTagSet(r))
@@ -175,7 +175,7 @@ func runInputsInspect(cmd *cobra.Command, args []string) error {
 		respType := getString(resp, "type")
 		respondedAt := getInt64(resp, "createdAt")
 		fmt.Printf("\nStatus: %s\n", respType)
-		fmt.Printf("Responded: %s\n", formatTimestamp(respondedAt))
+		fmt.Printf("Responded: %s\n", formatMillis(respondedAt))
 
 		if respType == "value" {
 			if value, ok := resp["value"]; ok {

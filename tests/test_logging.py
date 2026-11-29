@@ -1,7 +1,9 @@
 """Tests for logging and execution groups."""
 
+import json
 import time
 
+from support import cli
 from support.helpers import api_post
 from support.manifest import task, workflow
 from support.protocol import json_args, log_message, register_group_notification
@@ -121,6 +123,35 @@ def test_log_retrieval_via_cli(worker):
         assert "hello from cli" in templates
         assert "a warning" in templates
         assert "an error" in templates
+
+
+def test_log_follow_via_cli(worker):
+    """Following a run's logs gives what's there already, then what arrives."""
+    targets = [workflow("test", "log_follow")]
+
+    with worker(targets) as ctx:
+        resp = ctx.submit("test", "log_follow")
+        run_id = resp["runId"]
+
+        ex = ctx.executor.next_execute()
+
+        # Stored before anything follows the run
+        ex.conn.send(log_message(ex.execution_id, "info", "before"))
+        assert len(ctx.logs(run_id, min_entries=1)["logs"]) == 1
+
+        proc = cli.logs_follow(run_id, host=ctx.host, workspace=ctx.workspace)
+        try:
+            assert json.loads(proc.stdout.readline())["template"] == "before"
+
+            # And sent while it's being followed
+            ex.conn.send(log_message(ex.execution_id, "warning", "after"))
+            assert json.loads(proc.stdout.readline())["template"] == "after"
+        finally:
+            proc.kill()
+            proc.wait()
+
+        ex.conn.complete(ex.execution_id, value="done")
+        assert ctx.result(run_id)["value"]["data"] == "done"
 
 
 def test_log_filter_by_execution(worker):
@@ -267,7 +298,7 @@ def _rotate_logs(port, project_id):
     api_post(port, project_id, "rotate_logs")
 
 
-def test_logs_across_partition_boundary(worker, server):
+def test_logs_across_partition_boundary(worker, engine):
     """Write logs, rotate, write more logs for same run — query returns all."""
     targets = [workflow("test", "partitioned")]
 
@@ -290,7 +321,7 @@ def test_logs_across_partition_boundary(worker, server):
         assert len(data["logs"]) >= 2
 
         # Force log partition rotation
-        _rotate_logs(server.port, ctx.project_id)
+        _rotate_logs(engine.port, ctx.project_id)
 
         # Query logs for the first run — should still return all logs
         data = ctx.logs(run_id, min_entries=2)
@@ -299,7 +330,7 @@ def test_logs_across_partition_boundary(worker, server):
         assert "msg_before_rotation_2" in templates
 
 
-def test_bloom_filter_narrows_search(worker, server):
+def test_bloom_filter_narrows_search(worker, engine):
     """Logs for run A in partition 1, run B in partition 2 — Bloom filters work."""
     targets = [workflow("test", "bloom_a"), workflow("test", "bloom_b")]
 
@@ -318,7 +349,7 @@ def test_bloom_filter_narrows_search(worker, server):
         assert any(l["template"] == "run_a_message" for l in data_a["logs"])
 
         # Rotate — run A's logs now in old partition
-        _rotate_logs(server.port, ctx.project_id)
+        _rotate_logs(engine.port, ctx.project_id)
 
         # Wait for Bloom filter build to complete
         time.sleep(1)
@@ -345,7 +376,7 @@ def test_bloom_filter_narrows_search(worker, server):
         assert "run_a_message" not in templates_b
 
 
-def test_from_parameter_skips_old_partitions(worker, server):
+def test_from_parameter_skips_old_partitions(worker, engine):
     """Query with from= after old partition — old partition should be skipped."""
     targets = [workflow("test", "from_old"), workflow("test", "from_new")]
 
@@ -360,7 +391,7 @@ def test_from_parameter_skips_old_partitions(worker, server):
         assert ctx.result(run_id_old)["value"]["data"] == "old_done"
 
         # Rotate
-        _rotate_logs(server.port, ctx.project_id)
+        _rotate_logs(engine.port, ctx.project_id)
 
         # Wait for Bloom build
         time.sleep(1)
@@ -388,7 +419,7 @@ def test_from_parameter_skips_old_partitions(worker, server):
         assert "old_message" in templates_old
 
 
-def test_sse_subscription_across_rotation(worker, server):
+def test_sse_subscription_across_rotation(worker, engine):
     """Subscribe to run, rotate while subscribed, write new logs — subscriber receives them."""
     targets = [workflow("test", "sse_rotate")]
 
@@ -405,7 +436,7 @@ def test_sse_subscription_across_rotation(worker, server):
         time.sleep(1)
 
         # Rotate while run is still active
-        _rotate_logs(server.port, ctx.project_id)
+        _rotate_logs(engine.port, ctx.project_id)
 
         # Write more logs after rotation
         ex.conn.send(log_message(ex.execution_id, "info", "after_rotation"))
@@ -421,7 +452,7 @@ def test_sse_subscription_across_rotation(worker, server):
         assert "after_rotation" in templates
 
 
-def test_pagination_across_partitions(worker, server):
+def test_pagination_across_partitions(worker, engine):
     """Paginate across partition boundaries using cursors."""
     targets = [workflow("test", "paginate")]
 
@@ -439,7 +470,7 @@ def test_pagination_across_partitions(worker, server):
         time.sleep(1)
 
         # Rotate
-        _rotate_logs(server.port, ctx.project_id)
+        _rotate_logs(engine.port, ctx.project_id)
 
         # Write logs in second partition
         for i in range(3):

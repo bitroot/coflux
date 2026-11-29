@@ -30,8 +30,8 @@ var rootCmd = &cobra.Command{
 	Short: "CLI for the Coflux workflow engine",
 	Long: `This is a CLI for the Coflux workflow engine.
 
-It supports managing and interacting with the orchestration server, hosting
-workers, and authenticating with Studio.`,
+It supports managing and interacting with the Coflux engine, hosting workers,
+and authenticating with Studio.`,
 	Version:       version.Version,
 	SilenceErrors: true,
 	PersistentPreRunE: func(cmd *cobra.Command, args []string) error {
@@ -58,17 +58,20 @@ func init() {
 
 	// Global flags
 	rootCmd.PersistentFlags().StringVarP(&cfgFile, "config", "c", "coflux.toml", "Path to configuration file")
-	rootCmd.PersistentFlags().StringP("host", "", "", "Server host")
-	rootCmd.PersistentFlags().String("project", "", "Project ID (alternative to subdomain routing)")
+	rootCmd.PersistentFlags().StringP("host", "", "", "Engine host")
 	rootCmd.PersistentFlags().String("token", "", "Authentication token")
 	rootCmd.PersistentFlags().StringP("team", "t", "", "Team ID for Studio authentication")
 	rootCmd.PersistentFlags().StringP("workspace", "w", "", "Workspace name")
 	rootCmd.PersistentFlags().String("log-level", "", "Log level (debug, info, warn, error)")
 	rootCmd.PersistentFlags().StringP("output", "o", "", "Output format (json)")
 
+	// Removed: a project is addressed by its host. Kept hidden, so that using it
+	// fails with an explanation rather than as an unknown flag.
+	rootCmd.PersistentFlags().String("project", "", "")
+	rootCmd.PersistentFlags().MarkHidden("project")
+
 	// Bind flags to viper
 	viper.BindPFlag("host", rootCmd.PersistentFlags().Lookup("host"))
-	viper.BindPFlag("project", rootCmd.PersistentFlags().Lookup("project"))
 	viper.BindPFlag("token", rootCmd.PersistentFlags().Lookup("token"))
 	viper.BindPFlag("team", rootCmd.PersistentFlags().Lookup("team"))
 	viper.BindPFlag("workspace", rootCmd.PersistentFlags().Lookup("workspace"))
@@ -87,8 +90,8 @@ func init() {
 	submitCmd.GroupID = "core"
 	runsCmd.GroupID = "core"
 	setupCmd.GroupID = "core"
-	serverCmd.GroupID = "core"
-	rootCmd.AddCommand(workerCmd, submitCmd, runsCmd, setupCmd, serverCmd)
+	engineCmd.GroupID = "core"
+	rootCmd.AddCommand(workerCmd, submitCmd, runsCmd, setupCmd, engineCmd, legacyServerCmd)
 
 	// Auth commands
 	loginCmd.GroupID = "auth"
@@ -135,7 +138,23 @@ func initConfig(cmd *cobra.Command, args []string) error {
 		}
 	}
 
+	// The project used to be chosen apart from the host (sent as X-Project), but
+	// tokens are bound to a host, so the project is now only ever the host's.
+	// (`coflux engine --project` is a different flag, local to that command.)
+	if cmd.Root().PersistentFlags().Changed("project") {
+		return projectRemovedError("--project")
+	}
+	if viper.InConfig("project") {
+		return projectRemovedError(fmt.Sprintf("'project' (in %s)", viper.ConfigFileUsed()))
+	}
+
 	return nil
+}
+
+// projectRemovedError explains that the project is now addressed by its host.
+func projectRemovedError(source string) error {
+	return fmt.Errorf("%s is no longer supported; address the project by its host instead "+
+		"(e.g. --host myproject.localhost:7777, or 'host' in coflux.toml)", source)
 }
 
 var durationType = reflect.TypeOf(time.Duration(0))
@@ -191,11 +210,6 @@ func loadConfig() (*config.Config, error) {
 // getHost returns the resolved host
 func getHost() string {
 	return viper.GetString("host")
-}
-
-// getProject returns the resolved project
-func getProject() string {
-	return viper.GetString("project")
 }
 
 // getWorkspace returns the resolved workspace

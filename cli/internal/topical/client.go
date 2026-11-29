@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/base64"
 	"fmt"
-	"net/http"
 	"net/url"
 
 	"github.com/bitroot/coflux/cli/internal/version"
@@ -12,9 +11,9 @@ import (
 	topical "github.com/joefreeman/topical/client_go"
 )
 
-// Connect establishes a Topical WebSocket connection to the Coflux server.
+// Connect establishes a Topical WebSocket connection to the Coflux engine.
 // Authentication uses the bearer token subprotocol convention.
-func Connect(ctx context.Context, host string, secure bool, token string, project string) (*topical.Client, error) {
+func Connect(ctx context.Context, host string, secure bool, token string) (*topical.Client, error) {
 	scheme := "ws"
 	if secure {
 		scheme = "wss"
@@ -37,11 +36,7 @@ func Connect(ctx context.Context, host string, secure bool, token string, projec
 		dialOpts.Subprotocols = []string{fmt.Sprintf("bearer.%s", encoded), "v1"}
 	}
 
-	if project != "" {
-		dialOpts.HTTPHeader = http.Header{"X-Project": {project}}
-	}
-
-	if len(dialOpts.Subprotocols) > 0 || dialOpts.HTTPHeader != nil {
+	if len(dialOpts.Subprotocols) > 0 {
 		opts = append(opts, topical.WithDialOptions(dialOpts))
 	}
 

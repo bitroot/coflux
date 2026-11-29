@@ -2,7 +2,7 @@
 
 These tests drive the mock adapter directly — they send/receive the wire
 messages the real Python adapter would use, so they exercise the full
-server + CLI relay + subscription/push pipeline.
+engine + CLI relay + subscription/push pipeline.
 
 Two common patterns:
 
@@ -411,7 +411,7 @@ def test_multiple_subscribers_get_independent_delivery(worker):
 
 def test_subscription_ids_can_collide_across_consumers(worker):
     """Two different consumer executions can each allocate the same
-    subscription id locally — the server scopes its routing map by
+    subscription id locally — the engine scopes its routing map by
     consumer_execution_id, so items for each consumer's subscription
     reach the right executor.
     """
@@ -458,7 +458,7 @@ def test_subscription_ids_can_collide_across_consumers(worker):
 
 
 def test_consumer_termination_drops_subscription(worker):
-    """When a consumer's notify_terminated arrives, the server must drop
+    """When a consumer's notify_terminated arrives, the engine must drop
     its stream subscriptions so subsequent producer appends don't try to
     route to a gone consumer.
     """
@@ -483,13 +483,13 @@ def test_consumer_termination_drops_subscription(worker):
         assert first["items"][0][1]["value"] == "before"
 
         # Consumer finishes without explicit unsubscribe — notify_terminated
-        # from the session should drop the subscription on the server side.
+        # from the session should drop the subscription on the engine side.
         cons_ex.conn.complete(cons_ex.execution_id)
         ctx.result(cons_resp["runId"])
 
-        # Producer keeps appending; these should not cause the server to
+        # Producer keeps appending; these should not cause the engine to
         # error trying to route to the dead consumer. The producer finishes
-        # cleanly — the assertion is that the server doesn't crash.
+        # cleanly — the assertion is that the engine doesn't crash.
         for i in range(1, 5):
             prod_ex.conn.stream_append(prod_ex.execution_id, 0, i, i)
         prod_ex.conn.stream_close(prod_ex.execution_id, 0)
@@ -542,7 +542,7 @@ def test_unsubscribe_prevents_receiving_full_stream(worker):
 
     Ordering note: with the producer and consumer on separate sessions,
     a few items appended immediately after unsubscribe can still reach the
-    consumer if they're in flight when the server processes unsubscribe.
+    consumer if they're in flight when the engine processes unsubscribe.
     The meaningful check is that the consumer stops seeing items before
     the full stream is delivered — not that unsubscribe is synchronous.
     The barrier below narrows that window rather than closing it, so the
@@ -700,7 +700,7 @@ def test_stride_combines_slice_and_partition(worker):
 
 
 def test_backpressure_no_buffer_no_initial_demand(worker):
-    """Registering with buffer=0 and no subscribers: the server sends no
+    """Registering with buffer=0 and no subscribers: the engine sends no
     demand grants — the producer stays paused until a consumer attaches.
     """
     targets = [workflow("test", "producer")]
@@ -740,7 +740,7 @@ def test_backpressure_prewarms_up_to_buffer(worker):
 
 
 def test_backpressure_subscribe_unblocks_producer(worker):
-    """buffer=0 + consumer subscribes → server grants 1 credit. Producer
+    """buffer=0 + consumer subscribes → engine grants 1 credit. Producer
     emits. Delivery alone doesn't release the producer — only the
     consumer's ack does, which is what makes buffer=0 lockstep against
     consumption rather than against what's been put on the wire.
@@ -800,7 +800,7 @@ def test_workflow_produces_stream_while_awaiting_consumer(worker):
     the select is in flight.
 
     Before the fix, the CLI's per-executor message loop handled
-    ``select`` synchronously: while waiting on the server's response,
+    ``select`` synchronously: while waiting on the engine's response,
     the loop couldn't read the adapter's subsequent ``stream_append``
     notifications from stdout. The appends stayed in the readLoop's
     channel, the consumer never received any items, and the select
@@ -891,7 +891,7 @@ def test_workflow_produces_stream_while_awaiting_consumer(worker):
 
 def test_backpressure_unbounded_sends_no_demand(worker):
     """Registering without a buffer (wire buffer=null) opts out of
-    backpressure — the server never sends demand grants for this stream.
+    backpressure — the engine never sends demand grants for this stream.
     """
     targets = [workflow("test", "producer"), workflow("test", "consumer")]
 
@@ -1441,7 +1441,7 @@ def test_timeout_fires_when_producer_idle(worker):
         assert closed["reason"] == "timeout"
         assert closed.get("error") is None
 
-        # Producer should skip its own stream_close now (server already
+        # Producer should skip its own stream_close now (engine already
         # recorded it); we simulate the real adapter by just completing.
         prod_ex.conn.complete(prod_ex.execution_id)
         cons_ex.conn.complete(cons_ex.execution_id)
@@ -1482,7 +1482,7 @@ def test_manifest_streams_propagates_to_execute(worker):
     """Workflow registered with ``streams`` in the manifest: when
     submitted (mimicking Studio/CLI), the execute message delivered to
     the worker carries the same ``streams`` config. This is the full
-    propagation path — adapter manifest → server → execute dispatch.
+    propagation path — adapter manifest → engine → execute dispatch.
     """
     targets = [
         workflow("test", "producer", streams={"buffer": 5, "timeout_ms": 250}),
@@ -1859,7 +1859,7 @@ def test_stream_timeout_execution_not_used_as_memo_hit(worker):
 
 def test_producer_error_lifecycle_close_delivers_error_to_live_subscriber(worker):
     """Producer errors WITHOUT explicitly closing its stream while a
-    consumer is already subscribed: the server's completion-time lifecycle
+    consumer is already subscribed: the engine's completion-time lifecycle
     close must carry reason "errored" plus the producer's actual error —
     not a clean close, which would make live consumers silently accept a
     truncated stream as complete.
@@ -1881,7 +1881,7 @@ def test_producer_error_lifecycle_close_delivers_error_to_live_subscriber(worker
             index=0,
         )
 
-        # Producer errors with the stream still open — the server's
+        # Producer errors with the stream still open — the engine's
         # lifecycle close (at completion time) is the only closer.
         prod_ex.conn.fail(prod_ex.execution_id, "ValueError", "boom")
 
@@ -2101,7 +2101,7 @@ def test_stream_wait_is_released_by_the_stream_closing(worker):
 
 def test_stream_wait_already_satisfied_does_not_hold_the_successor(worker):
     """The item can arrive between the consumer deciding to suspend and the
-    server recording it. The gate is a condition, not an edge, so an
+    engine recording it. The gate is a condition, not an edge, so an
     already-met wait schedules straight away."""
     targets = [workflow("test", "producer"), workflow("test", "consumer")]
 
@@ -2124,7 +2124,7 @@ def test_stream_wait_already_satisfied_does_not_hold_the_successor(worker):
 
 
 def test_stream_select_reports_whether_the_sequence_is_available(worker):
-    """The consumer asks the server rather than trusting its own queue.
+    """The consumer asks the engine rather than trusting its own queue.
 
     Items arrive asynchronously, so an empty queue means "nothing has
     arrived yet", not "the stream has nothing" — a consumer that decided

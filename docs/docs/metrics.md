@@ -75,7 +75,7 @@ for item in cf.progress(items, key="items_processed", group="processing"):
 
 ## Throttling
 
-Metrics are throttled client-side to avoid flooding the server in tight loops. By default, each metric reports up to 10 values per second. This can be adjusted per metric:
+Metrics are throttled client-side to avoid flooding the engine in tight loops. By default, each metric reports up to 10 values per second. This can be adjusted per metric:
 
 ```python
 metric = cf.Metric("fast_metric", throttle=100)  # 100 values/sec

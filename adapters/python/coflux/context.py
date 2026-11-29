@@ -67,7 +67,7 @@ def _handle_key(handle: Any) -> tuple[str, str]:
 def _handle_wire(handle: Any) -> dict[str, Any]:
     """A select handle as the CLI expects it."""
     if isinstance(handle, Catalog):
-        # No position: the server waits past what this execution can see.
+        # No position: the engine waits past what this execution can see.
         return {"type": "catalog", "path": handle.path}
     if isinstance(handle, _CatalogPosition):
         return {"type": "catalog", "path": handle.path, "number": handle.number}
@@ -343,7 +343,7 @@ class ExecutorContext:
         )
         response = self._wait_response(request_id)
         if response is None:
-            # Server signals a wait timeout (nothing resolved before the
+            # Engine signals a wait timeout (nothing resolved before the
             # timeout expired) by returning a null result.
             return None, None
 
@@ -375,7 +375,7 @@ class ExecutorContext:
             if cached is None:
                 # The wait expired before the handle resolved. Only reachable
                 # from inside a `cf.suspense(timeout=...)` scope; otherwise the
-                # server either resolves or kills the process.
+                # engine either resolves or kills the process.
                 raise TimeoutError("timed out waiting for handle to resolve")
         return _unwrap_response(cached, getattr(handle, "_parser", None))
 
@@ -434,7 +434,7 @@ class ExecutorContext:
         can see.
 
         The wait travels on the suspend request, the way a stream
-        consumer's does, so the server records the gate — at the
+        consumer's does, so the engine records the gate — at the
         execution's own view of the path, which it knows — as part of the
         same suspension. If a newer version already exists the gate is met
         at once and the successor runs immediately.
@@ -637,7 +637,7 @@ class ExecutorContext:
     ) -> str:
         """Create an input request and return its external ID.
 
-        The server creates or finds the input by key. Use resolve_input
+        The engine creates or finds the input by key. Use resolve_input
         (via Input.result()) to wait for the response.
         """
         if key is None:
@@ -764,7 +764,7 @@ class ExecutorContext:
 
         Reads are served entirely from local state — the effective checkpoint
         arrives with the execute message, and this execution's own writes are
-        applied to it — so this never round-trips to the server.
+        applied to it — so this never round-trips to the engine.
         """
         with self._lock:
             if name in self._checkpoint_values:
@@ -808,7 +808,7 @@ class ExecutorContext:
         """Note that a non-replayable input is in the body's hands.
 
         Checkpoint state is one snapshot of a step's progress rather than a
-        set of independent cells — the server stores an execution's row-set
+        set of independent cells — the engine stores an execution's row-set
         as a complete snapshot and applies each delta in a transaction. What
         decides whether that snapshot is *coherent* is where the deltas get
         cut, and one cut at an arbitrary point describes a state the
@@ -817,7 +817,7 @@ class ExecutorContext:
         That only matters for state derived from something a replay can't
         re-read. A result resolves again; a stream item does not — its
         position lives in a cursor, and if the cursor and whatever the body
-        derived from the item reach the server separately, a crash in
+        derived from the item reach the engine separately, a crash in
         between leaves the successor counting on from a position it never
         actually reached.
 
@@ -888,13 +888,13 @@ class ExecutorContext:
             protocol.send_checkpoint_update(
                 self.execution_id,
                 set_=set_ or None,
-                # Sorted only so the delta is deterministic; the server
+                # Sorted only so the delta is deterministic; the engine
                 # applies the whole thing at once either way.
                 reset=sorted(reset) or None,
             )
 
     def flush(self) -> None:
-        """Block until buffered state has reached the server.
+        """Block until buffered state has reached the engine.
 
         Publishes anything currently held first. An explicit flush is the
         caller declaring this point consistent, which is what makes it the
@@ -916,7 +916,7 @@ class ExecutorContext:
     ) -> NoReturn:
         """Signal that this execution should suspend.
 
-        Raises rather than performing the handshake here. The server
+        Raises rather than performing the handshake here. The engine
         records a suspension as a completion, and a completed execution's
         checkpoint writes are rejected — so everything that runs while the
         body unwinds (``finally`` blocks, cancelled tasks, generator
@@ -953,7 +953,7 @@ class ExecutorContext:
 
         Winding the generators down does *not* close their streams: the
         driver skips ``send_stream_close`` on ``GeneratorExit``, and the
-        server leaves a suspended execution's streams paused rather than
+        engine leaves a suspended execution's streams paused rather than
         closing them, so the execution that resumes the step continues
         them.
 
@@ -972,7 +972,7 @@ class ExecutorContext:
             self.execution_id, execute_after, stream_wait, catalog_wait
         )
         self._wait_response(request_id)
-        # Suspension confirmed. Block until the server aborts this execution.
+        # Suspension confirmed. Block until the engine aborts this execution.
         get_dispatcher().wait_closed()
         raise SystemExit(0)
 
@@ -995,7 +995,7 @@ class ExecutorContext:
         not "the stream has nothing" — checking locally right after
         subscribing always finds it empty, whatever the stream holds.
 
-        A poll, never a suspension: the server reports what it knows and
+        A poll, never a suspension: the engine reports what it knows and
         the decision of what to do about it stays here, so a suspension
         still unwinds the body before the handshake.
         """

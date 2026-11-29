@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"net/http"
 	"net/url"
 	"sync"
 	"time"
@@ -27,17 +26,45 @@ const (
 	pingPeriod = (pongWait * 9) / 10
 )
 
+// RefusedError is the engine turning a connection away, rather than failing
+// to answer: the project is suspended, say. Trying again straight away gets
+// the same answer.
+type RefusedError struct {
+	StatusCode int
+	// The engine's error code, or empty if it didn't give one.
+	Code string
+}
+
+func (e *RefusedError) Error() string {
+	return "connection refused by the engine: " + e.Reason()
+}
+
+// Reason is the engine's error code, or the status if it gave none.
+func (e *RefusedError) Reason() string {
+	if e.Code != "" {
+		return e.Code
+	}
+	return fmt.Sprintf("HTTP %d", e.StatusCode)
+}
+
+func refusedError(statusCode int, body []byte) *RefusedError {
+	var parsed struct {
+		Error string `json:"error"`
+	}
+	_ = json.Unmarshal(body, &parsed)
+	return &RefusedError{StatusCode: statusCode, Code: parsed.Error}
+}
+
 // Callbacks holds success/error callbacks for a request
 type Callbacks struct {
 	OnSuccess func(result any)
 	OnError   func(err any)
 }
 
-// Connection manages a WebSocket connection to the server
+// Connection manages a WebSocket connection to the engine
 type Connection struct {
 	host      string
 	secure    bool
-	project   string
 	workspace string
 	sessionID string
 	logger    *slog.Logger
@@ -54,33 +81,32 @@ type Connection struct {
 
 	// Channels
 	sendCh      chan any
-	recvCh      chan serverMessage
+	recvCh      chan engineMessage
 	doneCh      chan struct{}
 	reconnectCh chan struct{}
 }
 
-type serverMessage struct {
+type engineMessage struct {
 	msgType int
 	payload any
 	err     error
 }
 
-// NewConnection creates a new connection to the server
-func NewConnection(host string, secure bool, project, workspace, sessionID string, logger *slog.Logger) *Connection {
+// NewConnection creates a new connection to the engine
+func NewConnection(host string, secure bool, workspace, sessionID string, logger *slog.Logger) *Connection {
 	if logger == nil {
 		logger = slog.Default()
 	}
 	return &Connection{
 		host:        host,
 		secure:      secure,
-		project:     project,
 		workspace:   workspace,
 		sessionID:   sessionID,
 		logger:      logger,
 		requests:    make(map[int]Callbacks),
 		handlers:    make(map[string]func(params []any) error),
 		sendCh:      make(chan any, 100),
-		recvCh:      make(chan serverMessage, 100),
+		recvCh:      make(chan engineMessage, 100),
 		doneCh:      make(chan struct{}),
 		reconnectCh: make(chan struct{}, 1),
 	}
@@ -93,7 +119,7 @@ func (c *Connection) SetOnSession(handler func(executionIDs []string)) {
 	c.onSession = handler
 }
 
-// RegisterHandler registers a handler for a command from the server
+// RegisterHandler registers a handler for a command from the engine
 func (c *Connection) RegisterHandler(command string, handler func(params []any) error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -128,24 +154,18 @@ func (c *Connection) Connect(ctx context.Context) error {
 		Subprotocols: subprotocols,
 	}
 
-	var headers http.Header
-	if c.project != "" {
-		headers = http.Header{"X-Project": {c.project}}
-	}
+	c.logger.Debug("connecting to the engine", "url", u.String())
 
-	c.logger.Debug("connecting to server", "url", u.String())
-
-	conn, resp, err := dialer.DialContext(ctx, u.String(), headers)
+	conn, resp, err := dialer.DialContext(ctx, u.String(), nil)
 	if err != nil {
 		if resp != nil {
 			defer resp.Body.Close()
-			if resp.StatusCode == 409 {
-				body, readErr := io.ReadAll(resp.Body)
-				if readErr == nil {
-					if mismatchErr := checkVersionMismatch(resp.StatusCode, body); mismatchErr != nil {
-						return mismatchErr
-					}
-				}
+			body, _ := io.ReadAll(resp.Body)
+			if mismatchErr := checkVersionMismatch(resp.StatusCode, body); mismatchErr != nil {
+				return mismatchErr
+			}
+			if resp.StatusCode >= 400 && resp.StatusCode < 500 {
+				return refusedError(resp.StatusCode, body)
 			}
 		}
 		return fmt.Errorf("failed to connect: %w", err)
@@ -156,7 +176,7 @@ func (c *Connection) Connect(ctx context.Context) error {
 	c.connected = true
 	c.mu.Unlock()
 
-	c.logger.Debug("connected to server")
+	c.logger.Debug("connected to the engine")
 
 	return nil
 }
@@ -211,20 +231,20 @@ func (c *Connection) readLoop(ctx context.Context) {
 		_, message, err := conn.ReadMessage()
 		if err != nil {
 			select {
-			case c.recvCh <- serverMessage{err: err}:
+			case c.recvCh <- engineMessage{err: err}:
 			case <-ctx.Done():
 			}
 			return
 		}
 
-		msgType, payload, err := ParseServerMessage(message)
+		msgType, payload, err := ParseEngineMessage(message)
 		if err != nil {
 			c.logger.Error("failed to parse message", "error", err)
 			continue
 		}
 
 		select {
-		case c.recvCh <- serverMessage{msgType: msgType, payload: payload}:
+		case c.recvCh <- engineMessage{msgType: msgType, payload: payload}:
 		case <-ctx.Done():
 			return
 		}
@@ -349,7 +369,7 @@ func (c *Connection) handleMessage(msgType int, payload any) error {
 		}
 		c.mu.Unlock()
 		if exists && cb.OnError != nil {
-			cb.OnError(resp.Error)
+			cb.OnError(resp.describe())
 		}
 		return nil
 
@@ -358,7 +378,7 @@ func (c *Connection) handleMessage(msgType int, payload any) error {
 	}
 }
 
-// Notify sends a notification to the server (no response expected)
+// Notify sends a notification to the engine (no response expected)
 func (c *Connection) Notify(request string, params ...any) error {
 	req := Request{
 		Request: request,
@@ -397,7 +417,7 @@ func (c *Connection) NotifyWithCallback(onSent func(), request string, params ..
 	}
 }
 
-// Request sends a request to the server and waits for a response
+// Request sends a request to the engine and waits for a response
 func (c *Connection) Request(ctx context.Context, request string, params ...any) (any, error) {
 	c.mu.Lock()
 	c.lastID++
@@ -440,9 +460,9 @@ func (c *Connection) Request(ctx context.Context, request string, params ...any)
 		return result, nil
 	case err := <-errCh:
 		if e, ok := err.(error); ok {
-			return nil, fmt.Errorf("server error: %w", e)
+			return nil, fmt.Errorf("engine error: %w", e)
 		}
-		return nil, fmt.Errorf("server error: %v", err)
+		return nil, fmt.Errorf("engine error: %v", err)
 	case <-ctx.Done():
 		c.mu.Lock()
 		delete(c.requests, id)

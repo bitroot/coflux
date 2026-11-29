@@ -9,12 +9,12 @@ import (
 // Defaults are set via viper.SetDefault() in cmd/coflux/main.go.
 type Config struct {
 	Host      string        `mapstructure:"host"`
-	Project   string        `mapstructure:"project"`
 	Token     string        `mapstructure:"token"`
 	Secure    *bool         `mapstructure:"secure"`
 	Workspace string        `mapstructure:"workspace"`
 	Team      string        `mapstructure:"team"`
-	Server    ServerConfig  `mapstructure:"server"`
+	Engine    EngineConfig  `mapstructure:"engine"`
+	Server    EngineConfig  `mapstructure:"server"` // Deprecated: the old name of [engine]
 	Worker    WorkerConfig  `mapstructure:"worker"`
 	Blobs     BlobsConfig   `mapstructure:"blobs"`
 	Logs      LogsConfig    `mapstructure:"logs"`
@@ -23,11 +23,13 @@ type Config struct {
 	Output    string        `mapstructure:"output"`
 }
 
-// ServerConfig holds settings for running a local server via `coflux server`.
-type ServerConfig struct {
+// EngineConfig holds settings for running a local engine via `coflux engine`.
+type EngineConfig struct {
 	Port           int      `mapstructure:"port"`
 	DataDir        string   `mapstructure:"data_dir"`
+	Docker         bool     `mapstructure:"docker"`
 	Image          string   `mapstructure:"image"`
+	Binary         string   `mapstructure:"binary"`
 	Project        string   `mapstructure:"project"`
 	PublicHost     string   `mapstructure:"public_host"`
 	Auth           *bool    `mapstructure:"auth"`
@@ -142,7 +144,7 @@ func IsLocalhost(host string) bool {
 		hostname == "127.0.0.1"
 }
 
-// HTTPURL returns the HTTP base URL for the server
+// HTTPURL returns the HTTP base URL for the engine
 func (c *Config) HTTPURL() string {
 	scheme := "http"
 	if c.IsSecure() {
@@ -151,7 +153,7 @@ func (c *Config) HTTPURL() string {
 	return scheme + "://" + c.Host
 }
 
-// WebSocketURL returns the WebSocket URL for the server
+// WebSocketURL returns the WebSocket URL for the engine
 func (c *Config) WebSocketURL() string {
 	scheme := "ws"
 	if c.IsSecure() {

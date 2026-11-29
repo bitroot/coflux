@@ -1,6 +1,6 @@
 # Pools
 
-A _pool_ defines a configuration for automatically launching workers in a workspace. Instead of manually starting workers, you can configure a pool and the server will launch and manage workers on your behalf.
+A _pool_ defines a configuration for automatically launching workers in a workspace. Instead of manually starting workers, you can configure a pool and the engine will launch and manage workers on your behalf.
 
 ## Configuring a pool
 
@@ -14,7 +14,11 @@ coflux pools create mypool --type process \
 
 ### Launcher types
 
-Each pool has a _launcher_ that determines how workers are started. The server must be configured to allow the relevant launcher type (`COFLUX_LAUNCHER_TYPES`).
+Each pool has a _launcher_ that determines how workers are started. The engine must be configured to allow the relevant launcher type (`COFLUX_LAUNCHER_TYPES`).
+
+:::note[Coflux Cloud]
+On Coflux Cloud, pools can use the Kubernetes, ECS and Lambda launchers (not Docker or process, which need a machine of the engine's own), and launched workers connect back to the project's own host unless `engineHost` says otherwise. The engine has no credentials of its own there, so an ECS or Lambda pool needs `credentialsSecret`, optionally with `roleArn` to assume a role with those credentials. A Kubernetes pool needs `apiServer`, and the API server needs a publicly trusted certificate: `caCert` and `insecure` aren't supported, and a launch with either fails as `launch_tls_unsupported`.
+:::
 
 #### Docker launcher
 
@@ -33,10 +37,10 @@ coflux pools create mypool --type docker \
 | `dockerHost` | Docker host (default: local socket) |
 | `networkMode` | Container network mode (default: `host`) |
 
-The default `host` network mode lets workers reach a server running on the same
+The default `host` network mode lets workers reach an engine running on the same
 machine without further configuration. It isn't available on Docker Desktop,
 where containers run inside a VM — there, set `networkMode` to `bridge` and
-point `serverHost` at `host.docker.internal`.
+point `engineHost` at `host.docker.internal`.
 
 #### Process launcher
 
@@ -64,11 +68,11 @@ Launches workers as Kubernetes Jobs:
 coflux pools create mypool --type kubernetes \
   --set image=myorg/myapp:latest \
   --set namespace=coflux-workers \
-  --set serverHost=coflux-server.coflux.svc:7777 \
+  --set engineHost=coflux-engine.coflux.svc:7777 \
   --modules myapp.workflows
 ```
 
-When the Coflux server runs inside Kubernetes, it automatically uses in-cluster authentication. For external servers, provide the API server URL and name a [secret](#secrets) holding a bearer token:
+When the Coflux engine runs inside Kubernetes, it automatically uses in-cluster authentication. For an engine outside the cluster, provide the API server URL and name a [secret](#secrets) holding a bearer token:
 
 ```bash
 coflux secrets set k8s-token --workspaces '*' < /path/to/token
@@ -77,7 +81,7 @@ coflux pools create mypool --type kubernetes \
   --set image=myorg/myapp:latest \
   --set apiServer=https://my-cluster.example.com:6443 \
   --set tokenSecret=k8s-token \
-  --set serverHost=coflux.example.com:7777 \
+  --set engineHost=coflux.example.com:7777 \
   --modules myapp.workflows
 ```
 
@@ -87,7 +91,7 @@ coflux pools create mypool --type kubernetes \
 | `namespace` | Kubernetes namespace (default: `default`) |
 | `apiServer` | Kubernetes API server URL (default: in-cluster) |
 | `tokenSecret` | Name of the secret holding the bearer token |
-| `caCert` | Path, on the server's host, to a CA certificate file for TLS verification |
+| `caCert` | Path, on the engine's host, to a CA certificate file for TLS verification |
 | `insecure` | Skip TLS verification |
 | `serviceAccount` | Service account for launched pods |
 | `imagePullPolicy` | Image pull policy (`Always`, `IfNotPresent`, `Never`) |
@@ -117,7 +121,7 @@ coflux pools create mypool --type ecs \
   --set region=eu-west-2 \
   --set subnets='["subnet-0123", "subnet-4567"]' \
   --set securityGroups=sg-0123 \
-  --set serverHost=coflux.example.com \
+  --set engineHost=coflux.example.com \
   --modules myapp.workflows
 ```
 
@@ -128,7 +132,7 @@ modules to host and its environment to the worker's connection details.
 So the container should run the Coflux worker with the modules left to
 the command — an `ENTRYPOINT` of `coflux worker --adapter ...`, say.
 
-Workers connect out to the server, so a task needs a route to it and
+Workers connect out to the engine, so a task needs a route to it and
 nothing needs to reach the task: a public IP (`assignPublicIp`) in a
 public subnet, or a NAT gateway from a private one.
 
@@ -141,7 +145,7 @@ aws configure export-credentials --profile sandbox |\n  coflux secrets set aws-s
 coflux pools update mypool --set credentialsSecret=aws-sandbox
 ```
 
-Without one, credentials come from the server's surroundings the way the
+Without one, credentials come from the engine's surroundings the way the
 AWS SDKs look: `AWS_ACCESS_KEY_ID` and friends in its environment, a web
 identity token (`AWS_WEB_IDENTITY_TOKEN_FILE` and `AWS_ROLE_ARN`, as EKS
 sets for a pod whose service account has a role), its ECS task role, or
@@ -149,7 +153,7 @@ its EC2 instance profile.
 
 Either way, `roleArn` names a role to assume with them before ECS is
 called, with `roleExternalId` if the role's trust policy asks for one - so a
-server in one account can launch into another, or a pool can be held to a
+engine in one account can launch into another, or a pool can be held to a
 role that reaches only its cluster:
 
 ```bash
@@ -208,7 +212,7 @@ Launches workers as AWS Lambda invocations:
 coflux pools create fn --type lambda \
   --set function=coflux-worker \
   --set region=eu-west-2 \
-  --set serverHost=coflux.example.com \
+  --set engineHost=coflux.example.com \
   --modules myapp.workflows
 ```
 
@@ -233,17 +237,17 @@ by everything in the account, so set it with that in mind.
 
 An invocation can't be stopped from outside. A worker is asked to leave
 over its connection like any other, and the function's timeout is the hard
-limit. The server knows when that is, so it doesn't give a worker work in
+limit. The engine knows when that is, so it doesn't give a worker work in
 its last 30 seconds, and caps what it does give it to finish 10 seconds
 before the end: an execution with no timeout of its own, or a longer one,
 times out cleanly rather than being lost with the invocation. So the
 function's timeout has to be at least 60 seconds, which leaves time to
 start and to do some work; a function with a shorter one isn't launched.
 
-Workers connect out to the server, so the function needs a route to it: a
+Workers connect out to the engine, so the function needs a route to it: a
 function outside a VPC has one; one inside a VPC needs a NAT gateway.
 
-Credentials work as for ECS: `credentialsSecret`, or the server's
+Credentials work as for ECS: `credentialsSecret`, or the engine's
 surroundings, then `roleArn` if set. The identity calling Lambda needs
 `lambda:InvokeFunction` and `lambda:GetFunctionConfiguration` on the
 function. A failed invocation carries the tail of the function's log,
@@ -273,15 +277,15 @@ These fields apply to all launcher types:
 | `maxWorkers` | The most workers the pool has at once (default: 10 for `demand`, otherwise unlimited) |
 | `maxExecutions` | How many executions a worker takes before it's stopped; `1` makes workers single-use (default: unlimited) |
 | `maxDuration` | Executions whose timeout is longer than this aren't sent to the pool, as a duration (default: none) |
-| `serverHost` | Server host override for launched workers |
-| `serverSecure` | Use TLS for server connection |
+| `engineHost` | Engine host override for launched workers (formerly `serverHost`, still accepted) |
+| `engineSecure` | Use TLS for engine connection (formerly `serverSecure`, still accepted) |
 | `adapter` | Adapter command |
 | `concurrency` | Maximum concurrent executions per worker |
 | `env` | Environment variables (e.g., `--set env.KEY=VALUE`) |
 | `envSecrets` | Environment variables set from secrets (e.g., `--set envSecrets.API_KEY=api-key`) |
 
 When a worker is to be stopped - it has sat idle for `idleTimeout`, or
-its pool has been disabled or deleted - the server asks it to exit over
+its pool has been disabled or deleted - the engine asks it to exit over
 its own connection, and the worker drains and leaves as it does on
 SIGTERM. The launcher is only asked to stop it if the worker isn't
 connected, or hasn't gone within 30 seconds; so a worker still leaves
@@ -329,7 +333,7 @@ module list.
 ## Secrets
 
 Anything a pool needs that mustn't be written down — an API key for workers,
-a cluster token, cloud credentials — is a _secret_: stored by the server,
+a cluster token, cloud credentials — is a _secret_: stored by the engine,
 encrypted, and referred to by name. A pool's configuration, `pools get`, and
 `pools export` only ever carry the name.
 

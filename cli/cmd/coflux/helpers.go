@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/bitroot/coflux/cli/internal/api"
@@ -13,9 +14,30 @@ import (
 	"github.com/spf13/viper"
 )
 
-const studioURL = "https://studio.coflux.com"
+// getStudioURL returns the Studio to log in to, and to get project tokens
+// from: COFLUX_STUDIO_URL, or the default.
+func getStudioURL() string {
+	if url := strings.TrimRight(os.Getenv("COFLUX_STUDIO_URL"), "/"); url != "" {
+		return url
+	}
+	return auth.DefaultStudioURL
+}
 
-// resolveToken resolves the authentication token (either direct or via Studio)
+// studioName is how a Studio is named in messages: the default needs no more
+// than that it's Studio, and any other is said by its URL.
+func studioName(url string) string {
+	if url == auth.DefaultStudioURL {
+		return "Studio"
+	}
+	return "Studio at " + url
+}
+
+// resolveToken resolves the token to send to the engine: one that's given, or
+// with a team, a project token from Studio. With neither, an engine with
+// authentication off needs none. One that wants a token is asked for at
+// Studio, if it's logged in to, which knows whether just one of the user's
+// teams has a project at the host. Studio isn't asked about an engine that
+// lets a request in without a token, so it's told nothing of those.
 func resolveToken() (string, error) {
 	token := getToken()
 	if token != "" {
@@ -24,18 +46,43 @@ func resolveToken() (string, error) {
 
 	team := getTeam()
 	if team != "" {
-		url := os.Getenv("COFLUX_STUDIO_URL")
-		if url == "" {
-			url = studioURL
-		}
+		url := getStudioURL()
 		token, err := auth.GetProjectToken(team, getHost(), url, 60)
-		if errors.Is(err, auth.ErrNoToken) || errors.Is(err, auth.ErrTokenInvalid) {
-			return "", fmt.Errorf("%s (run 'coflux login' to authenticate)", err)
+		if errors.Is(err, auth.ErrNoToken) {
+			return "", fmt.Errorf("not logged in to %s (run 'coflux login' to authenticate)", studioName(url))
+		}
+		if errors.Is(err, auth.ErrTokenInvalid) {
+			return "", fmt.Errorf("the login to %s is invalid or has expired (run 'coflux login' to authenticate)", studioName(url))
+		}
+		// The login's good, but Studio won't give a token for this: it says why.
+		var refused *auth.RefusedError
+		if errors.As(err, &refused) {
+			hint := ""
+			if refused.LoginRequired() {
+				hint = " (run 'coflux login' to authenticate)"
+			}
+			return "", fmt.Errorf("%s gave no token for team %s at %s: %s%s", studioName(url), team, getHost(), refused, hint)
 		}
 		return token, err
 	}
 
-	return "", nil
+	host, url := getHost(), getStudioURL()
+	if creds, err := auth.LoadCredentials(url); host == "" || err != nil || creds == nil {
+		return "", nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if !api.NewClient(host, isSecure(), "").WantsToken(ctx) {
+		return "", nil
+	}
+	token, err := auth.GetProjectToken("", host, url, 60)
+	// Studio can't tell which team it's for, which is something to be told.
+	// Whatever else stops it giving one, the engine's refusal says what to do.
+	var refused *auth.RefusedError
+	if errors.As(err, &refused) && refused.Code == "team_required" {
+		return "", fmt.Errorf("%s: set a team (--team, COFLUX_TEAM, or team in coflux.toml), or give a token (--token)", refused)
+	}
+	return token, nil
 }
 
 // newClient creates a new API client with resolved config
@@ -44,7 +91,7 @@ func newClient() (*api.Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	return api.NewClient(getHost(), isSecure(), token, getProject()), nil
+	return api.NewClient(getHost(), isSecure(), token), nil
 }
 
 // requireWorkspace returns the workspace name or an error if not set

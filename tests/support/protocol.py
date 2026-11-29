@@ -296,7 +296,7 @@ def checkpoint_update_notification(execution_id, set_=None, reset=None):
 
 
 def flush_request(request_id, execution_id):
-    """Build a flush request — responds once buffered state reaches the server."""
+    """Build a flush request — responds once buffered state reaches the engine."""
     return {
         "id": request_id,
         "method": "flush",
@@ -315,12 +315,12 @@ def register_group_notification(execution_id, group_id, name=None, concurrency=N
     return {"method": "register_group", "params": params}
 
 
-# --- Stream messages (producer side: adapter → server) ---
+# --- Stream messages (producer side: adapter → engine) ---
 
 
 def stream_register(execution_id, position, buffer=None, timeout_ms=None):
     """Register the execution's ``position``-th stream. A request: the
-    server replies with ``{"id", "index", "head"}`` — the stream's id,
+    engine replies with ``{"id", "index", "head"}`` — the stream's id,
     its index within the step (what appends and closes carry), and the
     last sequence already in it (``-1`` for a new stream, or the resume
     point when the registration continues a stream a suspended
@@ -373,11 +373,11 @@ def stream_close(execution_id, index, error=None):
     return {"method": "stream_close", "params": params}
 
 
-# --- Stream messages (consumer side: adapter → server) ---
+# --- Stream messages (consumer side: adapter → engine) ---
 
 
 # Delivery window used by tests that don't care about backpressure.
-# Large enough that the server never withholds items, so tests written
+# Large enough that the engine never withholds items, so tests written
 # before credit-gating behave as they did.
 DEFAULT_PREFETCH = 1000
 
@@ -392,7 +392,7 @@ def stream_subscribe(
 ):
     """Subscribe to a stream by its id (see ``stream_id_for``).
 
-    ``prefetch`` bounds how many items the server will push beyond what
+    ``prefetch`` bounds how many items the engine will push beyond what
     has been acknowledged via ``stream_ack``.
 
     (The reconnect-resume path, where the CLI restates the credit
@@ -480,3 +480,16 @@ def submit_input_request(
     if initial is not None:
         params["initial"] = initial
     return {"id": request_id, "method": "submit_input", "params": params}
+
+
+def define_metric_notification(execution_id, key, definition=None):
+    """``definition`` is as the adapter sends it: snake_case keys, any
+    omitted."""
+    return {
+        "method": "define_metric",
+        "params": {
+            "execution_id": execution_id,
+            "key": key,
+            "definition": definition or {},
+        },
+    }
