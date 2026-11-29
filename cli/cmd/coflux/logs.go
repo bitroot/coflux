@@ -67,17 +67,21 @@ func buildExecutionLabelMap(data map[string]any) map[string]executionLabel {
 			stepNum = stepID[idx+1:]
 		}
 
-		executions, _ := s["executions"].(map[string]any)
-		for attempt, execData := range executions {
-			e, ok := execData.(map[string]any)
-			if !ok {
-				continue
-			}
-			if eid, ok := e["executionId"].(string); ok {
-				labels[eid] = executionLabel{
-					Target:  module + "/" + target,
-					StepNum: stepNum,
-					Attempt: attempt,
+		// Every attempt is summarised under "attempts"; only the expanded
+		// one is under "executions", which older engines had alone.
+		for _, field := range []string{"attempts", "executions"} {
+			attempts, _ := s[field].(map[string]any)
+			for attempt, execData := range attempts {
+				e, ok := execData.(map[string]any)
+				if !ok {
+					continue
+				}
+				if eid, ok := e["executionId"].(string); ok {
+					labels[eid] = executionLabel{
+						Target:  module + "/" + target,
+						StepNum: stepNum,
+						Attempt: attempt,
+					}
 				}
 			}
 		}

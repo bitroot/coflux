@@ -1,11 +1,10 @@
-// The data plane's logic: logs, metrics, live delivery, retention and blob
-// ranges, on a fake clock.
+// The data plane's logic: logs, metrics, live delivery and retention, on a fake
+// clock; and rotating logs, which only the host does.
 
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import { join } from "node:path";
 import { test } from "node:test";
 import {
-  type BlobStore,
   type Grant,
   Hub,
   type Response,
@@ -14,10 +13,9 @@ import {
   type Tail,
   type TelemetryRequest,
   TelemetryService,
-  parseRange,
-  serveBlob,
 } from "@coflux/data";
 import { NodeSql } from "../src/sql.ts";
+import { TOKEN, send, server } from "./host.ts";
 
 const DAY = 24 * 60 * 60 * 1000;
 const ALL: Grant = { workspaces: "*" };
@@ -152,6 +150,8 @@ test("logs are stored and read back in order, a page at a time", () => {
     "the old cursor form is accepted",
   );
   assert.equal(data.logs({ run: "R2" }).body.logs.length, 0);
+  // There are no partitions for `from` to skip, so it's accepted and changes nothing.
+  assert.deepEqual(data.logs({ run: "R1", from: String(Number.MAX_SAFE_INTEGER) }).body, body);
   assert.equal(data.count("templates"), 3);
   data.log([message("a"), message("a")]);
   assert.equal(data.count("templates"), 3, "a template is stored once");
@@ -226,6 +226,8 @@ test("a batch that isn't valid is refused, as before", () => {
     ],
   };
   assert.equal(post({ messages: [message("x", { values: { v: blob } })] }).status, 200);
+  const unknown = { ...blob, references: [{ type: "other", id: "x" }] };
+  assert.equal(post({ messages: [message("x", { values: { v: unknown } })] }).status, 400);
   assert.equal(post({ messages: [message("x", { template: null })] }).status, 200);
   assert.deepEqual(parsed(data.request("logs", "GET", {})).body, { error: "run_required" });
   assert.equal(parsed(data.request("logs", "DELETE", {})).status, 405);
@@ -344,10 +346,9 @@ test("metrics are stored and read by run or execution, by key, and live", () => 
   assert.deepEqual(get({ run: "R1", keys: "acc,other" }).metrics.length, 1);
   assert.deepEqual(get({ run: "R1" }, { workspaces: ["W2"] }).metrics, []);
   assert.deepEqual(get({}), { error: "run_or_execution_required" });
-  assert.deepEqual(post([metric("loss", Number.NaN, 1)]).body.details, {
-    field: "entries",
-    reason: "invalid entry structure",
-  });
+  for (const entry of [metric("loss", Number.NaN, 1), null, [metric("loss", 1, 1)]]) {
+    assert.deepEqual(post([entry]).body.details, { field: "entries", reason: "invalid entry structure" });
+  }
   assert.equal(post([metric("x", 1, 1, { workspaceId: "W2" })], { workspaces: ["W1"] }).status, 403);
 
   const tail = data.tail("metrics", { run: "R1", keys: "loss" });
@@ -407,78 +408,34 @@ test("no retention keeps everything", () => {
   assert.equal(data.count("messages"), 1);
 });
 
-test("byte ranges are parsed as before", () => {
-  const range = (header: string | undefined, size = 1000) => parseRange(header, size);
-  assert.deepEqual(range(undefined), { type: "none" });
-  assert.deepEqual(range("bytes=0-9"), { type: "range", first: 0, last: 9 });
-  assert.deepEqual(range("bytes=990-"), { type: "range", first: 990, last: 999 });
-  assert.deepEqual(range("bytes=-10"), { type: "range", first: 990, last: 999 });
-  assert.deepEqual(range("bytes=-5000"), { type: "range", first: 0, last: 999 });
-  assert.deepEqual(range("bytes=990-5000"), { type: "range", first: 990, last: 999 });
-  assert.deepEqual(range("bytes=1000-"), { type: "unsatisfiable" });
-  assert.deepEqual(range("bytes=-0"), { type: "unsatisfiable" });
-  assert.deepEqual(range("bytes=0-", 0), { type: "unsatisfiable" });
-  for (const header of ["bytes=5-2", "items=0-1", "bytes=0-1,5-6", "bytes=abc", "bytes=-"]) {
-    assert.deepEqual(range(header), { type: "none" }, header);
-  }
-});
+test("rotating logs applies retention there and then, and what's kept stays in order with what follows", async () => {
+  const { port, dataDir, stop } = await server({}, { telemetry: { retentionMs: DAY } });
+  try {
+    const headers = { host: "p1.localhost", authorization: `Bearer ${TOKEN}`, "content-type": "application/json" };
+    const post = (path: string, body: unknown) =>
+      send(port, path, { method: "POST", headers, body: Buffer.from(JSON.stringify(body)) });
+    const log = (templates: string[], timestamp: number) =>
+      post("/logs", { messages: templates.map((template, i) => message(template, { timestamp: timestamp + i })) });
+    const templates = async () =>
+      JSON.parse((await send(port, "/logs?run=R1", { headers })).body).logs.map((l: any) => l.template);
 
-class MemoryBlobs implements BlobStore<Uint8Array> {
-  readonly blobs = new Map<string, Uint8Array>();
-  async head(key: string) {
-    const blob = this.blobs.get(key);
-    return blob ? { size: blob.length } : null;
-  }
-  async get(key: string, range?: { offset: number; length: number }) {
-    const blob = this.blobs.get(key);
-    if (!blob) return null;
-    return range ? blob.subarray(range.offset, range.offset + range.length) : blob;
-  }
-  async put(key: string, body: Uint8Array) {
-    if (createHash("sha256").update(body).digest("hex") !== key) return false;
-    this.blobs.set(key, body);
-    return true;
-  }
-}
+    assert.equal((await log(["old", "kept0", "kept1"], 10)).status, 200);
+    // Retention goes by when an entry arrived, which only the store knows.
+    const sql = new NodeSql(join(dataDir, "projects", "p1", "telemetry.sqlite"));
+    sql.run("UPDATE messages SET created_at = ? WHERE timestamp = 10", Date.now() - 2 * DAY);
+    sql.close();
+    // A write only looks for what's past retention now and then, and it's just
+    // looked.
+    assert.equal((await log(["kept2"], 20)).status, 200);
+    assert.deepEqual(await templates(), ["old", "kept0", "kept1", "kept2"]);
 
-test("blobs are served whole, by range, or refused, as before", async () => {
-  const store = new MemoryBlobs();
-  const body = new TextEncoder().encode("hello, blobs");
-  const key = createHash("sha256").update(body).digest("hex");
-  const serve = (method: string, k: string, range?: string, b = body) =>
-    serveBlob(store, { method, key: k, range, body: () => b });
-
-  assert.deepEqual(await serve("PUT", "abc"), {
-    status: 400,
-    headers: { "content-type": "application/json" },
-    body: '{"error":"invalid_key"}',
-  });
-  assert.equal((await serve("PUT", "0".repeat(64))).body, '{"error":"hash_mismatch"}');
-  assert.deepEqual(await serve("PUT", key), { status: 204, headers: {} });
-  assert.equal(store.blobs.size, 1);
-
-  const whole = await serve("GET", key);
-  assert.equal(whole.status, 200);
-  assert.equal(whole.body, body);
-  assert.deepEqual(whole.headers, { "accept-ranges": "bytes", "content-length": "12" });
-  const head = await serve("HEAD", key);
-  assert.deepEqual(head, { status: 200, headers: whole.headers });
-  const part = await serve("GET", key, "bytes=-5");
-  assert.equal(part.status, 206);
-  assert.equal(new TextDecoder().decode(part.body as Uint8Array), "blobs");
-  assert.deepEqual(part.headers, {
-    "accept-ranges": "bytes",
-    "content-length": "5",
-    "content-range": "bytes 7-11/12",
-  });
-  assert.deepEqual(await serve("GET", key, "bytes=12-"), {
-    status: 416,
-    headers: { "content-range": "bytes */12" },
-    body: "",
-  });
-  assert.deepEqual(await serve("GET", "z".repeat(64)), { status: 404, headers: {}, body: "Not found" });
-  assert.deepEqual(await serve("HEAD", "0".repeat(64)), { status: 404, headers: {} });
-  assert.equal((await serve("DELETE", key)).status, 405);
+    assert.equal((await post("/api/rotate_logs", {})).status, 204);
+    assert.deepEqual(await templates(), ["kept0", "kept1", "kept2"]);
+    assert.equal((await log(["after"], 30)).status, 200);
+    assert.deepEqual(await templates(), ["kept0", "kept1", "kept2", "after"]);
+  } finally {
+    stop();
+  }
 });
 
 test("the hub delivers to each run's subscribers only", () => {

@@ -1,7 +1,9 @@
 package main
 
 import (
+	"encoding/json"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -44,5 +46,44 @@ func TestListRuns(t *testing.T) {
 	}
 	if by := listRuns(data, "other", "")[0].createdBy; by != "user u1" {
 		t.Errorf("createdBy = %q, want %q", by, "user u1")
+	}
+}
+
+func TestRunsListShowsRecentRuns(t *testing.T) {
+	engine := capturedEngine(t)
+	runs := fixture(t, "runs")
+	runs["Rnew"] = map[string]any{"id": "Rnew", "module": "test", "target": "asks", "createdAt": 1795984800000.0, "active": "running", "outcome": nil,
+		"createdBy": map[string]any{"type": "token", "externalId": "t1"}}
+	engine.Topic("workspaces/"+capturedWorkspace+"/runs", runs)
+
+	got := lines(mustRunCLI(t, engine, "runs", "list"))
+	want := []string{
+		"ID    Workflow   Status     Started                  Started by",
+		"Rnew  test/asks  running    2026-11-29 20:40:00 UTC  token t1",
+		"Rybc  test/main  completed  2026-11-29 20:38:32 UTC  -",
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("output = %q, want %q", got, want)
+	}
+
+	var listed []map[string]any
+	if err := json.Unmarshal([]byte(mustRunCLI(t, engine, "runs", "list", "--status", "completed", "-o", "json")), &listed); err != nil {
+		t.Fatal(err)
+	}
+	if len(listed) != 1 || listed[0]["id"] != "Rybc" {
+		t.Errorf("output = %v", listed)
+	}
+
+	if got := mustRunCLI(t, engine, "runs", "list", "--module", "other"); got != "No matching runs.\n" {
+		t.Errorf("output = %q", got)
+	}
+	if run := runCLI(t, engine, "runs", "list", "--status", "done"); run.err == nil || !strings.HasPrefix(run.err.Error(), `invalid status "done"`) {
+		t.Errorf("err = %v", run.err)
+	}
+
+	engine = capturedEngine(t)
+	engine.Topic("workspaces/"+capturedWorkspace+"/runs", map[string]any{})
+	if got := mustRunCLI(t, engine, "runs", "list"); got != "No runs.\n" {
+		t.Errorf("output = %q", got)
 	}
 }

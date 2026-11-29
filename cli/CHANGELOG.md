@@ -32,6 +32,16 @@ Fixes:
 - Sends each target's timeout from `manifests register`.
 - Prints the right dates in `inputs list` and `inputs inspect`.
 - Lists inputs newest first in `inputs list`, with each one's title in place of two columns that were always empty.
+- Keeps a target's stream buffer and timeout in `manifests register`.
+- Takes the latest attempt by its number, so that attempt 10 comes after attempt 9, and orders steps by number in the run tree and `queue`.
+- Shows the result of any attempt with `runs result <run>:<step>:<attempt>`, not only the latest.
+- Labels each attempt's logs with its step and attempt in `logs`.
+- Counts what a worker is running now as its load in `sessions list` and `queue`, rather than every execution it has been given.
+- Prints the new execution's ID from `runs rerun` when it isn't on a terminal.
+- Keeps tables aligned when a value has characters outside ASCII.
+- Lists pools, assets, workspaces and tokens in a fixed order.
+- Passes on an awaited execution that was abandoned or crashed, rather than reporting a select error.
+- Cleans up executor processes that have finished, which were left as zombies holding file descriptors.
 
 ## 0.12.0
 

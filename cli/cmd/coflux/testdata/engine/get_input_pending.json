@@ -1,0 +1,12 @@
+{
+  "actions": null,
+  "createdAt": 1795984714875,
+  "initial": null,
+  "key": null,
+  "placeholders": {},
+  "requires": {},
+  "response": null,
+  "schema": "{\"type\": \"string\"}",
+  "template": "What is your name?",
+  "title": "Name"
+}

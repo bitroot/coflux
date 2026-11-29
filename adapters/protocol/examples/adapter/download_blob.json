@@ -1,0 +1,11 @@
+{
+  "id": 2,
+  "method": "download_blob",
+  "params": {
+    "execution_id": "Rfnw:9:1",
+    "blob_key": "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
+    "target_path": "/tmp/tmpq2x8k1/range",
+    "offset": 1,
+    "length": 3
+  }
+}

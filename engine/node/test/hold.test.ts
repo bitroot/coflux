@@ -87,6 +87,31 @@ test("a hold is the host's to keep: an engine built without it gives out what wa
   assert.deepEqual(released.executes("b"), [executionId]);
 });
 
+test("an engine started on hold lets what was running submit and finish, and gives out what it submitted once started without", () => {
+  const { harness, workspace } = setup();
+  const session = harness.worker("a", workspace, ["ok", "child"], { concurrency: 0 });
+  const { runId, executionId: root } = harness.submit(workspace);
+
+  const held = new Harness(false, { hold: { reason: "maintenance" } }, harness.sql);
+  held.reconnect("a", workspace, session);
+  const child = held.child("a", root, "child");
+  assert.deepEqual(held.executes("a"), []);
+  assert.deepEqual(dependencies(held, workspace, child), [{ type: "hold", reason: "maintenance" }]);
+  const refused = { status: 403, body: { error: "held", details: { reason: "maintenance" } } };
+  const run = { workspaceId: workspace, module: "test", target: "ok", arguments: [] };
+  assert.deepEqual(held.request("submit_workflow", run), refused);
+  assert.deepEqual(held.request("rerun_step", { workspaceId: workspace, stepId: `${runId}:1` }), refused);
+  held.finish("a", root, "done");
+  assert.equal(held.result(workspace, runId).value.data, "done");
+  assert.deepEqual(held.executes("a"), []);
+
+  const released = new Harness(false, {}, harness.sql);
+  released.reconnect("a", workspace, session);
+  assert.deepEqual(released.executes("a"), [child]);
+  const { executionId } = released.submit(workspace);
+  assert.deepEqual(released.executes("a"), [child, executionId]);
+});
+
 test("a queue's reason for waiting comes and goes with the hold, for whoever's watching", () => {
   const { harness, workspace } = setup();
   const root = parent(harness, workspace);

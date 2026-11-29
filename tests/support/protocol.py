@@ -25,26 +25,21 @@ def decode_message(line: bytes) -> dict:
     return json.loads(line)
 
 
-def ready_message(version=None) -> dict:
-    if version is None:
-        version = _default_api_version()
-    return {"method": "ready", "params": {"version": version}}
+def ready_message() -> dict:
+    return {"method": "ready", "params": {"version": _default_api_version()}}
 
 
-def execution_result(execution_id, value=None, format="json"):
-    result = None
-    if value is not None:
-        result = {"type": "inline", "format": format, "value": value}
+def execution_result(execution_id, value=None):
+    """A result, always as a full value, as a real adapter sends it: no value
+    is ``value: null``."""
     return {
         "method": "execution_result",
-        "params": {"execution_id": execution_id, "result": result},
+        "params": {"execution_id": execution_id, "result": inline_value(value)},
     }
 
 
 def execution_error(execution_id, error_type, message, traceback="", retryable=None):
-    error = {"type": error_type, "message": message}
-    if traceback:
-        error["traceback"] = traceback
+    error = {"type": error_type, "message": message, "traceback": traceback}
     if retryable is not None:
         error["retryable"] = retryable
     return {
@@ -60,37 +55,27 @@ def submit_execution_request(
     target,
     arguments,
     *,
-    type=None,
     cache=None,
-    memo=None,
     group_id=None,
     delay=None,
-    retries=None,
     requires=None,
     defer_config=None,
     concurrency_config=None,
     recurrent=False,
-    wait_for=None,
-    timeout=0,
 ):
     params = {
         "execution_id": execution_id,
         "module": module,
         "target": target,
         "arguments": arguments,
+        "type": "task",
     }
-    if type is not None:
-        params["type"] = type
     if cache is not None:
         params["cache"] = cache
-    if memo is not None:
-        params["memo"] = memo
     if group_id is not None:
         params["group_id"] = group_id
     if delay is not None:
         params["delay_ms"] = delay
-    if retries is not None:
-        params["retries"] = retries
     if requires is not None:
         params["requires"] = requires
     if defer_config is not None:
@@ -99,21 +84,10 @@ def submit_execution_request(
         params["concurrency"] = concurrency_config
     if recurrent:
         params["recurrent"] = True
-    if wait_for is not None:
-        params["wait_for"] = wait_for
-    if timeout:
-        params["timeout_ms"] = timeout
     return {"id": request_id, "method": "submit_execution", "params": params}
 
 
-def select_request(
-    request_id,
-    execution_id,
-    handles,
-    timeout_ms=None,
-    suspend=True,
-    cancel_remaining=False,
-):
+def select_request(request_id, execution_id, handles, timeout_ms=None, suspend=True):
     """Build a select request.
 
     handles is a list of dicts like ``{"type": "execution"|"input", "id": "..."}``.
@@ -125,8 +99,6 @@ def select_request(
     }
     if timeout_ms is not None:
         params["timeout_ms"] = timeout_ms
-    if cancel_remaining:
-        params["cancel_remaining"] = cancel_remaining
     return {
         "id": request_id,
         "method": "select",
@@ -169,9 +141,8 @@ def log_message(execution_id, level, message, values=None):
     matching the adapter protocol (0=debug, 1=stdout, 2=info, 3=stderr,
     4=warning, 5=error).
 
-    values is an optional dict mapping placeholder keys to wire-format
-    values: {"key": ["raw", data, refs]} where refs is a list of
-    reference arrays processed by the worker's processLogValue.
+    values is an optional dict mapping placeholder names to values in the
+    adapter's wire form (see ``inline_value``).
     """
     if isinstance(level, str):
         level = _LEVEL_MAP[level]
@@ -190,7 +161,7 @@ def log_message(execution_id, level, message, values=None):
 
 def json_args(*values):
     """Build an arguments list from plain values."""
-    return [{"type": "inline", "format": "json", "value": v} for v in values]
+    return [inline_value(v) for v in values]
 
 
 def cancel_request(request_id, execution_id, handles):
@@ -251,7 +222,7 @@ def get_asset_request(request_id, execution_id, asset_id):
 
 def inline_value(value, references=None):
     """A value in the adapter's wire form: encoded JSON data plus the
-    references it points at (``["asset", id]``, ``["execution", id]``...)."""
+    references it points at (see ``asset_reference``)."""
     return {
         "type": "inline",
         "format": "json",
@@ -260,9 +231,10 @@ def inline_value(value, references=None):
     }
 
 
-def asset_value(asset_id):
-    """A value that is just an asset: one reference, pointed at."""
-    return inline_value({"type": "ref", "index": 0}, [["asset", asset_id]])
+def asset_reference(asset_id):
+    """An asset reference as an adapter writes one when it knows nothing but
+    the id: ``null`` for the name, count and size."""
+    return ["asset", asset_id, None, None, None]
 
 
 def catalog_publish_request(request_id, execution_id, path, value):
@@ -271,10 +243,8 @@ def catalog_publish_request(request_id, execution_id, path, value):
     return {"id": request_id, "method": "catalog_publish", "params": params}
 
 
-def catalog_get_request(request_id, execution_id, path, number=None):
+def catalog_get_request(request_id, execution_id, path):
     params = {"execution_id": execution_id, "path": path}
-    if number is not None:
-        params["number"] = number
     return {"id": request_id, "method": "catalog_get", "params": params}
 
 
@@ -286,10 +256,7 @@ def checkpoint_update_notification(execution_id, set_=None, reset=None):
     """
     params = {"execution_id": execution_id}
     if set_:
-        params["set"] = {
-            name: {"type": "inline", "format": "json", "value": value}
-            for name, value in set_.items()
-        }
+        params["set"] = {name: inline_value(value) for name, value in set_.items()}
     if reset:
         params["reset"] = list(reset)
     return {"method": "checkpoint_update", "params": params}
@@ -306,10 +273,8 @@ def flush_request(request_id, execution_id):
 
 def register_group_notification(execution_id, group_id, name=None, concurrency=None):
     """``concurrency`` caps how many of the group's children run at once;
-    omitted (or 0) means no limit."""
-    params = {"execution_id": execution_id, "group_id": group_id}
-    if name is not None:
-        params["name"] = name
+    omitted means no limit. ``name`` is always sent, ``null`` when unset."""
+    params = {"execution_id": execution_id, "group_id": group_id, "name": name}
     if concurrency is not None:
         params["concurrency"] = concurrency
     return {"method": "register_group", "params": params}
@@ -318,7 +283,7 @@ def register_group_notification(execution_id, group_id, name=None, concurrency=N
 # --- Stream messages (producer side: adapter → engine) ---
 
 
-def stream_register(execution_id, position, buffer=None, timeout_ms=None):
+def stream_register(execution_id, position, buffer=None):
     """Register the execution's ``position``-th stream. A request: the
     engine replies with ``{"id", "index", "head"}`` — the stream's id,
     its index within the step (what appends and closes carry), and the
@@ -328,8 +293,6 @@ def stream_register(execution_id, position, buffer=None, timeout_ms=None):
     params = {"execution_id": execution_id, "position": position}
     if buffer is not None:
         params["buffer"] = buffer
-    if timeout_ms is not None:
-        params["timeout_ms"] = timeout_ms
     return {"method": "stream_register", "params": params}
 
 
@@ -341,7 +304,7 @@ def stream_id_for(execution_id, index):
     return f"{step_id}_{index}"
 
 
-def stream_append(execution_id, index, sequence, value, format="json"):
+def stream_append(execution_id, index, sequence, value):
     """Append an item to a stream. ``value`` is the raw JSON value.
 
     ``index`` identifies the stream within its step; ``sequence``
@@ -355,12 +318,7 @@ def stream_append(execution_id, index, sequence, value, format="json"):
             "execution_id": execution_id,
             "index": index,
             "sequence": sequence,
-            "value": {
-                "type": "inline",
-                "format": format,
-                "value": value,
-                "references": [],
-            },
+            "value": inline_value(value),
         },
     }
 
@@ -377,8 +335,7 @@ def stream_close(execution_id, index, error=None):
 
 
 # Delivery window used by tests that don't care about backpressure.
-# Large enough that the engine never withholds items, so tests written
-# before credit-gating behave as they did.
+# Large enough that the engine never withholds items.
 DEFAULT_PREFETCH = 1000
 
 
@@ -386,14 +343,14 @@ def stream_subscribe(
     execution_id,
     subscription_id,
     stream_id,
-    from_sequence=0,
     stride=None,
     prefetch=DEFAULT_PREFETCH,
 ):
     """Subscribe to a stream by its id (see ``stream_id_for``).
 
     ``prefetch`` bounds how many items the engine will push beyond what
-    has been acknowledged via ``stream_ack``.
+    has been acknowledged via ``stream_ack``. ``stride`` defaults to the
+    identity, which a real adapter always sends explicitly.
 
     (The reconnect-resume path, where the CLI restates the credit
     accounting, isn't reachable from here — the CLI builds that itself
@@ -403,11 +360,12 @@ def stream_subscribe(
         "execution_id": execution_id,
         "subscription_id": subscription_id,
         "stream_id": stream_id,
-        "from_sequence": from_sequence,
+        "from_sequence": 0,
         "prefetch": prefetch,
+        "stride": stride
+        if stride is not None
+        else {"start": 0, "stop": None, "step": 1},
     }
-    if stride is not None:
-        params["stride"] = stride
     return {"method": "stream_subscribe", "params": params}
 
 
@@ -442,43 +400,8 @@ def stride(start=0, stop=None, step=1):
     return {"start": start, "stop": stop, "step": step}
 
 
-def slice_stride(start, stop=None):
-    """Stride equivalent to the old ``slice(start, stop)`` filter."""
-    return stride(start=start, stop=stop, step=1)
-
-
-def partition_stride(n, i):
-    """Stride equivalent to the old ``partition(n, i)`` filter."""
-    return stride(start=i, stop=None, step=n)
-
-
-def submit_input_request(
-    request_id,
-    execution_id,
-    template,
-    placeholders=None,
-    schema=None,
-    key=None,
-    title=None,
-    actions=None,
-    initial=None,
-):
-    params = {
-        "execution_id": execution_id,
-        "template": template,
-    }
-    if placeholders is not None:
-        params["placeholders"] = placeholders
-    if schema is not None:
-        params["schema"] = schema
-    if key is not None:
-        params["key"] = key
-    if title is not None:
-        params["title"] = title
-    if actions is not None:
-        params["actions"] = actions
-    if initial is not None:
-        params["initial"] = initial
+def submit_input_request(request_id, execution_id, template):
+    params = {"execution_id": execution_id, "template": template}
     return {"id": request_id, "method": "submit_input", "params": params}
 
 

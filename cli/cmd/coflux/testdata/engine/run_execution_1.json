@@ -1,0 +1,352 @@
+{
+  "parent": null,
+  "root": "Rybc:1:1",
+  "steps": {
+    "Rybc:1": {
+      "arguments": [
+        {
+          "data": 1,
+          "references": [],
+          "type": "raw"
+        },
+        {
+          "data": 2,
+          "references": [],
+          "type": "raw"
+        }
+      ],
+      "attempts": {
+        "1": {
+          "assignedAt": 1795984712845,
+          "completedAt": 1795984712870,
+          "completion": {
+            "kind": "errored",
+            "successor": {
+              "id": "Rybc:1:2",
+              "type": "execution"
+            }
+          },
+          "createdAt": 1795984712845,
+          "executeAfter": null,
+          "executionId": "Rybc:1:1",
+          "workspaceId": "W9Sw"
+        },
+        "2": {
+          "assignedAt": 1795984712870,
+          "completedAt": 1795984713322,
+          "completion": {
+            "kind": "succeeded",
+            "successor": null
+          },
+          "createdAt": 1795984712870,
+          "executeAfter": 1795984712869,
+          "executionId": "Rybc:1:2",
+          "workspaceId": "W9Sw"
+        }
+      },
+      "cacheConfig": null,
+      "cacheKey": null,
+      "concurrency": null,
+      "createdAt": 1795984712845,
+      "executions": {
+        "1": {
+          "assets": {},
+          "assignedAt": 1795984712845,
+          "checkpoints": {
+            "after": {},
+            "before": {}
+          },
+          "children": [
+            {
+              "attempt": 1,
+              "groupId": 1,
+              "stepId": "Rybc:2"
+            },
+            {
+              "attempt": 1,
+              "groupId": null,
+              "stepId": "Rybc:4"
+            }
+          ],
+          "completedAt": 1795984712870,
+          "completion": {
+            "kind": "errored",
+            "successor": {
+              "id": "Rybc:1:2",
+              "type": "execution"
+            }
+          },
+          "createdAt": 1795984712845,
+          "createdBy": null,
+          "dependencies": {
+            "Rybc:2:1": {
+              "execution": {
+                "executionId": "Rybc:2:1",
+                "module": "test",
+                "target": "item"
+              },
+              "pending": false,
+              "type": "result"
+            },
+            "Rybc:3:1": {
+              "execution": {
+                "executionId": "Rybc:3:1",
+                "module": "test",
+                "target": "item"
+              },
+              "pending": false,
+              "type": "result"
+            },
+            "Rybc:4:1": {
+              "execution": {
+                "executionId": "Rybc:4:1",
+                "module": "test",
+                "target": "producer"
+              },
+              "pending": false,
+              "type": "result"
+            }
+          },
+          "executeAfter": null,
+          "executionId": "Rybc:1:1",
+          "groups": {
+            "1": {
+              "concurrency": 0,
+              "members": {
+                "byStatus": {
+                  "aborted": 0,
+                  "assigning": 0,
+                  "completed": 2,
+                  "errored": 0,
+                  "running": 0,
+                  "suspended": 0
+                },
+                "total": 2
+              },
+              "name": "batch"
+            }
+          },
+          "inputs": {},
+          "metrics": {},
+          "published": {},
+          "result": {
+            "createdBy": null,
+            "error": {
+              "frames": [
+                {
+                  "code": "raise ValueError(\"bad thing\")",
+                  "file": "main.py",
+                  "line": 3,
+                  "name": "main"
+                }
+              ],
+              "message": "bad thing",
+              "type": "ValueError"
+            },
+            "retry": 2,
+            "retryable": true,
+            "type": "error"
+          },
+          "resultAt": 1795984712870,
+          "workspaceId": "W9Sw"
+        }
+      },
+      "group": null,
+      "memoKey": null,
+      "module": "test",
+      "parentId": null,
+      "recurrent": false,
+      "requires": {},
+      "retries": {
+        "backoffMaxMs": 0,
+        "backoffMinMs": 0,
+        "limit": 1
+      },
+      "stepNumber": 1,
+      "streams": {},
+      "target": "main",
+      "timeoutMs": 60000,
+      "type": "workflow"
+    },
+    "Rybc:2": {
+      "arguments": [
+        {
+          "data": "a",
+          "references": [],
+          "type": "raw"
+        }
+      ],
+      "attempts": {
+        "1": {
+          "assignedAt": 1795984712849,
+          "completedAt": 1795984712852,
+          "completion": {
+            "kind": "succeeded",
+            "successor": null
+          },
+          "createdAt": 1795984712848,
+          "executeAfter": null,
+          "executionId": "Rybc:2:1",
+          "workspaceId": "W9Sw"
+        }
+      },
+      "cacheConfig": null,
+      "cacheKey": null,
+      "concurrency": null,
+      "createdAt": 1795984712848,
+      "executions": {
+        "1": {
+          "assets": {},
+          "assignedAt": 1795984712849,
+          "checkpoints": {
+            "after": {},
+            "before": {}
+          },
+          "children": [],
+          "completedAt": 1795984712852,
+          "completion": {
+            "kind": "succeeded",
+            "successor": null
+          },
+          "createdAt": 1795984712848,
+          "createdBy": null,
+          "dependencies": {},
+          "executeAfter": null,
+          "executionId": "Rybc:2:1",
+          "groups": {},
+          "inputs": {},
+          "metrics": {},
+          "published": {},
+          "result": {
+            "createdBy": null,
+            "type": "value",
+            "value": {
+              "data": "ok",
+              "references": [],
+              "type": "raw"
+            }
+          },
+          "resultAt": 1795984712851,
+          "workspaceId": "W9Sw"
+        }
+      },
+      "group": null,
+      "memoKey": null,
+      "module": "test",
+      "parentId": "Rybc:1:1",
+      "recurrent": false,
+      "requires": {},
+      "retries": null,
+      "stepNumber": 2,
+      "streams": {},
+      "target": "item",
+      "timeoutMs": 0,
+      "type": "task"
+    },
+    "Rybc:4": {
+      "arguments": [],
+      "attempts": {
+        "1": {
+          "assignedAt": 1795984712850,
+          "completedAt": 1795984712863,
+          "completion": {
+            "kind": "succeeded",
+            "successor": null
+          },
+          "createdAt": 1795984712850,
+          "executeAfter": null,
+          "executionId": "Rybc:4:1",
+          "workspaceId": "W9Sw"
+        }
+      },
+      "cacheConfig": null,
+      "cacheKey": null,
+      "concurrency": null,
+      "createdAt": 1795984712850,
+      "executions": {
+        "1": {
+          "assets": {
+            "AyhfDLZgQdMx5rys7": {
+              "entry": null,
+              "name": "results",
+              "totalCount": 2,
+              "totalSize": 17
+            }
+          },
+          "assignedAt": 1795984712850,
+          "checkpoints": {
+            "after": {},
+            "before": {}
+          },
+          "children": [],
+          "completedAt": 1795984712863,
+          "completion": {
+            "kind": "succeeded",
+            "successor": null
+          },
+          "createdAt": 1795984712850,
+          "createdBy": null,
+          "dependencies": {},
+          "executeAfter": null,
+          "executionId": "Rybc:4:1",
+          "groups": {},
+          "inputs": {},
+          "metrics": {},
+          "published": {
+            "models/m@1": {
+              "createdAt": 1795984712862,
+              "createdBy": null,
+              "number": 1,
+              "path": "models/m",
+              "publishedBy": "Rybc:4:1",
+              "sequence": 1,
+              "value": {
+                "data": {
+                  "index": 0,
+                  "type": "ref"
+                },
+                "references": [
+                  {
+                    "asset": {
+                      "entry": null,
+                      "name": "results",
+                      "totalCount": 2,
+                      "totalSize": 17
+                    },
+                    "assetId": "AyhfDLZgQdMx5rys7",
+                    "type": "asset"
+                  }
+                ],
+                "type": "raw"
+              },
+              "workspaceId": "W9Sw"
+            }
+          },
+          "result": {
+            "createdBy": null,
+            "type": "value",
+            "value": {
+              "data": "ok",
+              "references": [],
+              "type": "raw"
+            }
+          },
+          "resultAt": 1795984712863,
+          "workspaceId": "W9Sw"
+        }
+      },
+      "group": null,
+      "memoKey": null,
+      "module": "test",
+      "parentId": "Rybc:1:1",
+      "recurrent": false,
+      "requires": {},
+      "retries": null,
+      "stepNumber": 4,
+      "streams": {},
+      "target": "producer",
+      "timeoutMs": 0,
+      "type": "task"
+    }
+  }
+}

@@ -1,0 +1,23 @@
+{
+  "id": 2,
+  "result": {
+    "version": {
+      "number": 1,
+      "value": {
+        "type": "inline",
+        "format": "json",
+        "value": {
+          "items": [
+            "k",
+            [
+              1,
+              2.5,
+              null
+            ]
+          ],
+          "type": "dict"
+        }
+      }
+    }
+  }
+}

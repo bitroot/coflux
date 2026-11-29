@@ -236,9 +236,10 @@ export function studioKeysFetched(state: State, status: number, body: string): v
 
 // Verifying costs a few milliseconds, and Studio sends the same token with each
 // request, so a token that's verified against a key is remembered. Losing this
-// only costs verifying again.
+// only costs verifying again. It's the signature that's remembered with what it
+// signs, as the same claims under another one haven't been verified at all.
 function verified(state: State, jwt: Jwt, key: string): boolean {
-  const cacheKey = `${key}\0${jwt.signed}`;
+  const cacheKey = `${key}\0${jwt.signed}.${toHex(jwt.signature)}`;
   if (state.verifiedTokens.has(cacheKey)) return true;
   const publicKey = base64UrlBytes(key);
   if (!publicKey || !ed25519Verify(publicKey, utf8(jwt.signed), jwt.signature)) return false;

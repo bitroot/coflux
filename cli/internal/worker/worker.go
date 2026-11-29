@@ -92,6 +92,11 @@ type Worker struct {
 	// consumers blocked mid-iteration would wait forever.
 	streamSubsMu sync.Mutex
 	streamSubs   map[streamSubKey]*streamSubscription
+
+	// How often heartbeats are sent, and how the wait before reconnecting
+	// is timed (time.After). Fields so tests needn't wait in real time.
+	heartbeatInterval time.Duration
+	after             func(d time.Duration) <-chan time.Time
 }
 
 // streamSubKey identifies a consumer-side stream subscription. The
@@ -156,6 +161,9 @@ func New(cfg *config.Config, adp adapter.Adapter, session string, logger *slog.L
 		stopCh:     make(chan struct{}),
 		executions: make(map[string]*executionState),
 		streamSubs: make(map[streamSubKey]*streamSubscription),
+
+		heartbeatInterval: heartbeatInterval,
+		after:             time.After,
 	}
 }
 
@@ -440,7 +448,7 @@ func (w *Worker) runWithReconnect(ctx context.Context, targets map[string]map[st
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case <-time.After(delay):
+		case <-w.after(delay):
 		}
 	}
 }
@@ -892,7 +900,7 @@ func (w *Worker) handleStreamItems(params []any) error {
 // Params: [execution_id, subscription_id, reason, error_or_null].
 //
 // `reason` is a string like "complete" / "errored" / "cancelled" /
-// "abandoned" / "crashed" / "timeout" / "not_found" — the adapter
+// "abandoned" / "crashed" / "timeout" / "stream_not_found" — the adapter
 // decides how to represent each in its language idiom rather than the
 // engine fabricating exception types.
 func (w *Worker) handleStreamClosed(params []any) error {
@@ -979,7 +987,7 @@ func (w *Worker) handleStreamTimerPause(params []any) error {
 }
 
 func (w *Worker) heartbeatLoop(ctx context.Context) {
-	ticker := time.NewTicker(heartbeatInterval)
+	ticker := time.NewTicker(w.heartbeatInterval)
 	defer ticker.Stop()
 
 	for {
@@ -1302,7 +1310,7 @@ func (w *Worker) Select(ctx context.Context, params *adapter.SelectParams) (*ada
 				Traceback: getString(errRaw["traceback"]),
 			}
 		}
-	case "cancelled", "dismissed", "timeout":
+	case "cancelled", "dismissed", "timeout", "abandoned", "crashed":
 		// status-only
 	default:
 		return nil, fmt.Errorf("unknown select status: %s", status)

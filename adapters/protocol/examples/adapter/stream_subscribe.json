@@ -1,0 +1,15 @@
+{
+  "method": "stream_subscribe",
+  "params": {
+    "execution_id": "RHG3:3:1",
+    "subscription_id": 0,
+    "stream_id": "RHG3:2_0",
+    "from_sequence": 0,
+    "prefetch": 16,
+    "stride": {
+      "start": 0,
+      "stop": null,
+      "step": 1
+    }
+  }
+}

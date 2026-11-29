@@ -1,0 +1,25 @@
+{
+  "pool": {
+    "accepts": {},
+    "idleTimeoutMs": 300000,
+    "launcher": {
+      "concurrency": 4,
+      "env": {
+        "A": "1",
+        "B": "2"
+      },
+      "image": "app:1",
+      "type": "docker"
+    },
+    "modules": [
+      "test"
+    ],
+    "provides": {
+      "gpu": [
+        "A100"
+      ]
+    },
+    "state": "active"
+  },
+  "workers": {}
+}

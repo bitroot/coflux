@@ -1,0 +1,9 @@
+{
+  "id": 1,
+  "method": "stream_register",
+  "params": {
+    "execution_id": "RHG3:2:1",
+    "position": 0,
+    "buffer": 0
+  }
+}

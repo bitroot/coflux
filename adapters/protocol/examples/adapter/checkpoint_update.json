@@ -1,0 +1,14 @@
+{
+  "method": "checkpoint_update",
+  "params": {
+    "execution_id": "RTzj:1:1",
+    "set": {
+      "resumes": {
+        "type": "inline",
+        "format": "json",
+        "value": 1,
+        "references": []
+      }
+    }
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "id": 2,
+  "result": {
+    "status": "ok",
+    "value": {
+      "type": "inline",
+      "format": "json",
+      "value": 3
+    },
+    "winner": 0
+  }
+}

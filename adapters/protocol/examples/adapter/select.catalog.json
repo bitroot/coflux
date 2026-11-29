@@ -1,0 +1,15 @@
+{
+  "id": 2,
+  "method": "select",
+  "params": {
+    "execution_id": "R5kQ:2:1",
+    "handles": [
+      {
+        "type": "catalog",
+        "path": "models/latest",
+        "number": 0
+      }
+    ],
+    "suspend": true
+  }
+}

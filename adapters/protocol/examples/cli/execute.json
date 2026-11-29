@@ -1,0 +1,16 @@
+{
+  "method": "execute",
+  "params": {
+    "execution_id": "RZv9:1:1",
+    "module": "conformance.smoke",
+    "target": "greet",
+    "arguments": [
+      {
+        "type": "inline",
+        "format": "json",
+        "value": "joe"
+      }
+    ],
+    "working_dir": "/tmp/coflux-exec-2668820001"
+  }
+}

@@ -1,0 +1,16 @@
+{
+  "method": "log",
+  "params": {
+    "execution_id": "RZv9:1:1",
+    "level": 2,
+    "template": "greeted {name}",
+    "values": {
+      "name": {
+        "type": "inline",
+        "format": "json",
+        "value": "joe",
+        "references": []
+      }
+    }
+  }
+}

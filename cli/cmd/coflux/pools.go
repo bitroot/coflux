@@ -10,6 +10,7 @@ import (
 	"maps"
 	"os"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -76,7 +77,8 @@ func runPoolsList(cmd *cobra.Command, args []string) error {
 	}
 
 	var rows [][]string
-	for name, pool := range pools {
+	for _, name := range slices.Sorted(maps.Keys(pools)) {
+		pool := pools[name]
 		launcher := ""
 		if l, ok := pool["launcher"].(map[string]any); ok {
 			launcher = getString(l, "type")
@@ -267,14 +269,14 @@ func runPoolsGet(cmd *cobra.Command, args []string) error {
 		}
 		if env, ok := launcher["env"].(map[string]any); ok && len(env) > 0 {
 			fmt.Printf("Environment:\n")
-			for k, v := range env {
-				fmt.Printf("  %s=%s\n", k, v)
+			for _, k := range sortedKeys(env) {
+				fmt.Printf("  %s=%s\n", k, env[k])
 			}
 		}
 		if secrets, ok := launcher["envSecrets"].(map[string]any); ok && len(secrets) > 0 {
 			fmt.Printf("Secret environment:\n")
-			for k, v := range secrets {
-				fmt.Printf("  %s=<%s>\n", k, v)
+			for _, k := range sortedKeys(secrets) {
+				fmt.Printf("  %s=<%s>\n", k, secrets[k])
 			}
 		}
 	}
@@ -1405,8 +1407,8 @@ func encodeProvides(provides any) string {
 		return ""
 	}
 	var parts []string
-	for k, v := range m {
-		if values, ok := v.([]any); ok {
+	for _, k := range sortedKeys(m) {
+		if values, ok := m[k].([]any); ok {
 			var vals []string
 			for _, val := range values {
 				if s, ok := val.(string); ok {
@@ -1898,6 +1900,11 @@ func printPoolConfig(pool map[string]any, indent, color string) {
 	if accepts, ok := pool["accepts"].(map[string]any); ok && len(accepts) > 0 {
 		fmt.Printf("%s%saccepts: %s%s\n", indent, color, formatTagSet(accepts), colorReset)
 	}
+	for _, field := range poolSettings {
+		if value, ok := pool[field.key]; ok && value != nil {
+			fmt.Printf("%s%s%s: %s%s\n", indent, color, field.name, field.format(value), colorReset)
+		}
+	}
 	if launcher, ok := pool["launcher"].(map[string]any); ok {
 		for _, key := range sortedKeys(launcher) {
 			fmt.Printf("%s%slauncher.%s: %s%s\n", indent, color, key, formatValue(launcher[key]), colorReset)
@@ -1925,6 +1932,22 @@ func printFieldDiffs(before, after map[string]any, indent string) {
 		if string(bj) != string(aj) {
 			diffs = append(diffs, fieldDiff{path: field, before: bv, after: av, isChanged: true})
 		}
+	}
+
+	// The pool's own settings, named as they're written on --set
+	for _, field := range poolSettings {
+		bv, av := before[field.key], after[field.key]
+		if valuesEqual(bv, av) {
+			continue
+		}
+		var bf, af any
+		if bv != nil {
+			bf = field.format(bv)
+		}
+		if av != nil {
+			af = field.format(av)
+		}
+		diffs = append(diffs, fieldDiff{path: field.name, before: bf, after: af, isChanged: true})
 	}
 
 	// Compare launcher fields individually
@@ -2012,6 +2035,30 @@ func printFieldDiffs(before, after map[string]any, indent string) {
 			fmt.Printf("%s%s~ %s: %s -> %s%s\n", indent, colorYellow, d.path, formatValue(d.before), formatValue(d.after), colorReset)
 		}
 	}
+}
+
+// poolSettings are a pool's settings besides its modules, tags and
+// launcher, by their API field, as they're shown in a plan: under the names
+// they're written with on --set, durations as durations.
+var poolSettings = []struct {
+	key    string
+	name   string
+	format func(any) string
+}{
+	{"idleTimeoutMs", "idleTimeout", formatDurationValue},
+	{"launchPolicy", "launchPolicy", formatValue},
+	{"maxWorkers", "maxWorkers", formatValue},
+	{"maxExecutions", "maxExecutions", formatValue},
+	{"maxDurationMs", "maxDuration", formatDurationValue},
+}
+
+// formatDurationValue shows a count of milliseconds, as JSON or TOML gives
+// it, as a duration.
+func formatDurationValue(v any) string {
+	if ms, ok := tomlNumber(normalizeForComparison(v)).(int64); ok {
+		return formatDurationMs(ms)
+	}
+	return formatValue(v)
 }
 
 func valuesEqual(a, b any) bool {

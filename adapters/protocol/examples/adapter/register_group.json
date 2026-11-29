@@ -1,0 +1,9 @@
+{
+  "method": "register_group",
+  "params": {
+    "execution_id": "Rfnw:4:1",
+    "group_id": 0,
+    "name": "batch",
+    "concurrency": 2
+  }
+}

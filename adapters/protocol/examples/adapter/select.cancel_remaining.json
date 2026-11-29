@@ -1,0 +1,23 @@
+{
+  "id": 4,
+  "method": "select",
+  "params": {
+    "execution_id": "Rfnw:16:1",
+    "handles": [
+      {
+        "type": "execution",
+        "id": "Rfnw:17:1"
+      },
+      {
+        "type": "execution",
+        "id": "Rfnw:18:1"
+      },
+      {
+        "type": "execution",
+        "id": "Rfnw:19:1"
+      }
+    ],
+    "suspend": true,
+    "cancel_remaining": true
+  }
+}

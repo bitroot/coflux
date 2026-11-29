@@ -1,0 +1,16 @@
+{
+  "actions": null,
+  "createdAt": 1795984714876,
+  "initial": null,
+  "key": "approve",
+  "placeholders": {},
+  "requires": {},
+  "response": {
+    "createdAt": 1795984714878,
+    "type": "value",
+    "value": true
+  },
+  "schema": null,
+  "template": "Approve?",
+  "title": null
+}

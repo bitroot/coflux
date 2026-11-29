@@ -4,18 +4,21 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/bitroot/coflux/cli/internal/workertest"
 )
 
-// The registry is driven entirely by in-process timers, so these use real
-// durations — but a short one against a much longer observation window,
-// with nothing but the Go scheduler able to get in the way. That is a
-// different proposition from racing the same behaviour across an engine,
-// a worker and four round trips.
+// The registry's countdowns run on a clock the tests move.
 const (
 	tick = 30 * time.Millisecond
 	// Long enough that a timer which was going to fire, has.
 	settle = 10 * tick
 )
+
+// onClock has the registry count down on the clock.
+func onClock(s *streamTimers, clock *workertest.Clock) {
+	s.afterFunc = func(d time.Duration, f func()) timer { return clock.AfterFunc(d, f) }
+}
 
 // fired records which keys the registry reported, for assertions.
 type fired struct {
@@ -35,26 +38,29 @@ func (f *fired) count() int {
 	return len(f.keys)
 }
 
-func newFixture() (*streamTimers, *fired, streamKey) {
+func newFixture() (*streamTimers, *fired, *workertest.Clock, streamKey) {
 	f := &fired{}
-	return newStreamTimers(f.record), f, streamKey{executionID: "R1:1:1", index: 0}
+	s := newStreamTimers(f.record)
+	clock := workertest.NewClock()
+	onClock(s, clock)
+	return s, f, clock, streamKey{executionID: "R1:1:1", index: 0}
 }
 
 func TestRegisteredTimerFires(t *testing.T) {
-	s, f, key := newFixture()
+	s, f, clock, key := newFixture()
 	s.Register(key, int(tick/time.Millisecond))
 
-	time.Sleep(settle)
+	clock.Advance(settle)
 	if got := f.count(); got != 1 {
 		t.Fatalf("expected the idle timeout to fire once, got %d", got)
 	}
 }
 
 func TestZeroTimeoutNeverFires(t *testing.T) {
-	s, f, key := newFixture()
+	s, f, clock, key := newFixture()
 	s.Register(key, 0)
 
-	time.Sleep(settle)
+	clock.Advance(settle)
 	if got := f.count(); got != 0 {
 		t.Fatalf("a stream with no configured timeout should never fire, got %d", got)
 	}
@@ -63,11 +69,11 @@ func TestZeroTimeoutNeverFires(t *testing.T) {
 // The rule a suspended consumer relies on: while the countdown is paused,
 // the producer is not idle however long it waits.
 func TestPausedTimerDoesNotFire(t *testing.T) {
-	s, f, key := newFixture()
+	s, f, clock, key := newFixture()
 	s.Register(key, int(tick/time.Millisecond))
 	s.SetPaused(key, true)
 
-	time.Sleep(settle)
+	clock.Advance(settle)
 	if got := f.count(); got != 0 {
 		t.Fatalf("a paused countdown should not fire, got %d", got)
 	}
@@ -76,17 +82,17 @@ func TestPausedTimerDoesNotFire(t *testing.T) {
 // Resuming starts a fresh full-length window rather than whatever was
 // left of the old one — the same thing a resumed producer gets.
 func TestResumingRestartsAFullWindow(t *testing.T) {
-	s, f, key := newFixture()
+	s, f, clock, key := newFixture()
 	s.Register(key, int(tick/time.Millisecond))
 	s.SetPaused(key, true)
-	time.Sleep(settle)
+	clock.Advance(settle)
 
 	s.SetPaused(key, false)
 	if got := f.count(); got != 0 {
 		t.Fatalf("resuming should not fire immediately, got %d", got)
 	}
 
-	time.Sleep(settle)
+	clock.Advance(settle)
 	if got := f.count(); got != 1 {
 		t.Fatalf("expected one fire after the fresh window, got %d", got)
 	}
@@ -95,19 +101,19 @@ func TestResumingRestartsAFullWindow(t *testing.T) {
 // An append while paused must not quietly restart the countdown: the
 // consumers are still asleep, so the producer is still not idle.
 func TestResetIsANoOpWhilePaused(t *testing.T) {
-	s, f, key := newFixture()
+	s, f, clock, key := newFixture()
 	s.Register(key, int(tick/time.Millisecond))
 	s.SetPaused(key, true)
 	s.Reset(key)
 
-	time.Sleep(settle)
+	clock.Advance(settle)
 	if got := f.count(); got != 0 {
 		t.Fatalf("an append while paused should leave the countdown stopped, got %d", got)
 	}
 }
 
 func TestClearStopsTheTimer(t *testing.T) {
-	s, f, key := newFixture()
+	s, f, clock, key := newFixture()
 	s.Register(key, int(tick/time.Millisecond))
 
 	if !s.Clear(key) {
@@ -117,14 +123,14 @@ func TestClearStopsTheTimer(t *testing.T) {
 		t.Fatal("Clear should report no timer the second time")
 	}
 
-	time.Sleep(settle)
+	clock.Advance(settle)
 	if got := f.count(); got != 0 {
 		t.Fatalf("a cleared timer should not fire, got %d", got)
 	}
 }
 
 func TestClearExecutionStopsEveryStreamItOwns(t *testing.T) {
-	s, f, _ := newFixture()
+	s, f, clock, _ := newFixture()
 	s.Register(streamKey{executionID: "R1:1:1", index: 0}, int(tick/time.Millisecond))
 	s.Register(streamKey{executionID: "R1:1:1", index: 1}, int(tick/time.Millisecond))
 	other := streamKey{executionID: "R2:1:1", index: 0}
@@ -132,7 +138,7 @@ func TestClearExecutionStopsEveryStreamItOwns(t *testing.T) {
 
 	s.ClearExecution("R1:1:1")
 
-	time.Sleep(settle)
+	clock.Advance(settle)
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if len(f.keys) != 1 || f.keys[0] != other {
@@ -143,7 +149,7 @@ func TestClearExecutionStopsEveryStreamItOwns(t *testing.T) {
 // Pausing an unregistered stream is a no-op rather than a panic: a pause
 // can arrive after the stream was closed.
 func TestPausingAnUnknownStreamIsHarmless(t *testing.T) {
-	s, _, key := newFixture()
+	s, _, _, key := newFixture()
 	s.SetPaused(key, true)
 	s.Reset(key)
 }
@@ -155,6 +161,8 @@ func TestPoolSetStreamTimerPausedAddressesTheRightStream(t *testing.T) {
 	f := &fired{}
 	p := &Pool{}
 	p.streamTimers = newStreamTimers(f.record)
+	clock := workertest.NewClock()
+	onClock(p.streamTimers, clock)
 
 	paused := streamKey{executionID: "R1:1:1", index: 0}
 	other := streamKey{executionID: "R1:1:1", index: 1}
@@ -163,7 +171,7 @@ func TestPoolSetStreamTimerPausedAddressesTheRightStream(t *testing.T) {
 
 	p.SetStreamTimerPaused("R1:1:1", 0, true)
 
-	time.Sleep(settle)
+	clock.Advance(settle)
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if len(f.keys) != 1 || f.keys[0] != other {

@@ -3,42 +3,7 @@ import threading
 import time
 from collections import namedtuple
 
-from . import protocol
-
-
-def _unwrap_select_result(result):
-    """Translate a select result to the legacy resolve_reference / resolve_input shape.
-
-    The select protocol always returns a dict with a status field. The old
-    wait RPCs returned:
-      - value:     {"type": "inline", ..., "value": ...} (the value directly)
-      - error:     {"status": "error", "error_type": "...", "error_message": "..."}
-      - cancelled: {"status": "cancelled"}
-      - dismissed: {"status": "dismissed"}
-      - timeout:   None
-
-    Convert so existing tests that compare against those shapes keep working.
-    """
-    if result is None:
-        return None
-    if not isinstance(result, dict):
-        return result
-    status = result.get("status")
-    if status == "ok":
-        return result.get("value")
-    if status == "timeout":
-        return None
-    if status == "error":
-        err = result.get("error") or {}
-        return {
-            "status": "error",
-            "error_type": err.get("type", ""),
-            "error_message": err.get("message", ""),
-        }
-    if status in ("cancelled", "dismissed"):
-        return {"status": status}
-    return result
-
+from . import protocol, protocol_schema
 
 Execution = namedtuple(
     "Execution",
@@ -65,8 +30,16 @@ class ExecutorConnection:
         # acks are cumulative per subscription, so this has to span every
         # helper that consumes items, not just one call.
         self._sub_received: dict[int, tuple[int, int]] = {}
+        # request id -> method, so a response can be checked against the
+        # result of the request it answers.
+        self._request_methods: dict[int, str] = {}
 
     def send(self, msg: dict):
+        # Everything the stand-in sends is held to the protocol schema, so it
+        # can't claim an adapter sends what no real adapter may.
+        protocol_schema.check_sent(msg)
+        if "id" in msg:
+            self._request_methods[msg["id"]] = msg["method"]
         self._conn.sendall(protocol.encode_message(msg))
 
     def recv(self, timeout=10) -> dict:
@@ -85,23 +58,16 @@ class ExecutorConnection:
             raise TimeoutError(f"no message received within {timeout}s") from e
         if not line:
             raise ConnectionError("connection closed")
-        return protocol.decode_message(line)
+        msg = protocol.decode_message(line)
+        # And everything the real CLI sends, which makes every end-to-end run
+        # a check of the CLI's side of the protocol.
+        protocol_schema.check_received(
+            msg, self._request_methods.pop(msg.get("id"), None)
+        )
+        return msg
 
     def send_ready(self):
         self.send(protocol.ready_message())
-
-    def run_one(self, handler):
-        """Wait for execute, call handler, send response."""
-        msg = self.recv()
-        assert msg["method"] == "execute", f"expected execute, got {msg['method']}"
-        params = msg["params"]
-        response = handler(
-            params["execution_id"],
-            params["target"],
-            params["arguments"],
-        )
-        if response is not None:
-            self.send(response)
 
     def recv_execute(self, **kwargs):
         """Receive an execute message.
@@ -163,84 +129,25 @@ class ExecutorConnection:
         resp = self._request(msg)
         return resp["result"]["execution_id"]
 
-    def submit_workflow(self, execution_id, module, target, arguments, **kwargs):
-        """Submit a child workflow execution and return the target execution ID."""
-        msg = protocol.submit_execution_request(
-            None,
-            execution_id,
-            module,
-            target,
-            arguments,
-            type="workflow",
-            **kwargs,
-        )
-        resp = self._request(msg)
-        return resp["result"]["execution_id"]
-
-    def select(
-        self,
-        execution_id,
-        handles,
-        timeout_ms=None,
-        suspend=True,
-        cancel_remaining=False,
-    ):
+    def select(self, execution_id, handles, timeout_ms=None, suspend=True):
         """Send a select request and return the result dict (or error dict).
 
         ``handles`` is a list of handle specs built via
         ``protocol.execution_handle(id)`` or ``protocol.input_handle(id)``.
         """
         msg = protocol.select_request(
-            None,
-            execution_id,
-            handles,
-            timeout_ms=timeout_ms,
-            suspend=suspend,
-            cancel_remaining=cancel_remaining,
+            None, execution_id, handles, timeout_ms=timeout_ms, suspend=suspend
         )
         resp = self._request(msg)
         return resp.get("result", resp.get("error"))
 
     def resolve(self, execution_id, target_execution_id):
-        """Resolve a single execution reference (convenience over select).
-
-        Returns the legacy resolve_reference shape for backward compatibility.
-        """
-        return _unwrap_select_result(
-            self.select(
-                execution_id,
-                [protocol.execution_handle(target_execution_id)],
-            )
+        """Wait for an execution: its value, in the adapter's wire form, when
+        it succeeded, and otherwise the select result, which says why not."""
+        result = self.select(
+            execution_id, [protocol.execution_handle(target_execution_id)]
         )
-
-    def poll(self, execution_id, target_execution_id, timeout_ms=0):
-        """Poll for an execution result without suspending.
-
-        Returns the legacy shape (or None if the poll timed out).
-        """
-        return _unwrap_select_result(
-            self.select(
-                execution_id,
-                [protocol.execution_handle(target_execution_id)],
-                timeout_ms=timeout_ms,
-                suspend=False,
-            )
-        )
-
-    def cancel(self, execution_id, target_execution_id):
-        """Cancel a child execution (convenience wrapper over cancel_request)."""
-        msg = protocol.cancel_request(
-            None,
-            execution_id,
-            [protocol.execution_handle(target_execution_id)],
-        )
-        return self._request(msg)
-
-    def cancel_handles(self, execution_id, handles):
-        """Cancel arbitrary wire handles. The raw response, so a refusal
-        can be inspected."""
-        msg = protocol.cancel_request(None, execution_id, handles)
-        return self._request(msg)
+        return result["value"] if result.get("status") == "ok" else result
 
     def suspend(
         self, execution_id, execute_after=None, stream_wait=None, catalog_wait=None
@@ -283,12 +190,6 @@ class ExecutorConnection:
         resp = self._request(msg)
         return resp.get("result", resp.get("error"))
 
-    def get_asset(self, execution_id, asset_id):
-        """Get asset entries by asset ID."""
-        msg = protocol.get_asset_request(None, execution_id, asset_id)
-        resp = self._request(msg)
-        return resp.get("result", resp.get("error"))
-
     def catalog_publish(self, execution_id, path, value, references=None):
         """Publish a value at a catalog path.
 
@@ -310,15 +211,14 @@ class ExecutorConnection:
             execution_id,
             path,
             {"type": "ref", "index": 0},
-            references=[["asset", asset_id]],
+            references=[protocol.asset_reference(asset_id)],
         )
 
-    def catalog_get(self, execution_id, path, number=None):
-        """The latest version at ``path`` as of the execution's snapshot, or
-        the version numbered ``number``: ``{"number": n, "value": <wire
-        value>}``. ``None`` when there is nothing there; an error dict when
-        the engine refuses."""
-        msg = protocol.catalog_get_request(None, execution_id, path, number)
+    def catalog_get(self, execution_id, path):
+        """The latest version at ``path`` as of the execution's snapshot:
+        ``{"number": n, "value": <wire value>}``. ``None`` when there is
+        nothing there; an error dict when the engine refuses."""
+        msg = protocol.catalog_get_request(None, execution_id, path)
         resp = self._request(msg)
         if "error" in resp:
             return resp["error"]
@@ -336,12 +236,12 @@ class ExecutorConnection:
             suspend=suspend,
         )
 
-    def submit_input(self, execution_id, template, **kwargs):
+    def submit_input(self, execution_id, template):
         """Submit an input request and return the input external ID.
 
         Returns the input_id string on success, or an error dict on failure.
         """
-        msg = protocol.submit_input_request(None, execution_id, template, **kwargs)
+        msg = protocol.submit_input_request(None, execution_id, template)
         resp = self._request(msg)
         if "error" in resp:
             return resp["error"]
@@ -350,54 +250,40 @@ class ExecutorConnection:
             return result["input_id"]
         return result
 
-    def resolve_input(
-        self, input_external_id, from_execution_id, timeout_ms=None, suspend=True
-    ):
-        """Resolve an input (convenience over select).
-
-        Returns the legacy resolve_input shape:
-          - value: the raw value dict
-          - dismissed: {"status": "dismissed"}
-          - timeout: None
+    def resolve_input(self, input_external_id, from_execution_id):
+        """Wait for an input: its value, in the adapter's wire form, when it
+        was responded to, and otherwise the select result, which says why not.
         Raises RuntimeError if the engine returned a protocol-level error.
         """
         msg = protocol.select_request(
-            None,
-            from_execution_id,
-            [protocol.input_handle(input_external_id)],
-            timeout_ms=timeout_ms,
-            suspend=suspend,
+            None, from_execution_id, [protocol.input_handle(input_external_id)]
         )
         resp = self._request(msg)
         if "error" in resp:
             raise RuntimeError(f"select error: {resp['error']}")
-        return _unwrap_select_result(resp.get("result"))
+        result = resp["result"]
+        return result["value"] if result.get("status") == "ok" else result
 
     # --- Stream producer helpers ---
 
-    def stream_register(self, execution_id, position, buffer=None, timeout_ms=None):
+    def stream_register(self, execution_id, position, buffer=None):
         """Register the execution's ``position``-th stream and return the
         engine's reply: ``{"id", "index", "head"}``. ``buffer`` enables
-        backpressure; ``timeout_ms`` enables idle-timeout enforcement at
-        the worker.
+        backpressure.
 
         For a first attempt the index equals the position, so tests that
         don't care about the reply can keep addressing the stream by the
         position they registered."""
         resp = self._request(
-            protocol.stream_register(
-                execution_id, position, buffer=buffer, timeout_ms=timeout_ms
-            )
+            protocol.stream_register(execution_id, position, buffer=buffer)
         )
         if resp.get("error"):
             raise RuntimeError(f"stream_register error: {resp['error']}")
         return resp["result"]
 
-    def stream_append(self, execution_id, index, sequence, value, format="json"):
+    def stream_append(self, execution_id, index, sequence, value):
         """Append an item (raw JSON value) to a stream."""
-        self.send(
-            protocol.stream_append(execution_id, index, sequence, value, format=format)
-        )
+        self.send(protocol.stream_append(execution_id, index, sequence, value))
 
     def stream_close(self, execution_id, index, error=None):
         """Close a stream (optionally with an error {type, message, traceback})."""
@@ -413,7 +299,6 @@ class ExecutorConnection:
         *,
         producer_execution_id=None,
         index=None,
-        from_sequence=0,
         stride=None,
         prefetch=protocol.DEFAULT_PREFETCH,
     ):
@@ -423,8 +308,7 @@ class ExecutorConnection:
 
         ``stride`` is an optional ``{"start", "stop", "step"}`` dict
         restricting which positions are delivered — built via
-        ``protocol.stride`` / ``slice_stride`` / ``partition_stride``.
-        ``None`` means no filtering (identity stride).
+        ``protocol.stride``. ``None`` means no filtering (identity stride).
 
         ``prefetch`` is the delivery window — the engine pushes at most
         this many items beyond what's been acknowledged. The default is
@@ -439,7 +323,6 @@ class ExecutorConnection:
                 execution_id,
                 subscription_id,
                 stream_id,
-                from_sequence=from_sequence,
                 stride=stride,
                 prefetch=prefetch,
             )
@@ -485,7 +368,7 @@ class ExecutorConnection:
             self._buffer[:0] = held
             raise
 
-    def drain_stream(self, subscription_id, timeout=10, ack=True):
+    def drain_stream(self, subscription_id, timeout=10):
         """Collect every pushed item + final closure for ``subscription_id``.
 
         Returns ``(items, closed_params)`` where ``items`` is a list of
@@ -495,8 +378,7 @@ class ExecutorConnection:
         Acknowledges each batch as it arrives (like a real consumer
         iterating), so delivery keeps flowing when the subscription has a
         small prefetch and the producer keeps running under a bounded
-        buffer. Pass ``ack=False`` to drain without acknowledging — useful
-        for asserting that the window actually stops delivery.
+        buffer.
         """
         items = []
         # Messages for other subscriptions (or other methods) are held
@@ -520,7 +402,7 @@ class ExecutorConnection:
                     batch = params.get("items", [])
                     items.extend(batch)
                     count, sequence = self._record_items(subscription_id, batch)
-                    if ack and batch:
+                    if batch:
                         self.stream_ack(
                             self._sub_execution_ids[subscription_id],
                             subscription_id,
@@ -620,7 +502,7 @@ class Executor:
     def _accept_loop(self):
         """Continuously accept connections and send ready."""
         while not self._stopped.is_set():
-            self._server_sock.settimeout(0.5)
+            self._server_sock.settimeout(0.1)
             try:
                 conn, _ = self._server_sock.accept()
             except (TimeoutError, OSError):
@@ -678,6 +560,13 @@ class Executor:
 
     def close(self):
         self._stopped.set()
+        # Wakes a waiting accept where the platform allows it (Linux does), so
+        # closing doesn't wait out the accept timeout.
+        if self._server_sock:
+            try:
+                self._server_sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
         if self._accept_thread:
             self._accept_thread.join(timeout=2)
         with self._lock:

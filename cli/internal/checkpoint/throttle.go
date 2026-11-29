@@ -38,10 +38,15 @@ type entry struct {
 	reset bool
 }
 
+// timer is the part of *time.Timer the throttle uses.
+type timer interface {
+	Stop() bool
+}
+
 type state struct {
 	pending  map[string]entry
 	lastSent time.Time
-	timer    *time.Timer
+	timer    timer
 
 	// Held across delivery so a timer-driven flush and an explicit Flush
 	// can't interleave and land deltas out of order — the later snapshot
@@ -55,6 +60,11 @@ type Throttle struct {
 	sink     Sink
 	interval time.Duration
 
+	// The clock, as time.Now and time.AfterFunc. Tests replace them to
+	// control when a window closes.
+	now       func() time.Time
+	afterFunc func(d time.Duration, f func()) timer
+
 	mu    sync.Mutex
 	execs map[string]*state
 }
@@ -66,7 +76,11 @@ func NewThrottle(sink Sink, interval time.Duration) *Throttle {
 	return &Throttle{
 		sink:     sink,
 		interval: interval,
-		execs:    make(map[string]*state),
+		now:      time.Now,
+		afterFunc: func(d time.Duration, f func()) timer {
+			return time.AfterFunc(d, f)
+		},
+		execs: make(map[string]*state),
 	}
 }
 
@@ -90,10 +104,10 @@ func (t *Throttle) Record(ctx context.Context, executionID string, set map[strin
 
 	// Leading edge: deliver immediately if this is the first write or the
 	// previous one is already older than the window.
-	immediate := !existed || time.Since(st.lastSent) >= t.interval
+	immediate := !existed || t.now().Sub(st.lastSent) >= t.interval
 	if !immediate && st.timer == nil {
-		remaining := t.interval - time.Since(st.lastSent)
-		st.timer = time.AfterFunc(remaining, func() {
+		remaining := t.interval - t.now().Sub(st.lastSent)
+		st.timer = t.afterFunc(remaining, func() {
 			_ = t.deliver(context.WithoutCancel(ctx), executionID, st)
 		})
 	}
@@ -165,7 +179,7 @@ func (t *Throttle) deliver(ctx context.Context, executionID string, st *state) e
 	}
 	sent := st.pending
 	st.pending = make(map[string]entry)
-	st.lastSent = time.Now()
+	st.lastSent = t.now()
 	t.mu.Unlock()
 
 	err := t.sink.SetCheckpoints(ctx, executionID, set, reset)

@@ -48,18 +48,14 @@ def _kill_group(proc):
 
 
 class FakeLambda:
-    def __init__(self, cli_path, cwd, function_name="coflux-worker", timeout=60):
+    def __init__(self, cli_path, cwd):
         self.cwd = cwd
-        self.function_name = function_name
+        self.function_name = "coflux-worker"
         # The function's timeout, in seconds.
-        self.timeout = timeout
-        # (method, action, path, query, body, headers) in the order received.
+        self.timeout = 60
+        # {"method", "action", "function", "query", "body", "headers"}, in
+        # the order received.
         self.requests = []
-        # Errors (status, type, message) to answer Invoke with, one per
-        # request, before any invocation runs.
-        self.invoke_errors = []
-        # Set to make the handler raise before it starts the worker.
-        self.handler_error = None
         self.invocations = {}
         self._lock = threading.Lock()
         # The handler runs `coflux` from PATH, which the binary under test
@@ -68,7 +64,10 @@ class FakeLambda:
         os.symlink(cli_path, os.path.join(self._bin_dir, "coflux"))
         self._server = ThreadingHTTPServer(("127.0.0.1", 0), self._make_handler())
         self._server.daemon_threads = True
-        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        # Checking for shutdown every 50ms, so that closing is quick.
+        self._thread = threading.Thread(
+            target=self._server.serve_forever, args=(0.05,), daemon=True
+        )
 
     @property
     def endpoint(self):
@@ -90,15 +89,6 @@ class FakeLambda:
     def requests_for(self, action):
         with self._lock:
             return [r for r in self.requests if r["action"] == action]
-
-    def wait_for(self, action, count=1, timeout=30):
-        deadline = time.time() + timeout
-        while time.time() < deadline:
-            received = self.requests_for(action)
-            if len(received) >= count:
-                return received
-            time.sleep(0.1)
-        raise TimeoutError(f"{action} not received {count} time(s) within {timeout}s")
 
     def running(self):
         with self._lock:
@@ -165,10 +155,6 @@ class FakeLambda:
                 ).encode(),
             )
         if request["action"] == "invocations" and request["method"] == "POST":
-            with self._lock:
-                error = self.invoke_errors.pop(0) if self.invoke_errors else None
-            if error:
-                return _error(*error)
             return self._invoke(request["body"])
         return _error(400, "InvalidParameterValueException", "Unknown action")
 
@@ -183,8 +169,6 @@ class FakeLambda:
             "FAKE_LAMBDA_RESULT": result_path,
             "FAKE_LAMBDA_HANDLER_DIR": HANDLER_DIR,
         }
-        if self.handler_error:
-            env["FAKE_LAMBDA_HANDLER_ERROR"] = self.handler_error
 
         with open(log_path, "wb") as log:
             proc = subprocess.Popen(

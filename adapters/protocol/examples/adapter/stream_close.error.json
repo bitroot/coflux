@@ -1,0 +1,12 @@
+{
+  "method": "stream_close",
+  "params": {
+    "execution_id": "Rfnw:21:1",
+    "index": 0,
+    "error": {
+      "type": "builtins.ValueError",
+      "message": "producer failed",
+      "traceback": "Traceback (most recent call last):\n  File \"/home/user/.venv/lib/python3.12/site-packages/coflux/streams.py\", line 391, in _run\n    item = next(iterator)\n           ^^^^^^^^^^^^^^\n  File \"/home/user/project/conformance/__init__.py\", line 282, in produce_then_fail\n    raise ValueError(\"producer failed\")\nValueError: producer failed\n"
+    }
+  }
+}

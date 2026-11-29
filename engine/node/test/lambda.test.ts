@@ -166,6 +166,12 @@ test("Lambda not accepting the credentials fails the launch as unauthorized", as
   });
 });
 
+test("a Lambda invocation that returns without a function error is a worker that has exited cleanly", async () => {
+  const { launcher, data, fake } = await launched();
+  await fake.answer({ body: "null" });
+  assert.deepEqual(await launcher.poll(data), { status: "exited", error: null, logs: null });
+});
+
 test("a Lambda function error without a log has the error's own message stand in for one", async () => {
   const { launcher, data, fake } = await launched();
   await fake.answer({
@@ -211,4 +217,59 @@ test("stopping a Lambda worker asks nothing of Lambda, which has no way to", asy
   assert.deepEqual(await launcher.stop(), { ok: true });
   assert.equal(fake.requests.length, before);
   assert.deepEqual(await launcher.poll(data), { status: "running" });
+});
+
+test("a Lambda launch that's turned down fails with a code for what went wrong, and Lambda's own message", async () => {
+  const cases: [string, Parameters<typeof fakeLambda>[0], string, string | null][] = [
+    [
+      "no such function",
+      { configuration: apiError(404, "ResourceNotFoundException", "Function not found: nonexistent") },
+      "launch_function_not_found",
+      "Function not found: nonexistent",
+    ],
+    ["Lambda failing", { invoke: apiError(500, "ServiceException", "Try again") }, "launch_server_error", "Try again"],
+    ["throttled", { invoke: apiError(429, "TooManyRequestsException", "Rate exceeded") }, "launch_throttled", "Rate exceeded"],
+    [
+      "being updated",
+      { invoke: apiError(409, "ResourceConflictException", "The operation cannot be performed at this time.") },
+      "launch_function_not_ready",
+      "The operation cannot be performed at this time.",
+    ],
+    [
+      "an unreadable request",
+      { invoke: apiError(400, "InvalidRequestContentException", "Could not parse request body") },
+      "launch_invalid",
+      "Could not parse request body",
+    ],
+    [
+      "no network for it",
+      { invoke: apiError(502, "SubnetIPAddressLimitReachedException", "No addresses left") },
+      "launch_network_error",
+      "No addresses left",
+    ],
+    ["not allowed", { invoke: apiError(403, "AccessDeniedException", "No.") }, "launch_forbidden", "No."],
+    ["something else", { invoke: apiError(400, "NovelException", "Hm.") }, "launch_api_error", "Hm."],
+    ["no timeout in its configuration", { configuration: { body: "{}" } }, "launch_api_error", null],
+  ];
+  for (const [name, options, error, detail] of cases) {
+    const fake = fakeLambda(options);
+    const result = await new LambdaLauncher(new Aws(fake.http)).launch({
+      worker: "w",
+      pool: "p",
+      launcher: pool(),
+      env: ENV,
+      args: ARGS,
+    });
+    assert.deepEqual(result, { ok: false, error, detail }, name);
+  }
+});
+
+test("a Lambda invocation that fails once it's been accepted is reported with what Lambda said", async () => {
+  const { launcher, data, fake } = await launched();
+  await fake.answer(apiError(500, "ServiceException", "Lost it"));
+  assert.deepEqual(await launcher.poll(data), {
+    status: "exited",
+    error: "invoke_failed:ServiceException",
+    logs: "Lost it",
+  });
 });

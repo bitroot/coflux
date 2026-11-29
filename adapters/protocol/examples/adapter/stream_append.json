@@ -1,0 +1,14 @@
+{
+  "method": "stream_append",
+  "params": {
+    "execution_id": "RHG3:2:1",
+    "index": 0,
+    "sequence": 0,
+    "value": {
+      "type": "inline",
+      "format": "json",
+      "value": 0,
+      "references": []
+    }
+  }
+}

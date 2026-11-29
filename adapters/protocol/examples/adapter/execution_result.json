@@ -1,0 +1,12 @@
+{
+  "method": "execution_result",
+  "params": {
+    "execution_id": "RZv9:1:1",
+    "result": {
+      "type": "inline",
+      "format": "json",
+      "value": "hello joe",
+      "references": []
+    }
+  }
+}

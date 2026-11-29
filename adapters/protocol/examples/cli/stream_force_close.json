@@ -1,0 +1,8 @@
+{
+  "method": "stream_force_close",
+  "params": {
+    "execution_id": "Rfnw:11:1",
+    "index": 0,
+    "reason": "timeout"
+  }
+}

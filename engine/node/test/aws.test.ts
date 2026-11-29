@@ -243,3 +243,74 @@ test("a web identity's credentials are cached too", async () => {
   assert.deepEqual(await credentialsOf(aws, fromSurroundings()), first);
   assert.equal(requests.length, 1);
 });
+
+// Surroundings with nothing for the instance metadata endpoint to find, unless
+// a test says otherwise.
+function surroundings(http: HttpClient, env: { [name: string]: string }) {
+  return awsSurroundings(http, () => new Aws(http), { AWS_EC2_METADATA_DISABLED: "true", ...env });
+}
+
+test("the engine's own credentials are its environment's first, then an ECS task role's, then an instance profile's", async () => {
+  const fromEnv = surroundings(refuse, {
+    AWS_ACCESS_KEY_ID: "AKIAENV",
+    AWS_SECRET_ACCESS_KEY: "env-secret",
+    AWS_SESSION_TOKEN: "env-token",
+    AWS_CONTAINER_CREDENTIALS_RELATIVE_URI: "/v2/credentials/x",
+  });
+  assert.deepEqual(await fromEnv("eu-west-1"), {
+    accessKeyId: "AKIAENV",
+    secretAccessKey: "env-secret",
+    sessionToken: "env-token",
+  });
+
+  const role = JSON.stringify({ AccessKeyId: "ASIATASK", SecretAccessKey: "task-secret", Token: "task-token" });
+  const task = stub(200, role);
+  assert.deepEqual(await surroundings(task.http, { AWS_CONTAINER_CREDENTIALS_RELATIVE_URI: "/v2/credentials/x" })("eu-west-1"), {
+    accessKeyId: "ASIATASK",
+    secretAccessKey: "task-secret",
+    sessionToken: "task-token",
+  });
+  assert.equal(task.requests[0]!.url, "http://169.254.170.2/v2/credentials/x");
+
+  const dir = mkdtempSync(join(tmpdir(), "coflux-aws-"));
+  writeFileSync(join(dir, "token"), "pod-token\n");
+  const pod = stub(200, role);
+  await surroundings(pod.http, {
+    AWS_CONTAINER_CREDENTIALS_FULL_URI: "http://169.254.170.23/v1/credentials",
+    AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE: join(dir, "token"),
+  })("eu-west-1");
+  assert.equal(pod.requests[0]!.url, "http://169.254.170.23/v1/credentials");
+  assert.equal(pod.requests[0]!.headers!["authorization"], "pod-token");
+
+  // Instance metadata asks for a session token, then the role, then its
+  // credentials.
+  const asked: HttpRequest[] = [];
+  const instance: HttpClient = async (request) => {
+    asked.push(request);
+    if (request.method === "PUT") return { status: 200, headers: {}, body: "imds-token" };
+    if (request.url.endsWith("/security-credentials/")) return { status: 200, headers: {}, body: "worker-role\n" };
+    return { status: 200, headers: {}, body: JSON.stringify({ AccessKeyId: "ASIAEC2", SecretAccessKey: "ec2-secret" }) };
+  };
+  const found = await awsSurroundings(instance, () => new Aws(instance), {})("eu-west-1");
+  assert.deepEqual(found, { accessKeyId: "ASIAEC2", secretAccessKey: "ec2-secret" });
+  assert.deepEqual(
+    asked.map((r) => [r.method, r.url, r.headers!["x-aws-ec2-metadata-token"] ?? null]),
+    [
+      ["PUT", "http://169.254.169.254/latest/api/token", null],
+      ["GET", "http://169.254.169.254/latest/meta-data/iam/security-credentials/", "imds-token"],
+      ["GET", "http://169.254.169.254/latest/meta-data/iam/security-credentials/worker-role", "imds-token"],
+    ],
+  );
+});
+
+test("surroundings with no credentials in them, or none that can be read, have none", async () => {
+  assert.equal(await surroundings(refuse, {})("eu-west-1"), null);
+  const unreachable: HttpClient = async () => {
+    throw new Error("connect EHOSTUNREACH");
+  };
+  assert.equal(await awsSurroundings(unreachable, () => new Aws(unreachable), {})("eu-west-1"), null);
+  const garbled = stub(200, "not json");
+  assert.equal(await surroundings(garbled.http, { AWS_CONTAINER_CREDENTIALS_RELATIVE_URI: "/x" })("eu-west-1"), null);
+  const refused = stub(403, "{}");
+  assert.equal(await surroundings(refused.http, { AWS_CONTAINER_CREDENTIALS_RELATIVE_URI: "/x" })("eu-west-1"), null);
+});

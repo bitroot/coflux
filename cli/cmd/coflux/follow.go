@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
-	"sort"
+	"slices"
 	"strings"
 	"syscall"
 
@@ -256,9 +256,9 @@ func renderStepTree(data map[string]any, lastRendered map[string]stepState, line
 	}
 
 	// Sort children and roots by step ID for deterministic order
-	sort.Strings(roots)
+	slices.SortFunc(roots, compareIDs)
 	for k := range children {
-		sort.Strings(children[k])
+		slices.SortFunc(children[k], compareIDs)
 	}
 
 	// Walk tree depth-first to build output lines, collapsing groups
@@ -535,20 +535,14 @@ func latestExecutionStatus(executions map[string]any) (string, string, string) {
 		return "pending", "", ""
 	}
 
-	var latestAttempt string
-	for attempt := range executions {
-		if latestAttempt == "" || attempt > latestAttempt {
-			latestAttempt = attempt
-		}
-	}
-
-	exec, ok := executions[latestAttempt].(map[string]any)
+	latest := latestAttempt(executions)
+	exec, ok := executions[latest].(map[string]any)
 	if !ok {
-		return "pending", "", latestAttempt
+		return "pending", "", latest
 	}
 
 	status, detail, _ := computeExecutionStatus(exec)
-	return status, detail, latestAttempt
+	return status, detail, latest
 }
 
 // computeExecutionStatus determines the status string, detail, and timestamp
@@ -641,14 +635,7 @@ func checkAllComplete(data map[string]any) (exitCode int, done bool) {
 		}
 
 		// Check latest attempt for this step
-		var latestAttempt string
-		for attempt := range executions {
-			if latestAttempt == "" || attempt > latestAttempt {
-				latestAttempt = attempt
-			}
-		}
-
-		exec, ok := executions[latestAttempt].(map[string]any)
+		exec, ok := executions[latestAttempt(executions)].(map[string]any)
 		if !ok {
 			return 0, false
 		}
@@ -691,17 +678,12 @@ func checkRootComplete(data map[string]any) (exitCode int, done bool) {
 			return 0, false
 		}
 
-		var latestAttempt string
-		for attempt := range executions {
-			if latestAttempt == "" || attempt > latestAttempt {
-				latestAttempt = attempt
-			}
-		}
-		if latestAttempt == "" {
+		latest := latestAttempt(executions)
+		if latest == "" {
 			return 0, false
 		}
 
-		exec, ok := executions[latestAttempt].(map[string]any)
+		exec, ok := executions[latest].(map[string]any)
 		if !ok {
 			return 0, false
 		}

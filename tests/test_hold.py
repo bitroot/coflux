@@ -1,18 +1,21 @@
-"""Tests for a project on hold, and for the limits a project can be given.
+"""A project on hold, and the limits a project can be given.
 
-Both are settings of the engine, so each test has an engine of its own.
+Both are settings given to the engine process in its environment, so each
+test starts an engine of its own with them, and reads what comes back
+through the CLI and a worker: that the settings reach the engine, and that
+its refusals reach whoever asked, saying why.
 """
 
+import json
 import subprocess
-import time
 import uuid
 from contextlib import contextmanager
 
 import pytest
 from support import cli, protocol
 from support.engine import ManagedEngine
-from support.helpers import ADAPTER_SCRIPT, managed_worker, poll_result
-from support.manifest import task, workflow
+from support.helpers import ADAPTER_SCRIPT, managed_worker
+from support.manifest import manifest, task, workflow
 
 
 @contextmanager
@@ -36,18 +39,6 @@ def _restart(engine, **settings):
     engine.start()
 
 
-def _eventually(fn, timeout=20):
-    """What ``fn`` returns, once it stops raising."""
-    deadline = time.time() + timeout
-    while True:
-        try:
-            return fn()
-        except Exception:
-            if time.time() > deadline:
-                raise
-            time.sleep(0.2)
-
-
 def _submit_child(ex, target):
     """Have an execution submit a task, giving the adapter's whole reply."""
     return ex.conn._request(
@@ -55,35 +46,24 @@ def _submit_child(ex, target):
     )
 
 
-def test_a_project_on_hold_finishes_what_it_has_and_starts_nothing(tmp_path):
-    """On hold, a run that's under way can finish, and what it submits waits.
-    No new run is taken, and nothing waiting is given to a worker until the
-    hold is lifted."""
-    targets = [workflow("test", "parent"), task("test", "child")]
+def test_a_project_on_hold_starts_nothing_and_says_why(tmp_path):
+    """An engine started on hold refuses new runs and re-runs, and shows what
+    was waiting as held, giving the reason it was started with."""
+    manifest_path = tmp_path / "manifest.json"
+    manifest_path.write_text(json.dumps(manifest([workflow("test", "parent")])))
+    adapter = f"python3,{ADAPTER_SCRIPT},--manifest,{manifest_path}"
 
-    with (
-        _engine(tmp_path) as (engine, host),
-        managed_worker(targets, host, tmp_path / "worker", concurrency=2) as executor,
-    ):
+    with _engine(tmp_path) as (engine, host):
+        cli.manifests_register("test", adapter=adapter, host=host)
+        # No worker hosts it, so it's still waiting when the hold begins.
         run_id = cli.submit("test/parent", host=host)["runId"]
-        parent = executor.next_execute()
+        [waiting] = cli.queue(host=host)
 
         _restart(engine, COFLUX_HOLD="maintenance")
 
-        # Once the worker is back, what's running can still submit a step.
-        def submitted():
-            return _submit_child(parent, "child")["result"]["execution_id"]
-
-        child = _eventually(submitted)
-        with pytest.raises(TimeoutError):
-            executor.next_execute(timeout=3)
-
-        # It says why it's waiting.
-        assert cli.queue(host=host)[child]["dependencies"] == [
+        assert cli.queue(host=host)[waiting]["dependencies"] == [
             {"type": "hold", "reason": "maintenance"}
         ]
-
-        # Nothing new is taken, and why is said.
         with pytest.raises(subprocess.CalledProcessError) as refused:
             cli.submit("test/parent", host=host)
         assert "held" in refused.value.stderr
@@ -92,23 +72,10 @@ def test_a_project_on_hold_finishes_what_it_has_and_starts_nothing(tmp_path):
             cli.runs_rerun(f"{run_id}:1", host=host)
         assert "held" in refused.value.stderr
 
-        # What was running finishes.
-        parent.conn.complete(parent.execution_id, value="done")
-        assert poll_result(run_id, host, timeout=10)["value"]["data"] == "done"
-
-        _restart(engine)
-
-        # What was waiting is given out, and runs are taken again.
-        ex = executor.next_execute(timeout=20)
-        assert ex.execution_id == child
-        ex.conn.complete(ex.execution_id, value=1)
-        cli.submit("test/parent", host=host)
-        assert executor.next_execute().target == "parent"
-
 
 def test_limits_refuse_what_would_be_past_them(tmp_path):
-    """A run can only have so many steps, and only so much can wait for a
-    worker. What asks for more is told which limit it was."""
+    """What would take a run past its step limit, or the queue past its limit,
+    is refused, saying which limit it was."""
     targets = [workflow("test", "parent"), task("test", "child")]
     limits = {"COFLUX_MAX_RUN_STEPS": "2", "COFLUX_MAX_QUEUED": "2"}
 
@@ -120,6 +87,7 @@ def test_limits_refuse_what_would_be_past_them(tmp_path):
         cli.submit("test/parent", host=host)
         parent = executor.next_execute()
 
+        # Reaches the adapter as an error naming the limit.
         assert _submit_child(parent, "child")["result"]["execution_id"]
         refused = _submit_child(parent, "child")["error"]["message"]
         assert "limit_exceeded" in refused
@@ -132,28 +100,8 @@ def test_limits_refuse_what_would_be_past_them(tmp_path):
         assert "limit_exceeded" in full.value.stderr
         assert "queued" in full.value.stderr
 
-
-def test_a_worker_past_the_limit_is_refused_and_keeps_trying(tmp_path):
-    """Only so many workers can be connected. One more is told why it was
-    refused, once, and carries on trying."""
-    targets = [workflow("test", "parent")]
-
-    with (
-        _engine(tmp_path, COFLUX_MAX_WORKERS="1") as (_, host),
-        managed_worker(targets, host, tmp_path / "worker"),
-    ):
-        manifest_path = tmp_path / "worker" / "manifest.json"
-        socket_path = tmp_path / "spare.sock"
-        adapter = f"python3,{ADAPTER_SCRIPT},--manifest,{manifest_path},--socket,{socket_path}"
-        spare = cli.worker(["test"], adapter, host=host, log_level="debug")
-        try:
-            time.sleep(5)
-            assert spare.poll() is None
-        finally:
-            spare.terminate()
-            _, stderr = spare.communicate(timeout=10)
-        log = stderr.decode()
-        assert "the engine refused the connection" in log
-        assert "limit_exceeded" in log
-        # Said once, however often it's refused.
-        assert log.count("and will be tried again") == 1
+        # Run what was let in, so the worker has nothing to wait for as it stops.
+        parent.conn.complete(parent.execution_id, value=None)
+        for _ in range(2):
+            ex = executor.next_execute()
+            ex.conn.complete(ex.execution_id, value=None)

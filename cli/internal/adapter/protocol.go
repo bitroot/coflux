@@ -116,11 +116,12 @@ type ErrorInfo struct {
 // SelectResult represents the outcome of a select call where a handle
 // resolved. A nil *SelectResult means the select wait itself expired
 // without any handle resolving.
-// Status is one of "ok", "error", "cancelled", "dismissed", or "timeout"
-// (the last meaning the resolved handle's execution timed out).
+// Status is one of "ok", "error", "cancelled", "dismissed", "timeout",
+// "abandoned" or "crashed" (the last three being how the resolved
+// handle's execution ended).
 type SelectResult struct {
 	Winner *int         // index into handles
-	Status string       // "ok" | "error" | "cancelled" | "dismissed" | "timeout"
+	Status string       // "ok" | "error" | "cancelled" | "dismissed" | "timeout" | "abandoned" | "crashed"
 	Value  *Value       // set when Status == "ok"
 	Error  *ErrorDetail // set when Status == "error"
 }
@@ -155,27 +156,9 @@ func (e *RequestError) Error() string {
 	return e.Code
 }
 
-// ReadyMessage is sent by executor when it's ready for work
-type ReadyMessage struct {
-	Method string       `json:"method"` // "ready"
-	Params *ReadyParams `json:"params,omitempty"`
-}
-
 // ReadyParams contains the ready message parameters
 type ReadyParams struct {
 	Version string `json:"version"`
-}
-
-// ExecutionResultMessage is sent when execution completes successfully
-type ExecutionResultMessage struct {
-	Method string                `json:"method"` // "execution_result"
-	Params ExecutionResultParams `json:"params"`
-}
-
-// ExecutionResultParams contains the execution result
-type ExecutionResultParams struct {
-	ExecutionID string `json:"execution_id"`
-	Result      *Value `json:"result,omitempty"`
 }
 
 // Value represents a serialized value
@@ -188,44 +171,12 @@ type Value struct {
 	References [][]any        `json:"references,omitempty"`
 }
 
-// ExecutionErrorMessage is sent when execution fails
-type ExecutionErrorMessage struct {
-	Method string               `json:"method"` // "execution_error"
-	Params ExecutionErrorParams `json:"params"`
-}
-
-// ExecutionErrorParams contains error details
-type ExecutionErrorParams struct {
-	ExecutionID string      `json:"execution_id"`
-	Error       ErrorDetail `json:"error"`
-}
-
 // ErrorDetail describes an execution error
 type ErrorDetail struct {
 	Type      string `json:"type"` // "exception", "cancelled", etc.
 	Message   string `json:"message"`
 	Traceback string `json:"traceback,omitempty"`
 	Retryable *bool  `json:"retryable,omitempty"` // nil = default (true), false = don't retry
-}
-
-// LogMessage is sent during execution for logging
-type LogMessage struct {
-	Method string    `json:"method"` // "log"
-	Params LogParams `json:"params"`
-}
-
-// LogParams contains log details
-type LogParams struct {
-	ExecutionID string `json:"execution_id"`
-	Level       string `json:"level"` // "debug", "info", "warning", "error"
-	Message     string `json:"message"`
-}
-
-// ExecutorRequest represents a request from executor to CLI (requires response)
-type ExecutorRequest struct {
-	ID     int    `json:"id"`
-	Method string `json:"method"`
-	Params any    `json:"params"`
 }
 
 // SubmitExecutionParams for submit_execution request
@@ -249,11 +200,6 @@ type SubmitExecutionParams struct {
 	Concurrency *ConcurrencyConfig  `json:"concurrency,omitempty"`
 }
 
-// SubmitExecutionResult is the response to submit_execution
-type SubmitExecutionResult struct {
-	Reference []any `json:"reference"`
-}
-
 // SelectParams for select request
 type SelectParams struct {
 	ExecutionID     string         `json:"execution_id"`
@@ -271,20 +217,10 @@ type PersistAssetParams struct {
 	Entries     map[string][]any  `json:"entries,omitempty"` // Pre-resolved entries: {path: [blob_key, size, metadata]}
 }
 
-// PersistAssetResult is the response to persist_asset
-type PersistAssetResult struct {
-	Reference []any `json:"reference"`
-}
-
 // GetAssetParams for get_asset request
 type GetAssetParams struct {
 	ExecutionID string `json:"execution_id"`
 	AssetID     string `json:"asset_id"`
-}
-
-// GetAssetResult is the response to get_asset
-type GetAssetResult struct {
-	Paths []string `json:"paths"`
 }
 
 // CatalogPublishParams for catalog_publish request. Value is serialised
@@ -397,14 +333,6 @@ type StreamRegisterResult struct {
 	Head  int    `json:"head"`
 }
 
-// StreamDemandParams for stream_demand notification pushed CLI → adapter.
-// Grants the producer “n“ more credits for the given stream.
-type StreamDemandParams struct {
-	ExecutionID string `json:"execution_id"`
-	Index       int    `json:"index"`
-	N           int    `json:"n"`
-}
-
 // StreamAppendParams for stream_append notification.
 // Sequence is worker-assigned, monotonic per stream — it identifies the
 // item within its stream.
@@ -463,42 +391,6 @@ type StreamAckParams struct {
 type StreamUnsubscribeParams struct {
 	ExecutionID    string `json:"execution_id"`
 	SubscriptionID int    `json:"subscription_id"`
-}
-
-// StreamItemsParams for stream_items notification pushed CLI → adapter.
-// Items are [[sequence, value], ...] where value is a wire Value.
-type StreamItemsParams struct {
-	ExecutionID    string `json:"execution_id"`
-	SubscriptionID int    `json:"subscription_id"`
-	Items          []any  `json:"items"`
-}
-
-// StreamForceCloseParams for stream_force_close notification pushed
-// CLI → adapter. Tells the producer side that its stream has already
-// been closed externally (typically by the worker's idle-timeout
-// timer), so it should stop producing and skip sending its own
-// stream_close. “Reason“ is a semantic string — today just
-// “"timeout"“ but kept as a string for future extension.
-type StreamForceCloseParams struct {
-	ExecutionID string `json:"execution_id"`
-	Index       int    `json:"index"`
-	Reason      string `json:"reason"`
-}
-
-// StreamClosedParams for stream_closed notification pushed CLI → adapter.
-//
-// `Reason` is a semantic string ("complete" / "errored" / "cancelled" /
-// "abandoned" / "crashed" / "timeout" / "not_found" / ...). The adapter
-// maps it to whatever exception/return value is idiomatic in the target
-// language — the CLI doesn't fabricate types.
-//
-// `Error` is non-nil only when `Reason == "errored"`, carrying the
-// producer's actual `{type, message, frames}`.
-type StreamClosedParams struct {
-	ExecutionID    string         `json:"execution_id"`
-	SubscriptionID int            `json:"subscription_id"`
-	Reason         string         `json:"reason"`
-	Error          map[string]any `json:"error,omitempty"`
 }
 
 // DownloadBlobParams for download_blob request. Offset and length are

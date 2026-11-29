@@ -85,15 +85,47 @@ project, so a Studio sign-in, which is for a host, is for one project.
 ```bash
 npm --prefix engine run typecheck
 npm --prefix engine test
+```
 
-# The e2e suite, which runs the engine from source
+The engine's tests are in `node/test`, a file to a feature. Most drive the engine
+directly through `harness.ts`: an in-memory database, a clock the test moves, and
+sockets, cold storage and launchers the test answers for. Nothing sleeps. `host.ts`
+starts the real Node host, for what's the host's: requests, sockets, settings and
+files on disk.
+
+### Tests across the repository
+
+Each component's decisions are tested where they're made, and what's left for the
+end-to-end suite is what needs a real engine, a real CLI and real processes together.
+
+| | What it tests | How to run it |
+|---|---|---|
+| `engine/node/test` | Everything the engine decides | `npm --prefix engine test` |
+| `cli` | Everything the CLI decides: commands, and a worker against a scripted engine and adapter | `go test -C cli ./...` |
+| `adapters/python/tests` | The Python SDK, as its users see it | `uv run --with pytest --with pydantic pytest tests/`, in `adapters/python` |
+| `adapters/conformance` | What any adapter has to do on the wire, against a real adapter process | See its README |
+| `tests` | The engine, the CLI and an adapter together | Below |
+
+The adapter protocol is written down in `adapters/protocol`, as a schema that the
+conformance suite holds an adapter to, and that the end-to-end suite holds the CLI and
+its stand-in adapter to.
+
+```bash
+# The end-to-end suite, which runs the engine from source
 go build -C cli -o coflux ./cmd/coflux
-COFLUX_BIN=cli/coflux pytest tests -n auto --timeout=120
+pip install pytest pytest-xdist pytest-timeout jsonschema
+COFLUX_BIN=cli/coflux pytest tests -n auto --timeout=60
 
 # Or against a built executable
 COFLUX_ENGINE_COMMAND=engine/dist/coflux-engine \
-  COFLUX_BIN=cli/coflux pytest tests -n auto --timeout=120
+  COFLUX_BIN=cli/coflux pytest tests -n auto --timeout=60
 ```
 
-The pool tests need the longer timeout: some wait out a 30s stop grace period or a
-60s function timeout.
+`scripts/test-report.py run --coverage` runs every suite and writes
+`test-results/report.html`: the tests by feature and by layer, what each suite covers
+of the engine and the CLI that the others don't, and the slowest tests.
+
+An end-to-end test is often the only thing running the CLI code it goes through.
+`scripts/e2e-coverage.py collect` records what each one reaches, and
+`scripts/e2e-coverage.py query --drop <tests>` says which CLI statements nothing else
+would reach without them.

@@ -1,10 +1,10 @@
-// The launchers, against stand-ins for what they call. The e2e suite runs the
-// process, ECS and Lambda launchers for real (against fakes of the AWS APIs);
-// these cover what it can't reach.
+// The launchers, against stand-ins for what they call, and what the host gives
+// them: its HTTP client, and which of them it runs.
 
 import assert from "node:assert/strict";
 import { chmodSync, mkdtempSync, writeFileSync } from "node:fs";
-import { createServer } from "node:http";
+import { type IncomingHttpHeaders, createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -21,6 +21,8 @@ import {
   truncateBytes,
 } from "@coflux/launchers";
 import { DockerLauncher } from "../src/launchers/docker.ts";
+import { nodeHttp } from "../src/launchers/http.ts";
+import { Launchers } from "../src/launchers/index.ts";
 import { ProcessLauncher } from "../src/launchers/process.ts";
 
 test("requests are signed as AWS's own example is", async () => {
@@ -402,5 +404,167 @@ test("output cut inside a character is kept, from the next whole one", () => {
     assert.ok(tail !== null, `cut at ${max}`);
     assert.ok(new TextEncoder().encode(tail).length <= max);
     assert.ok(text.endsWith(tail));
+  }
+});
+
+// An HTTP server that answers as `answer` says, keeping what it was asked.
+async function listening(
+  answer: (request: { method: string; url: string; headers: IncomingHttpHeaders; body: string }) => {
+    status: number;
+    headers?: { [name: string]: string | string[] };
+    body?: string;
+  } | "hang up",
+) {
+  const requests: { method: string; url: string; headers: IncomingHttpHeaders; body: string }[] = [];
+  const server = createServer((request, response) => {
+    let body = "";
+    request.on("data", (chunk) => (body += chunk));
+    request.on("end", () => {
+      const received = { method: request.method!, url: request.url!, headers: request.headers, body };
+      requests.push(received);
+      const reply = answer(received);
+      if (reply === "hang up") return request.socket.destroy();
+      response.writeHead(reply.status, reply.headers).end(reply.body ?? "");
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address() as AddressInfo;
+  return { url: `http://127.0.0.1:${port}`, requests, close: () => new Promise((resolve) => server.close(resolve)) };
+}
+
+async function failure(promise: Promise<unknown>): Promise<HttpError> {
+  try {
+    await promise;
+  } catch (error) {
+    assert.ok(error instanceof HttpError, String(error));
+    return error;
+  }
+  assert.fail("expected the request to fail");
+}
+
+test("the host's HTTP client sends a request as it's given, and gives back the status, headers and body as they came", async () => {
+  const server = await listening(() => ({
+    status: 201,
+    headers: { "x-one": "1", "set-cookie": ["a=1", "b=2"] },
+    body: "créé",
+  }));
+  try {
+    const response = await nodeHttp({
+      method: "POST",
+      url: `${server.url}/2015-03-31/functions/f/invocations?Qualifier=live`,
+      headers: { "content-type": "application/json", "x-amz-target": "T" },
+      body: '{"name": "é"}',
+    });
+    assert.equal(response.status, 201);
+    assert.equal(response.body, "créé");
+    assert.equal(response.headers["x-one"], "1");
+    assert.equal(response.headers["set-cookie"], "a=1, b=2", "repeated headers joined");
+    const [sent] = server.requests;
+    assert.equal(sent!.method, "POST");
+    assert.equal(sent!.url, "/2015-03-31/functions/f/invocations?Qualifier=live");
+    assert.equal(sent!.headers["x-amz-target"], "T");
+    assert.equal(sent!.headers["content-length"], "14", "in bytes, not characters");
+    assert.equal(sent!.body, '{"name": "é"}');
+
+    await nodeHttp({ method: "GET", url: `${server.url}/jobs/j`, keepAlive: true });
+    const [, get] = server.requests;
+    assert.equal(get!.method, "GET");
+    assert.equal(get!.body, "");
+    assert.equal(get!.headers["content-length"], undefined);
+  } finally {
+    await server.close();
+  }
+});
+
+test("a request that never reached its server is told apart from one lost after it may have", async (t) => {
+  const closed = await listening(() => ({ status: 200 }));
+  await closed.close();
+  const refused = await failure(nodeHttp({ method: "GET", url: closed.url }));
+  assert.equal(refused.unsent, true);
+  assert.match(refused.message, /ECONNREFUSED/);
+
+  const unreadable = await failure(
+    nodeHttp({ method: "GET", url: "https://127.0.0.1:1/", tls: { ca: join(tmpdir(), "no-such-ca.pem") } }),
+  );
+  assert.equal(unreadable.unsent, true, "a CA that can't be read stops it being sent");
+  assert.match(unreadable.message, /ENOENT/);
+
+  const hangsUp = await listening(() => "hang up");
+  try {
+    const lost = await failure(nodeHttp({ method: "POST", url: hangsUp.url, body: "{}" }));
+    assert.equal(lost.unsent, false);
+    assert.equal(hangsUp.requests.length, 1, "it got there");
+  } finally {
+    await hangsUp.close();
+  }
+
+  // One that's taken too long is given up on, however far it got.
+  const silent = await listening(() => ({ status: 200 }));
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  try {
+    const pending = failure(nodeHttp({ method: "GET", url: silent.url, timeoutMs: 30_000 }));
+    t.mock.timers.tick(30_000);
+    const late = await pending;
+    assert.equal(late.unsent, false);
+    assert.equal(late.message, "request timed out");
+  } finally {
+    t.mock.timers.reset();
+    await silent.close();
+  }
+});
+
+test("a host runs the launchers it's configured for, and no others", () => {
+  const all = new Launchers(["process", "docker", "kubernetes", "ecs", "lambda", "other"], "coflux", tmpdir(), {});
+  assert.ok(all.get("process") instanceof ProcessLauncher);
+  assert.ok(all.get("docker") instanceof DockerLauncher);
+  assert.ok(all.get("kubernetes") instanceof KubernetesLauncher);
+  assert.ok(all.get("ecs") instanceof EcsLauncher);
+  assert.ok(all.get("lambda") instanceof LambdaLauncher);
+  assert.equal(all.get("other"), undefined);
+  all.stop();
+  const some = new Launchers(["process"], "coflux", tmpdir(), {});
+  assert.equal(some.get("ecs"), undefined);
+  assert.equal(some.get("lambda"), undefined);
+});
+
+test("a host's AWS launchers use its own credentials for a pool that names none, and its STS endpoint for a role", async () => {
+  const expiration = new Date(Date.now() + 3_600_000).toISOString();
+  const server = await listening((request) => {
+    if (request.method === "POST" && request.url === "/sts/") {
+      return {
+        status: 200,
+        body:
+          `<AssumeRoleResponse><AssumeRoleResult><Credentials><AccessKeyId>ASIAROLE</AccessKeyId>` +
+          `<SecretAccessKey>r</SecretAccessKey><SessionToken>role-token</SessionToken>` +
+          `<Expiration>${expiration}</Expiration></Credentials></AssumeRoleResult></AssumeRoleResponse>`,
+      };
+    }
+    // Too short a timeout to be invoked, so that a launch asks for nothing more.
+    return { status: 200, body: '{"Timeout": 3}' };
+  });
+  try {
+    const host = new Launchers(["lambda", "ecs"], "coflux", tmpdir(), {
+      AWS_ACCESS_KEY_ID: "AKIAHOST",
+      AWS_SECRET_ACCESS_KEY: "host-secret",
+      AWS_SESSION_TOKEN: "host-token",
+      AWS_ENDPOINT_URL_STS: `${server.url}/sts/`,
+    });
+    const launcher = { type: "lambda", function: "f", region: "eu-west-2", endpoint: server.url };
+    const launch = (fields = {}) =>
+      host.get("lambda")!.launch({ worker: "w", pool: "p", launcher: { ...launcher, ...fields }, env: {}, args: [] });
+    assert.equal((await launch()).ok, false);
+    const [configuration] = server.requests;
+    assert.match(String(configuration!.headers["authorization"]), /Credential=AKIAHOST\/\d{8}\/eu-west-2\/lambda\//);
+    assert.equal(configuration!.headers["x-amz-security-token"], "host-token");
+
+    await launch({ roleArn: "arn:aws:iam::123456789012:role/launcher", function: "g" });
+    const [, sts, assumed] = server.requests;
+    assert.equal(sts!.url, "/sts/");
+    assert.match(sts!.body, /Action=AssumeRole&/);
+    assert.match(String(sts!.headers["authorization"]), /Credential=AKIAHOST\//, "assumed with the host's own");
+    assert.match(String(assumed!.headers["authorization"]), /Credential=ASIAROLE\//);
+    assert.equal(assumed!.headers["x-amz-security-token"], "role-token");
+  } finally {
+    await server.close();
   }
 });

@@ -1,0 +1,17 @@
+{
+  "id": 5,
+  "method": "cancel",
+  "params": {
+    "execution_id": "Rfnw:12:1",
+    "handles": [
+      {
+        "type": "execution",
+        "id": "Rfnw:14:1"
+      },
+      {
+        "type": "execution",
+        "id": "Rfnw:15:1"
+      }
+    ]
+  }
+}

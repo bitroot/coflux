@@ -1,0 +1,11 @@
+{
+  "id": 21,
+  "result": {
+    "error": {
+      "type": "builtins.RuntimeError",
+      "message": "boom"
+    },
+    "status": "error",
+    "winner": 0
+  }
+}

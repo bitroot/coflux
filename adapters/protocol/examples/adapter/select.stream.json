@@ -1,0 +1,16 @@
+{
+  "id": 1,
+  "method": "select",
+  "params": {
+    "execution_id": "Rwb2:3:2",
+    "handles": [
+      {
+        "type": "stream",
+        "id": "Rwb2:2_0",
+        "sequence": 0
+      }
+    ],
+    "suspend": false,
+    "timeout_ms": 0
+  }
+}

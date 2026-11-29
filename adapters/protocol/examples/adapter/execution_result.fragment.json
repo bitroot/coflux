@@ -1,0 +1,23 @@
+{
+  "method": "execution_result",
+  "params": {
+    "execution_id": "R5kQ:2:1",
+    "result": {
+      "type": "inline",
+      "format": "json",
+      "value": {
+        "type": "ref",
+        "index": 0
+      },
+      "references": [
+        [
+          "fragment",
+          "bytes",
+          "/tmp/coflux_7hd02m",
+          5,
+          {}
+        ]
+      ]
+    }
+  }
+}

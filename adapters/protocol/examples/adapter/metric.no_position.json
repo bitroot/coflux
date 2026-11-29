@@ -1,0 +1,8 @@
+{
+  "method": "metric",
+  "params": {
+    "execution_id": "Rfnw:2:1",
+    "key": "loss",
+    "value": 0.25
+  }
+}

@@ -1,0 +1,15 @@
+{
+  "method": "execution_result",
+  "params": {
+    "execution_id": "RHG3:2:1",
+    "result": {
+      "type": "inline",
+      "format": "json",
+      "value": {
+        "type": "stream",
+        "id": "RHG3:2_0"
+      },
+      "references": []
+    }
+  }
+}

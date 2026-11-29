@@ -1,0 +1,15 @@
+{
+  "id": 15,
+  "method": "submit_execution",
+  "params": {
+    "execution_id": "Rfnw:1:1",
+    "module": "conformance",
+    "target": "produce_forever",
+    "arguments": [],
+    "type": "task",
+    "streams": {
+      "buffer": 5,
+      "timeout_ms": 250
+    }
+  }
+}

@@ -1,0 +1,11 @@
+{
+  "method": "execution_error",
+  "params": {
+    "execution_id": "Rx9b:1:1",
+    "error": {
+      "type": "builtins.ValueError",
+      "message": "kaboom",
+      "traceback": "Traceback (most recent call last):\n  File \"/home/user/project/conformance/smoke.py\", line 24, in explode\n    raise ValueError(\"kaboom\")\nValueError: kaboom\n"
+    }
+  }
+}

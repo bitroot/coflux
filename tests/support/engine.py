@@ -19,21 +19,18 @@ def _find_free_port():
         return s.getsockname()[1]
 
 
-def _wait_for_ready(port, token=None, timeout=15):
+def _wait_for_ready(port, timeout):
     """Wait until the engine is accepting HTTP requests.
 
     When the engine has ``COFLUX_REQUIRE_AUTH=true``, the discover endpoint
-    returns 401 without a token.  We accept any non-connection-error response
-    (including 401) as proof the engine is up, but if *token* is supplied we
-    send it so we get a clean 200.
+    returns 401 without a token, so any HTTP response, not only a 200, is
+    taken as proof the engine is up.
     """
     url = f"http://127.0.0.1:{port}/api/discover"
     deadline = time.time() + timeout
     while time.time() < deadline:
         try:
             headers = {"Host": f"healthcheck.localhost:{port}"}
-            if token:
-                headers["Authorization"] = f"Bearer {token}"
             req = urllib.request.Request(url, headers=headers)
             urllib.request.urlopen(req, timeout=1)
             return
@@ -49,15 +46,16 @@ SUPER_TOKEN = "test-super-token"
 
 
 class ManagedEngine:
-    """Start/stop a Coflux engine for tests.
+    """Start and stop a Coflux engine for tests.
 
-    Runs the engine from source (``npm --prefix engine install`` first),
-    or via Docker when COFLUX_IMAGE is set.
-    Auth is disabled so tests don't need tokens for normal operations.
-    A super token is configured for management endpoints (rotate, etc.).
+    Runs the engine from source (after ``npm --prefix engine install``), or
+    the command in COFLUX_ENGINE_COMMAND, or via Docker when COFLUX_IMAGE is
+    set. Auth isn't required, so most requests need no token; ``SUPER_TOKEN``
+    is configured for those that do.
 
-    Pass ``extra_env`` to override or extend the default environment
-    variables (e.g. to enable authentication).
+    Pass ``extra_env`` to override or extend the engine's environment (to
+    require auth, or to start it on hold, say). One made with just a
+    ``port`` and never started stands for an engine already running there.
     """
 
     def __init__(self, data_dir, port=None, extra_env=None):
@@ -68,11 +66,11 @@ class ManagedEngine:
         self._image = os.environ.get("COFLUX_IMAGE")
         self._extra_env = extra_env or {}
 
-    def start(self, timeout=30):
+    def start(self):
         if self._image:
-            self._start_docker(self._image, timeout)
+            self._start_docker(self._image, timeout=30)
         else:
-            self._start_local(timeout)
+            self._start_local(timeout=30)
 
     def _start_local(self, timeout):
         cli_path = os.path.abspath(os.environ.get("COFLUX_BIN", "coflux"))
@@ -83,17 +81,20 @@ class ManagedEngine:
             "COFLUX_DATA_DIR": self.data_dir,
             "COFLUX_PUBLIC_HOST": "%.localhost:" + str(self.port),
             "COFLUX_REQUIRE_AUTH": "false",
-            # kubernetes is allowed so that its configuration can be
-            # exercised; storing a pool config contacts no cluster. ecs
-            # and lambda are exercised against stand-ins for their APIs
+            # ecs and lambda are exercised against stand-ins for their APIs
             # (support.ecs, support.lambda_fake).
-            "COFLUX_LAUNCHER_TYPES": "process,docker,kubernetes,ecs,lambda",
+            "COFLUX_LAUNCHER_TYPES": "process,ecs,lambda",
             "COFLUX_SUPER_TOKEN_HASH": hashlib.sha256(SUPER_TOKEN.encode()).hexdigest(),
             # Signs service tokens and encrypts secrets.
             "COFLUX_SECRET": "test-secret",
             "COFLUX_CLI_PATH": cli_path,
             **self._extra_env,
         }
+        # Coverage collection: V8's for the engine, and Go's for the workers it
+        # launches, which inherit its environment.
+        for name in ("NODE_V8_COVERAGE", "GOCOVERDIR"):
+            if name in os.environ:
+                env[name] = os.environ[name]
         # COFLUX_ENGINE_COMMAND runs the suite against another build or host of
         # the engine, from the repository root. COFLUX_SERVER_COMMAND is its
         # old name, still read for now.
@@ -101,7 +102,9 @@ class ManagedEngine:
             "COFLUX_SERVER_COMMAND"
         )
         self._proc = subprocess.Popen(
-            command.split() if command else ["node", "--import", "tsx", "node/src/main.ts"],
+            command.split()
+            if command
+            else ["node", "--import", "tsx", "node/src/main.ts"],
             cwd=_REPO_DIR if command else _ENGINE_DIR,
             env=env,
             stdout=subprocess.DEVNULL,
@@ -154,7 +157,3 @@ class ManagedEngine:
                 self._proc.kill()
                 self._proc.wait()
             self._proc = None
-
-    def restart(self, timeout=30):
-        self.stop()
-        self.start(timeout=timeout)

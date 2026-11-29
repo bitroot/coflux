@@ -27,8 +27,6 @@ def main():
     sys.path.insert(0, os.environ["FAKE_LAMBDA_HANDLER_DIR"])
 
     try:
-        if os.environ.get("FAKE_LAMBDA_HANDLER_ERROR"):
-            raise RuntimeError(os.environ["FAKE_LAMBDA_HANDLER_ERROR"])
         import handler
 
         result = {"value": handler.handler(event, context)}

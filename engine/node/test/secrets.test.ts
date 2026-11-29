@@ -14,6 +14,7 @@ import { State } from "../../core/src/state.ts";
 import type { Topics } from "../../core/src/topics.ts";
 import { NodeSql } from "../src/sql.ts";
 import { Harness } from "./harness.ts";
+import { as, secured } from "./scenarios.ts";
 
 function state(config: { secret?: string; project?: string } = { secret: "s", project: "p" }) {
   const sql = new NodeSql(":memory:");
@@ -199,4 +200,98 @@ test("a launch fails, without calling the launcher, when a secret has gone or ca
   assert.deepEqual(failures(invalid.harness, invalid.workspace), [
     ["launch_secret_invalid", "secret can't be used: aws"],
   ]);
+});
+
+test("a secret is stored as AES-GCM under a key derived from the engine's secret", async () => {
+  const { createDecipheriv, hkdfSync } = await import("node:crypto");
+  const { harness, post } = secured();
+  const set = post("set_secret", {
+    name: "api-key",
+    workspaces: ["*", "staging"],
+    value: "s3cr3t",
+  });
+  assert.deepEqual(set.secrets, [
+    { workspaces: "*", version: 1 },
+    { workspaces: "staging", version: 1 },
+  ]);
+  post("set_secret", { name: "api-key", workspaces: ["staging"], value: "rotated" });
+
+  const rows = harness.sql.all<{
+    scope: string;
+    version: number;
+    nonce: Uint8Array;
+    ciphertext: Uint8Array;
+  }>(
+    `SELECT scope, version, nonce, ciphertext FROM secret_versions
+     WHERE ciphertext IS NOT NULL ORDER BY scope`,
+  );
+  const key = Buffer.from(hkdfSync("sha256", "engine-secret", "coflux-secrets", "aes-256-gcm", 32));
+  const plain = rows.map((row) => {
+    const sealed = Buffer.from(row.ciphertext);
+    assert.ok(!sealed.toString().includes("s3cr3t"));
+    const decipher = createDecipheriv("aes-256-gcm", key, Buffer.from(row.nonce));
+    decipher.setAAD(Buffer.from(`coflux\nsecret\np1\n${row.scope}\napi-key\n${row.version}`));
+    decipher.setAuthTag(sealed.subarray(-16));
+    return Buffer.concat([decipher.update(sealed.subarray(0, -16)), decipher.final()]).toString();
+  });
+  assert.deepEqual(plain, ["s3cr3t", "rotated"]);
+
+  const listed = as(harness, "super-token", "GET", "/topics/secrets").body;
+  assert.equal(listed["api-key@staging"].version, 2);
+  assert.ok(!JSON.stringify(listed).includes("s3cr3t"));
+});
+
+test("a value set for several scopes is a secret for each, rotated and deleted on its own", () => {
+  const { harness, post } = secured();
+  const listed = () =>
+    Object.values(as(harness, "super-token", "GET", "/topics/secrets").body as Record<string, any>)
+      .map((secret) => [secret.workspaces, secret.name, secret.version])
+      .sort();
+  const both = { name: "api-key", workspaces: ["staging", "production/*"], value: "v" };
+  assert.deepEqual(post("set_secret", both), {
+    name: "api-key",
+    secrets: [
+      { workspaces: "staging", version: 1 },
+      { workspaces: "production/*", version: 1 },
+    ],
+  });
+  post("set_secret", { name: "api-key", workspaces: ["staging"], value: "rotated" });
+  post("set_secret", { name: "other", workspaces: ["staging"], value: "x" });
+  assert.deepEqual(listed(), [
+    ["production/*", "api-key", 1],
+    ["staging", "api-key", 2],
+    ["staging", "other", 1],
+  ]);
+
+  // Deleting from scopes it's in and one it isn't deletes what's there.
+  const remove = (workspaces: string[]) =>
+    as(harness, "super-token", "POST", "/api/delete_secret", { name: "api-key", workspaces });
+  assert.deepEqual(remove(["staging", "production/*", "development"]), {
+    status: 200,
+    body: { workspaces: ["staging", "production/*"] },
+  });
+  assert.deepEqual(listed(), [["staging", "other", 1]]);
+  assert.equal(remove(["staging"]).status, 404);
+});
+
+test("a secret's name and scopes are checked before anything is set", () => {
+  const { harness, post } = secured();
+  const set = (body: object) => as(harness, "super-token", "POST", "/api/set_secret", body);
+  const refused = (details: object) => ({ status: 400, body: { error: "bad_request", details } });
+  const named = (name: string, workspaces: string[]) => set({ name, workspaces, value: "v" });
+  assert.deepEqual(named("not valid!", ["default"]), refused({ name: "invalid" }));
+  assert.deepEqual(named("ok", ["trailing/"]), refused({ workspaces: "invalid" }));
+  assert.deepEqual(named("ok", ["default", ""]), refused({ workspaces: "invalid" }));
+  // There's no scope by default.
+  assert.deepEqual(set({ name: "ok", value: "v" }), refused({ workspaces: "required" }));
+  assert.deepEqual(set({ name: "ok", workspaces: ["default"] }), refused({ value: "required" }));
+  const large = "x".repeat(65_537);
+  assert.deepEqual(set({ name: "ok", workspaces: ["default"], value: large }), refused({ value: "invalid" }));
+  assert.deepEqual(
+    as(harness, "super-token", "POST", "/api/delete_secret", { name: "ok", workspaces: ["trailing/"] }),
+    refused({ workspaces: "invalid" }),
+  );
+  assert.deepEqual(as(harness, "super-token", "GET", "/topics/secrets").body, {});
+  // An empty value is still a value.
+  assert.equal(post("set_secret", { name: "ok", workspaces: ["default"], value: "" }).secrets[0].version, 1);
 });

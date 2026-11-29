@@ -1,0 +1,268 @@
+// A worker's session: its connection, how it's known to be alive, what it's
+// given back when it reconnects, and what it's no longer given once draining.
+
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { setup } from "./harness.ts";
+import { commands, sentTo } from "./scenarios.ts";
+
+test("a disconnected session is given its reconnection timeout, then abandoned", () => {
+  const { harness, workspace } = setup();
+  harness.worker("a", workspace);
+  const { runId, executionId } = harness.submit(workspace);
+  assert.deepEqual(harness.executes("a"), [executionId]);
+
+  harness.disconnect("a");
+  assert.equal(harness.wakeAt, harness.now + 30_000);
+  harness.now += 29_999;
+  harness.engine.wake();
+  assert.equal(harness.run(workspace, runId).result, null);
+
+  harness.now += 1;
+  harness.engine.wake();
+  const execution = harness.run(workspace, runId);
+  assert.equal(execution.result.type, "abandoned");
+  assert.equal(execution.completion.kind, "abandoned");
+});
+
+test("the reconnection deadline survives losing memory", () => {
+  const { harness, workspace } = setup();
+  harness.worker("a", workspace);
+  const { runId } = harness.submit(workspace);
+  harness.disconnect("a");
+  const deadline = harness.wakeAt!;
+
+  harness.now += 10_000;
+  harness.restart();
+  assert.equal(harness.wakeAt, deadline, "measured from the disconnect, not the restart");
+  harness.now = deadline;
+  harness.engine.wake();
+  assert.equal(harness.run(workspace, runId).result.type, "abandoned");
+});
+
+test("a worker reconnecting to its session gets its executions back", () => {
+  const { harness, workspace } = setup();
+  const sessionId = harness.worker("a", workspace);
+  const { executionId } = harness.submit(workspace);
+  harness.disconnect("a");
+
+  const token = Buffer.from(sessionId).toString("base64url");
+  const upgrade = harness.engine.upgrade({
+    method: "GET",
+    path: "/worker",
+    query: { workspaceId: workspace },
+    headers: { "sec-websocket-protocol": `session.${token}, v1` },
+    body: "",
+  });
+  assert.ok(upgrade.ok);
+  harness.sockets.set("b", upgrade.attachment);
+  harness.engine.opened("b", upgrade.attachment);
+  const hello = harness.sent.at(-1)!;
+  assert.equal(hello.conn, "b");
+  assert.deepEqual(hello.frame[2], [executionId]);
+  assert.equal(harness.wakeAt, harness.now + 30_000, "only the liveness check is left");
+});
+
+test("what a worker finished while it was away is taken when it reconnects, though memory was lost", () => {
+  const { harness, workspace } = setup();
+  const sessionId = harness.worker("a", workspace, ["ok"], { concurrency: 0 });
+  const first = harness.submit(workspace);
+  const second = harness.submit(workspace);
+  harness.disconnect("a");
+  harness.now += 10_000;
+  harness.restart();
+
+  harness.reconnect("b", workspace, sessionId);
+  const running = [first.executionId, second.executionId];
+  assert.deepEqual(harness.sent.at(-1)!.frame, [0, sessionId.split(".")[0], running]);
+  harness.finish("b", first.executionId, 42);
+  harness.fail("b", second.executionId, { type: "RuntimeError", message: "something broke" });
+  assert.equal(harness.result(workspace, first.runId).value.data, 42);
+  const { error } = harness.result(workspace, second.runId);
+  assert.deepEqual([error.type, error.message], ["RuntimeError", "something broke"]);
+  assert.deepEqual(harness.executes("b"), [], "nothing sent again");
+});
+
+test("a worker gone silent with work running is noticed, though its socket isn't closed", () => {
+  const { harness, workspace } = setup();
+  harness.worker("a", workspace);
+  const { runId } = harness.submit(workspace);
+
+  harness.advance(30_000);
+  assert.deepEqual(harness.closes, [{ conn: "a", reason: "liveness_timeout" }]);
+  assert.equal(harness.run(workspace, runId).result, null, "it may yet reconnect");
+
+  harness.advance(30_000);
+  assert.equal(harness.run(workspace, runId).result.type, "abandoned");
+});
+
+test("a silent worker is noticed across hibernation, which silence itself causes", () => {
+  const { harness, workspace } = setup();
+  harness.worker("a", workspace);
+  const { runId } = harness.submit(workspace);
+
+  // With no messages arriving, the engine is unloaded, so every timer finds a new
+  // engine. Being woken by the timer mustn't read as having heard from the worker.
+  harness.advance(120_000, { hibernating: true });
+  assert.deepEqual(harness.closes, [{ conn: "a", reason: "liveness_timeout" }]);
+  assert.equal(harness.run(workspace, runId).result.type, "abandoned");
+});
+
+test("heartbeats keep a worker alive across restarts of the engine", () => {
+  const { harness, workspace } = setup();
+  harness.worker("a", workspace);
+  const { executionId } = harness.submit(workspace);
+
+  for (let elapsed = 0; elapsed < 120_000; elapsed += 5_000) {
+    harness.advance(5_000);
+    harness.message("a", "record_heartbeats", [{ [executionId]: 1 }]);
+  }
+  harness.restart();
+  harness.message("a", "record_heartbeats", [{ [executionId]: 1 }]);
+  harness.advance(5_000);
+  assert.deepEqual(harness.closes, []);
+});
+
+test("heartbeats keep a worker alive without setting the timer for each", () => {
+  const { harness, workspace } = setup();
+  harness.worker("a", workspace);
+  const { executionId } = harness.submit(workspace);
+  const before = harness.timersSet;
+
+  for (let elapsed = 0; elapsed < 120_000; elapsed += 5_000) {
+    harness.advance(5_000);
+    harness.message("a", "record_heartbeats", [{ [executionId]: 1 }]);
+  }
+  assert.deepEqual(harness.closes, []);
+  assert.ok(
+    harness.timersSet - before <= 5,
+    `${harness.timersSet - before} timers over 24 heartbeats`,
+  );
+});
+
+test("an idle worker can stay silent", () => {
+  const { harness, workspace } = setup();
+  harness.worker("a", workspace);
+  assert.equal(harness.wakeAt, null);
+  harness.advance(3_600_000);
+  assert.deepEqual(harness.closes, []);
+});
+
+test("a session's count of executions is kept by liveness checks and disconnects", () => {
+  const { harness, workspace } = setup();
+  const sessionId = harness.worker("a", workspace).split(".")[0]!;
+  const count = () => harness.get(`workspaces/${workspace}/sessions`)[sessionId].executions;
+  const first = harness.submit(workspace).executionId as string;
+  const second = harness.submit(workspace).executionId as string;
+  assert.equal(count(), 2);
+
+  // It isn't written per execution, so it's kept as of the last liveness check.
+  harness.advance(20_000);
+  harness.message("a", "record_heartbeats", [{ [first]: 1, [second]: 1 }]);
+  harness.advance(15_000);
+  harness.finish("a", first);
+  harness.finish("a", second);
+  harness.restart();
+  assert.equal(count(), 2);
+
+  harness.finish("a", harness.submit(workspace).executionId as string);
+  harness.disconnect("a");
+  harness.restart();
+  assert.equal(count(), 3, "and as of a disconnect");
+  assert.equal(harness.get(`workspaces/${workspace}/sessions`)[sessionId].executing, 0);
+});
+
+test("a worker that runs one thing at a time doesn't cost a session write per execution", () => {
+  const { harness, workspace } = setup();
+  harness.worker("a", workspace);
+  harness.finish("a", harness.submit(workspace).executionId as string);
+  harness.advance(1_000);
+  const writes = () =>
+    harness.sql.get<{ seen_at: number }>("SELECT seen_at FROM sessions")!.seen_at;
+  const before = writes();
+  for (let i = 0; i < 5; i++) {
+    harness.advance(1_000);
+    harness.finish("a", harness.submit(workspace).executionId as string);
+  }
+  assert.equal(writes(), before, "seen_at isn't rewritten while it's fresh");
+});
+
+test("a cancel made while its worker is away is delivered when it reconnects", () => {
+  const { harness, workspace } = setup();
+  const sessionId = harness.worker("a", workspace);
+  const { executionId } = harness.submit(workspace);
+  harness.disconnect("a");
+  harness.post("cancel_execution", { workspaceId: workspace, executionId });
+  harness.reconnect("b", workspace, sessionId);
+  assert.deepEqual(
+    sentTo(harness, "b", "abort").map((s) => s.frame[1].params),
+    [[executionId]],
+  );
+
+  // Memory keeps only what's unfinished, so after losing it the worker isn't
+  // told it has the execution at all, which it takes as being told to stop.
+  harness.disconnect("b");
+  harness.restart();
+  harness.reconnect("c", workspace, sessionId);
+  assert.deepEqual(harness.sent.at(-1)!.frame, [0, sessionId.split(".")[0], []]);
+});
+
+test("a finished execution a worker still reports is aborted, though memory was lost", () => {
+  const { harness, workspace } = setup();
+  harness.worker("a", workspace);
+  const { executionId } = harness.submit(workspace);
+  harness.post("cancel_execution", { workspaceId: workspace, executionId });
+  assert.equal(sentTo(harness, "a", "abort").length, 1);
+
+  harness.restart();
+  harness.message("a", "record_heartbeats", [{ [executionId]: 2 }]);
+  assert.deepEqual(
+    sentTo(harness, "a", "abort").map((s) => s.frame[1].params),
+    [[executionId], [executionId]],
+  );
+});
+
+test("a producer's credit and timer pause held back while it was away are sent when it reconnects", () => {
+  const { harness, workspace } = setup();
+  const sessionId = harness.worker("a", workspace, ["producer"]);
+  harness.worker("b", workspace, ["consumer"]);
+  const producer = harness.submit(workspace, "producer").executionId as string;
+  const consumer = harness.submit(workspace, "consumer").executionId as string;
+  harness.call("a", 1, "stream_register", [producer, 0, 0]);
+  const stream = harness.reply("a", 1)[2].id as string;
+  harness.disconnect("a");
+  harness.message("b", "stream_subscribe", [1, consumer, stream, 0, null, 16]);
+  harness.message("b", "suspend", [consumer, null, { stream_id: stream, sequence: 0 }]);
+  assert.deepEqual(commands(harness, "stream_demand"), []);
+
+  harness.reconnect("c", workspace, sessionId);
+  const params = (command: string) => sentTo(harness, "c", command).map((s) => s.frame[1].params);
+  assert.deepEqual(params("stream_demand"), [[producer, 0, 1]]);
+  assert.deepEqual(params("stream_timer_pause").at(-1), [producer, 0, true]);
+});
+
+test("after losing memory, a heartbeat that leaves out an execution abandons it, unless it's only just been sent", () => {
+  const { harness, workspace } = setup();
+  harness.worker("a", workspace);
+  const old = harness.submit(workspace);
+  harness.message("a", "record_heartbeats", [{ [old.executionId]: 1 }]);
+  harness.now += 15_000;
+  const fresh = harness.submit(workspace);
+  harness.restart();
+  harness.message("a", "record_heartbeats", [{}]);
+  assert.equal(harness.run(workspace, old.runId).result.type, "abandoned");
+  assert.equal(harness.run(workspace, fresh.runId).result, null, "the worker may not have it yet");
+});
+
+test("a draining worker is given nothing more, after losing memory or reconnecting", () => {
+  const { harness, workspace } = setup();
+  const sessionId = harness.worker("a", workspace);
+  harness.message("a", "session_draining", []);
+  harness.restart();
+  harness.submit(workspace);
+  assert.deepEqual(harness.executes("a"), []);
+  harness.disconnect("a");
+  harness.reconnect("b", workspace, sessionId);
+  harness.submit(workspace);
+  assert.deepEqual(harness.executes("b"), []);
+});
