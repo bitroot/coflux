@@ -14,7 +14,7 @@ func TestWatchingRedrawsAsTopicsChange(t *testing.T) {
 	engine := capturedEngine(t)
 	engine.Topic("workspaces/"+capturedWorkspace+"/manifests", map[string]any{}, fixture(t, "manifests"))
 
-	run := runCLIWith(t, engine, watching, "manifests", "inspect", "--watch")
+	run := runCLIWith(t, engine, cliOptions{timeout: time.Second}, "manifests", "inspect", "--watch")
 	if run.err != nil {
 		t.Fatal(run.err)
 	}

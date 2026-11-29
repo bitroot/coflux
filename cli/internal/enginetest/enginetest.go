@@ -19,6 +19,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/coder/websocket"
 )
@@ -272,11 +273,25 @@ func (e *Engine) serveSocket(w http.ResponseWriter, r *http.Request) {
 			send(ctx, conn, []any{0, channel, "not_found"})
 			continue
 		}
-		for _, value := range values {
-			send(ctx, conn, []any{2, channel, value})
-		}
+		go func() {
+			for i, value := range values {
+				// Apart, as an engine sends changes as they happen: values sent
+				// together can reach a client as one, as only the latest matters.
+				if i > 0 {
+					select {
+					case <-ctx.Done():
+						return
+					case <-time.After(topicInterval):
+					}
+				}
+				send(ctx, conn, []any{2, channel, value})
+			}
+		}()
 	}
 }
+
+// topicInterval separates the values a topic is given.
+const topicInterval = 50 * time.Millisecond
 
 func send(ctx context.Context, conn *websocket.Conn, message []any) {
 	data, _ := json.Marshal(message)
