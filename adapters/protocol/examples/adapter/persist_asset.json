@@ -1,0 +1,13 @@
+{
+  "id": 1,
+  "method": "persist_asset",
+  "params": {
+    "execution_id": "Rfnw:8:1",
+    "paths": {
+      "out/a.txt": "/tmp/coflux-exec-3131492317/out/a.txt"
+    },
+    "metadata": {
+      "name": "bundle"
+    }
+  }
+}

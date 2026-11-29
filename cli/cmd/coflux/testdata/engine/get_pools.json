@@ -1,0 +1,25 @@
+{
+  "body": {
+    "gpu": {
+      "idleTimeoutMs": 300000,
+      "launcher": {
+        "concurrency": 4,
+        "env": {
+          "A": "1",
+          "B": "2"
+        },
+        "image": "app:1",
+        "type": "docker"
+      },
+      "modules": [
+        "test"
+      ],
+      "provides": {
+        "gpu": [
+          "A100"
+        ]
+      }
+    }
+  },
+  "etag": "\"eba99c7c69402d714583d4c788fd12a2fb79db5ba9e33b7120abdc179c556e0f\""
+}

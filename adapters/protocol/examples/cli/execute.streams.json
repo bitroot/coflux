@@ -1,0 +1,14 @@
+{
+  "method": "execute",
+  "params": {
+    "execution_id": "Rfnw:11:1",
+    "module": "conformance",
+    "target": "produce_forever",
+    "arguments": [],
+    "working_dir": "/tmp/coflux-exec-3598471276",
+    "streams": {
+      "buffer": 5,
+      "timeout_ms": 250
+    }
+  }
+}

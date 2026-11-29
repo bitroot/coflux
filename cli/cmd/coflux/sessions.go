@@ -59,7 +59,11 @@ func parseSessionEntries(data map[string]any) []sessionEntry {
 		if ws, ok := s["workerState"].(string); ok {
 			entry.workerState = ws
 		}
-		if e, ok := s["executions"].(float64); ok {
+		// What it's running now is "executing"; "executions" is how many
+		// it's been given, which older engines sent for what it was running.
+		if e, ok := s["executing"].(float64); ok {
+			entry.executions = int(e)
+		} else if e, ok := s["executions"].(float64); ok {
 			entry.executions = int(e)
 		}
 		if c, ok := s["concurrency"].(float64); ok {

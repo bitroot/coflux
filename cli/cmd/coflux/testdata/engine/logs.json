@@ -1,0 +1,37 @@
+{
+  "cursor": ":1795984713321:3",
+  "logs": [
+    {
+      "executionId": "Rybc:1:1",
+      "level": 2,
+      "template": "starting {x}",
+      "timestamp": 1795984712847,
+      "values": {
+        "x": {
+          "data": {
+            "id": 42
+          },
+          "references": [],
+          "type": "raw"
+        }
+      },
+      "workspaceId": "W9Sw"
+    },
+    {
+      "executionId": "Rybc:1:1",
+      "level": 4,
+      "template": "careful",
+      "timestamp": 1795984712847,
+      "values": {},
+      "workspaceId": "W9Sw"
+    },
+    {
+      "executionId": "Rybc:1:2",
+      "level": 2,
+      "template": "done",
+      "timestamp": 1795984713321,
+      "values": {},
+      "workspaceId": "W9Sw"
+    }
+  ]
+}

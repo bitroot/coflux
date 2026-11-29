@@ -1,0 +1,14 @@
+{
+  "id": 2,
+  "method": "select",
+  "params": {
+    "execution_id": "RP7L:1:1",
+    "handles": [
+      {
+        "type": "execution",
+        "id": "RP7L:2:1"
+      }
+    ],
+    "suspend": true
+  }
+}

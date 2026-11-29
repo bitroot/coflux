@@ -1,0 +1,46 @@
+{
+  "entries": [
+    {
+      "createdAt": 1795984714862,
+      "createdBy": null,
+      "number": 2,
+      "path": "configs/c",
+      "publishedBy": null,
+      "sequence": 3,
+      "value": {
+        "data": null,
+        "references": [],
+        "type": "raw"
+      },
+      "workspaceId": "W9Sw"
+    },
+    {
+      "createdAt": 1795984712862,
+      "createdBy": null,
+      "number": 1,
+      "path": "models/m",
+      "publishedBy": "Rybc:4:1",
+      "sequence": 1,
+      "value": {
+        "data": {
+          "index": 0,
+          "type": "ref"
+        },
+        "references": [
+          {
+            "asset": {
+              "entry": null,
+              "name": "results",
+              "totalCount": 2,
+              "totalSize": 17
+            },
+            "assetId": "AyhfDLZgQdMx5rys7",
+            "type": "asset"
+          }
+        ],
+        "type": "raw"
+      },
+      "workspaceId": "W9Sw"
+    }
+  ]
+}

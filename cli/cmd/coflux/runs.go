@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/bitroot/coflux/cli/internal/blob"
@@ -217,17 +218,45 @@ func findStepByNumber(data map[string]any, stepNumber string) map[string]any {
 // latestExecution returns the latest execution (highest attempt) of a step.
 func latestExecution(step map[string]any) map[string]any {
 	executions, _ := step["executions"].(map[string]any)
-	var latestAttempt string
-	for attempt := range executions {
-		if latestAttempt == "" || attempt > latestAttempt {
-			latestAttempt = attempt
-		}
-	}
-	if latestAttempt != "" {
-		exec, _ := executions[latestAttempt].(map[string]any)
+	if attempt := latestAttempt(executions); attempt != "" {
+		exec, _ := executions[attempt].(map[string]any)
 		return exec
 	}
 	return nil
+}
+
+// latestAttempt returns the highest of a step's attempts, keyed by number:
+// attempt 10 comes after attempt 9.
+func latestAttempt(executions map[string]any) string {
+	latest, latestNumber := "", -1
+	for attempt := range executions {
+		number, err := strconv.Atoi(attempt)
+		if err != nil {
+			continue
+		}
+		if number > latestNumber {
+			latest, latestNumber = attempt, number
+		}
+	}
+	return latest
+}
+
+// captureExecution gets one attempt of a step, as the execution topic for it
+// shows it.
+func captureExecution(cmd *cobra.Command, workspaceID, runID, stepNumber, attempt string) (map[string]any, error) {
+	client, err := newClient()
+	if err != nil {
+		return nil, err
+	}
+	executionID := runID + ":" + stepNumber + ":" + attempt
+	data, err := client.CaptureTopic(cmd.Context(), fmt.Sprintf("workspaces/%s/runs/%s/executions/%s", workspaceID, runID, executionID))
+	if err != nil {
+		return nil, fmt.Errorf("failed to get execution: %w", err)
+	}
+	step := findStepByNumber(data, stepNumber)
+	executions, _ := step["executions"].(map[string]any)
+	exec, _ := executions[attempt].(map[string]any)
+	return exec, nil
 }
 
 // parseResultTarget parses a target string into runID, stepNumber, attempt.
@@ -354,7 +383,7 @@ func runRunsResult(cmd *cobra.Command, args []string) error {
 	target := args[0]
 	runID, stepNumber, attempt := parseResultTarget(target)
 
-	data, _, err := captureRunTopic(cmd, runID)
+	data, workspaceID, err := captureRunTopic(cmd, runID)
 	if err != nil {
 		return err
 	}
@@ -384,6 +413,15 @@ func runRunsResult(cmd *cobra.Command, args []string) error {
 		}
 		executions, _ := step["executions"].(map[string]any)
 		exec, _ = executions[attempt].(map[string]any)
+		// The run topic expands only one attempt of each step; the execution
+		// topic expands the one it's for.
+		attempts, _ := step["attempts"].(map[string]any)
+		if _, known := attempts[attempt]; exec == nil && known {
+			exec, err = captureExecution(cmd, workspaceID, runID, stepNumber, attempt)
+			if err != nil {
+				return err
+			}
+		}
 		if exec == nil {
 			return fmt.Errorf("execution attempt %s not found for step %s in run %s", attempt, stepNumber, runID)
 		}
@@ -515,8 +553,8 @@ func runRunsRerun(cmd *cobra.Command, args []string) error {
 		return nil
 	}
 
-	// Non-TTY: print execution info, wait for root step silently
-	fmt.Printf("%s:%d\n", result.ExecutionID, result.Attempt)
+	// Non-TTY: print the new execution's ID, wait for root step silently
+	fmt.Println(result.ExecutionID)
 	_, exitCode, err := waitForRootResult(cmd.Context(), getHost(), isSecure(), token, runID, workspaceID)
 	if err != nil {
 		return err

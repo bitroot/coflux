@@ -1,3 +1,6 @@
+from . import protocol_schema
+
+
 def _target(
     module,
     name,
@@ -5,11 +8,8 @@ def _target(
     parameters=None,
     *,
     retries=None,
-    cache=None,
     memo=None,
     delay=None,
-    recurrent=False,
-    wait_for=None,
     requires=None,
     timeout=None,
     streams=None,
@@ -20,23 +20,23 @@ def _target(
         "name": name,
         "type": type,
         # A parameter is either a name, or a dict for one carrying a default
-        # (JSON-encoded, as the adapter reports it).
+        # (JSON-encoded, as the adapter reports it). Both optional keys are
+        # always present, as a real adapter reports them.
         "parameters": [
-            {"name": p} if isinstance(p, str) else dict(p) for p in (parameters or [])
+            {
+                "annotation": None,
+                "default": None,
+                **({"name": p} if isinstance(p, str) else p),
+            }
+            for p in (parameters or [])
         ],
     }
     if retries is not None:
         target["retries"] = retries
-    if cache is not None:
-        target["cache"] = cache
     if memo is not None:
         target["memo"] = memo
     if delay is not None:
         target["delay_ms"] = delay
-    if recurrent:
-        target["recurrent"] = True
-    if wait_for is not None:
-        target["wait_for"] = wait_for
     if requires is not None:
         target["requires"] = requires
     if timeout is not None:
@@ -57,4 +57,8 @@ def task(module, name, parameters=None, **kwargs):
 
 
 def manifest(targets):
-    return {"targets": targets}
+    """The manifest the stand-in's discovery reports, checked against the
+    protocol schema so it can only claim what a real adapter could."""
+    result = {"targets": targets}
+    protocol_schema.check_manifest(result)
+    return result

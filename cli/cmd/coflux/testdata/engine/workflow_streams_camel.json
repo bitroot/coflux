@@ -1,0 +1,21 @@
+{
+  "configuration": {
+    "cache": null,
+    "concurrency": null,
+    "defer": null,
+    "delayMs": 0,
+    "memo": false,
+    "recurrent": false,
+    "requires": {},
+    "retries": null,
+    "streams": {
+      "buffer": 3,
+      "timeoutMs": null
+    },
+    "timeoutMs": 0,
+    "waitFor": []
+  },
+  "instruction": null,
+  "parameters": [],
+  "runs": {}
+}

@@ -1,0 +1,8 @@
+{
+  "id": 3,
+  "method": "upload_blob",
+  "params": {
+    "execution_id": "R5kQ:2:1",
+    "source_path": "/tmp/coflux_8f2kq1"
+  }
+}

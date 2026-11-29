@@ -440,7 +440,8 @@ function retryAttempt(
 
   const fraction =
     limit === null ? Math.random() : failures / Math.max(limit - 1, 1);
-  const delay = backoffMinMs + fraction * (backoffMaxMs - backoffMinMs);
+  // Times are whole milliseconds, and a point between the two bounds needn't be.
+  const delay = Math.round(backoffMinMs + fraction * (backoffMaxMs - backoffMinMs));
   return successor(state, key, "retry", state.now() + delay);
 }
 

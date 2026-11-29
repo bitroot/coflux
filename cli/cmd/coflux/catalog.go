@@ -4,8 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -348,7 +350,8 @@ func runCatalogDownload(cmd *cobra.Command, args []string) error {
 
 	fmt.Printf("Downloading %s@%d (%d files)...\n", getString(version, "path"), getInt64(version, "number"), total)
 	for _, p := range planned {
-		for key, entry := range p.entries {
+		for _, key := range slices.Sorted(maps.Keys(p.entries)) {
+			entry := p.entries[key]
 			destPath := filepath.Join(p.dest, key)
 			if err := os.MkdirAll(filepath.Dir(destPath), 0755); err != nil {
 				return fmt.Errorf("failed to create directory for %s: %w", key, err)

@@ -1,0 +1,44 @@
+{
+  "configuration": {
+    "cache": null,
+    "concurrency": null,
+    "defer": null,
+    "delayMs": 0,
+    "memo": false,
+    "recurrent": false,
+    "requires": {},
+    "retries": {
+      "backoffMaxMs": 0,
+      "backoffMinMs": 0,
+      "limit": 1
+    },
+    "streams": {
+      "buffer": 5,
+      "timeoutMs": 1000
+    },
+    "timeoutMs": 60000,
+    "waitFor": []
+  },
+  "instruction": null,
+  "parameters": [
+    {
+      "annotation": null,
+      "default": null,
+      "name": "x"
+    },
+    {
+      "annotation": null,
+      "default": "2",
+      "name": "y"
+    }
+  ],
+  "runs": {
+    "Rybc": {
+      "active": null,
+      "createdAt": 1795984712845,
+      "createdBy": null,
+      "id": "Rybc",
+      "outcome": "completed"
+    }
+  }
+}

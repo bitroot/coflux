@@ -2,6 +2,8 @@ package main
 
 import (
 	"fmt"
+	"slices"
+	"strings"
 
 	"github.com/spf13/cobra"
 )
@@ -55,6 +57,7 @@ func runWorkspacesList(cmd *cobra.Command, args []string) error {
 		}
 		rows = append(rows, []string{name, baseName})
 	}
+	slices.SortFunc(rows, func(a, b []string) int { return strings.Compare(a[0], b[0]) })
 
 	printTable([]string{"Name", "Base"}, rows)
 	return nil

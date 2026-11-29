@@ -6,16 +6,13 @@ describes them the way ECS describes tasks, so the launcher's whole path -
 request signing, the RunTask it builds, polling, stopping, and how a
 stopped task's state is read - is exercised without an AWS account.
 
-Requests aren't authenticated (there's no secret to check against), but
-what the launcher sends is kept for tests to inspect.
+Requests aren't authenticated: there's no secret to check against.
 """
 
 import json
 import os
-import signal
 import subprocess
 import threading
-import time
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -23,23 +20,19 @@ TARGET_PREFIX = "AmazonEC2ContainerServiceV20141113."
 
 
 class FakeEcs:
-    def __init__(self, cli_path, cwd, cluster="test-cluster", container_name="worker"):
+    def __init__(self, cli_path, cwd):
         self.cli_path = cli_path
         self.cwd = cwd
-        self.cluster = cluster
-        self.container_name = container_name
-        # (action, body, headers) in the order received.
-        self.requests: list[tuple[str, dict, dict]] = []
-        # task ARN -> {"proc", "stop_code", "stopped_reason", "container_reason",
-        # "exit_code"}
+        self.cluster = "test-cluster"
+        self.container_name = "worker"
+        # task ARN -> {"proc", "stop_code", "stopped_reason"}
         self.tasks = {}
-        # (type, message) to reject every RunTask with, or None.
-        self.run_task_error = None
-        # Likewise for DescribeTaskDefinition.
-        self.task_definition_error = None
         self._lock = threading.Lock()
         self._server = ThreadingHTTPServer(("127.0.0.1", 0), self._make_handler())
-        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        # Checking for shutdown every 50ms, so that closing is quick.
+        self._thread = threading.Thread(
+            target=self._server.serve_forever, args=(0.05,), daemon=True
+        )
 
     @property
     def endpoint(self):
@@ -58,52 +51,6 @@ class FakeEcs:
             if proc.poll() is None:
                 proc.kill()
                 proc.wait(timeout=5)
-
-    def requests_for(self, action):
-        with self._lock:
-            return [
-                (body, headers) for a, body, headers in self.requests if a == action
-            ]
-
-    def wait_for(self, action, count=1, timeout=30):
-        """Wait until ``count`` requests for ``action`` have been received."""
-        deadline = time.time() + timeout
-        while time.time() < deadline:
-            received = self.requests_for(action)
-            if len(received) >= count:
-                return received
-            time.sleep(0.1)
-        raise TimeoutError(f"{action} not received {count} time(s) within {timeout}s")
-
-    def task_arns(self):
-        with self._lock:
-            return list(self.tasks)
-
-    def pause(self, arn):
-        """Freeze a task's process, so it holds its connection open but acts
-        on nothing - the shape of a worker that won't respond."""
-        with self._lock:
-            proc = self.tasks[arn]["proc"]
-        proc.send_signal(signal.SIGSTOP)
-
-    def resume(self, arn):
-        with self._lock:
-            proc = self.tasks[arn]["proc"]
-        proc.send_signal(signal.SIGCONT)
-
-    def kill_with_oom(self, arn):
-        """Kill a task's process the way an OOM kill looks from ECS."""
-        with self._lock:
-            task = self.tasks[arn]
-            task["stop_code"] = "EssentialContainerExited"
-            task["stopped_reason"] = "Essential container in task exited"
-            task["container_reason"] = (
-                "OutOfMemoryError: Container killed due to memory usage"
-            )
-            task["exit_code"] = 137
-            proc = task["proc"]
-        proc.send_signal(signal.SIGKILL)
-        proc.wait(timeout=10)
 
     # --- Handling ---
 
@@ -125,14 +72,7 @@ class FakeEcs:
                 length = int(self.headers.get("Content-Length", "0"))
                 body = json.loads(self.rfile.read(length) or b"{}")
                 target = self.headers.get("X-Amz-Target", "")
-                action = (
-                    target[len(TARGET_PREFIX) :]
-                    if target.startswith(TARGET_PREFIX)
-                    else target
-                )
-                headers = {k.lower(): v for k, v in self.headers.items()}
-                with fake._lock:
-                    fake.requests.append((action, body, headers))
+                action = target.removeprefix(TARGET_PREFIX)
                 status, response = fake._dispatch(action, body)
                 payload = json.dumps(response).encode()
                 self.send_response(status)
@@ -145,9 +85,6 @@ class FakeEcs:
 
     def _dispatch(self, action, body):
         if action == "DescribeTaskDefinition":
-            if self.task_definition_error:
-                error_type, message = self.task_definition_error
-                return 400, {"__type": error_type, "message": message}
             return 200, {
                 "taskDefinition": {
                     "family": body.get("taskDefinition"),
@@ -166,9 +103,6 @@ class FakeEcs:
         }
 
     def _run_task(self, body):
-        if self.run_task_error:
-            error_type, message = self.run_task_error
-            return 400, {"__type": error_type, "message": message}
         if body.get("cluster") != self.cluster:
             return 400, {
                 "__type": "ClusterNotFoundException",
@@ -194,13 +128,7 @@ class FakeEcs:
             )
         arn = f"arn:aws:ecs:us-east-1:123456789012:task/{self.cluster}/{task_id}"
         with self._lock:
-            self.tasks[arn] = {
-                "proc": proc,
-                "stop_code": None,
-                "stopped_reason": None,
-                "container_reason": None,
-                "exit_code": None,
-            }
+            self.tasks[arn] = {"proc": proc, "stop_code": None, "stopped_reason": None}
         return 200, {
             "tasks": [{"taskArn": arn, "lastStatus": "PROVISIONING"}],
             "failures": [],
@@ -240,10 +168,7 @@ class FakeEcs:
         returncode = proc.poll()
         if returncode is None:
             return {"taskArn": arn, "lastStatus": "RUNNING", "containers": []}
-        exit_code = task["exit_code"] if task["exit_code"] is not None else returncode
-        container = {"name": self.container_name, "exitCode": exit_code}
-        if task["container_reason"]:
-            container["reason"] = task["container_reason"]
+        container = {"name": self.container_name, "exitCode": returncode}
         described = {
             "taskArn": arn,
             "lastStatus": "STOPPED",

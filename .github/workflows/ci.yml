@@ -9,8 +9,9 @@ on:
       - VERSION
       - engine/**
       - cli/**
-      - adapters/python/**
+      - adapters/**
       - tests/**
+      - scripts/**
       - Dockerfile
       - .github/workflows/ci.yml
   pull_request:
@@ -18,17 +19,22 @@ on:
       - VERSION
       - engine/**
       - cli/**
-      - adapters/python/**
+      - adapters/**
       - tests/**
+      - scripts/**
       - Dockerfile
       - .github/workflows/ci.yml
 
+# A newer push to the same branch or pull request replaces a run in progress.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  check:
+  # Static checks. Each runs whether or not one before it failed, so that one
+  # run shows every problem.
+  lint:
     runs-on: ubuntu-latest
-    concurrency:
-      group: ci-check-${{ github.ref }}
-      cancel-in-progress: true
     steps:
       - uses: actions/checkout@v4
 
@@ -39,25 +45,26 @@ jobs:
           cache: npm
           cache-dependency-path: engine/package-lock.json
 
-      - name: Install engine dependencies
-        working-directory: engine
-        run: npm ci --no-audit --no-fund
-
-      - name: Type-check engine
-        working-directory: engine
-        run: npm run typecheck
-
-      - name: Run engine tests
-        working-directory: engine
-        run: npm test
-
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
           go-version-file: cli/go.mod
           cache-dependency-path: cli/go.sum
 
+      - name: Install uv
+        uses: astral-sh/setup-uv@v4
+
+      - name: Install engine dependencies
+        working-directory: engine
+        run: npm ci --no-audit --no-fund
+
+      - name: Type-check engine
+        if: ${{ !cancelled() }}
+        working-directory: engine
+        run: npm run typecheck
+
       - name: Check Go formatting
+        if: ${{ !cancelled() }}
         working-directory: cli
         run: |
           unformatted=$(gofmt -l .)
@@ -67,24 +74,26 @@ jobs:
             exit 1
           fi
 
-      - name: Run CLI tests
+      - name: Vet Go
+        if: ${{ !cancelled() }}
         working-directory: cli
-        run: go test ./...
+        run: go vet ./...
 
-      - name: Install uv
-        uses: astral-sh/setup-uv@v4
-
-      - name: Check Python formatting and linting
+      - name: Check adapter formatting and linting
+        if: ${{ !cancelled() }}
         working-directory: adapters/python
         run: |
           uvx ruff format --check .
           uvx ruff check .
 
-      - name: Run adapter tests
-        working-directory: adapters/python
-        run: uv run --with pytest --with pydantic pytest tests/
+      - name: Check test formatting and linting
+        if: ${{ !cancelled() }}
+        run: |
+          uvx ruff format --check adapters/conformance tests scripts/test-report.py scripts/e2e-coverage.py
+          uvx ruff check adapters/conformance tests scripts/test-report.py scripts/e2e-coverage.py
 
       - name: Check version consistency
+        if: ${{ !cancelled() }}
         shell: python3 {0}
         run: |
           import tomllib, re
@@ -105,6 +114,7 @@ jobs:
           print(f"Versions consistent: {version} / {adapter_version}")
 
       - name: Lint changelogs
+        if: ${{ !cancelled() }}
         run: python3 scripts/lint-changelog.py engine/CHANGELOG.md cli/CHANGELOG.md adapters/python/CHANGELOG.md
 
   build-cli:
@@ -149,9 +159,6 @@ jobs:
 
   build-engine-image:
     runs-on: ubuntu-latest
-    concurrency:
-      group: ci-build-engine-image-${{ github.ref }}
-      cancel-in-progress: true
     steps:
       - uses: actions/checkout@v4
 
@@ -197,13 +204,11 @@ jobs:
           name: python-adapter
           path: adapters/python/dist/*
 
+  # Every suite, so that the report has them side by side, with what each covers
+  # of the engine and the CLI.
   test:
     runs-on: ubuntu-latest
-    needs: [build-cli]
     timeout-minutes: 15
-    concurrency:
-      group: ci-test-${{ github.ref }}
-      cancel-in-progress: true
     steps:
       - uses: actions/checkout@v4
 
@@ -218,6 +223,46 @@ jobs:
         working-directory: engine
         run: npm ci --no-audit --no-fund
 
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: cli/go.mod
+          cache-dependency-path: cli/go.sum
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v4
+
+      - name: Install test dependencies
+        run: pip install pytest pytest-xdist pytest-timeout jsonschema
+
+      - name: Run tests
+        run: python scripts/test-report.py run --coverage --race
+
+      - name: Summarise
+        if: always()
+        run: cat test-results/summary.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-report
+          path: test-results/report.html
+
+  # The end-to-end suite against the executable the release publishes, which the
+  # suite above runs from source.
+  test-engine-binary:
+    runs-on: ubuntu-latest
+    needs: [build-cli, build-engine-binary]
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
@@ -229,18 +274,26 @@ jobs:
           name: coflux-linux-amd64
           path: cli
 
-      - name: Make CLI executable
-        run: chmod +x cli/coflux-linux-amd64
+      - name: Download engine artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: coflux-engine-linux-amd64
+          path: engine/dist
+
+      - name: Unpack
+        run: |
+          chmod +x cli/coflux-linux-amd64
+          gunzip engine/dist/coflux-engine-linux-amd64.gz
+          chmod +x engine/dist/coflux-engine-linux-amd64
 
       - name: Install test dependencies
-        run: pip install pytest pytest-xdist pytest-timeout PyJWT cryptography
+        run: pip install pytest pytest-xdist pytest-timeout jsonschema
 
-      # The longer timeout is for the pool tests, some of which wait out a 30s stop
-      # grace period or a 60s function timeout.
       - name: Run E2E tests
         env:
           COFLUX_BIN: cli/coflux-linux-amd64
-        run: pytest tests/ -n auto --timeout=120
+          COFLUX_ENGINE_COMMAND: engine/dist/coflux-engine-linux-amd64
+        run: pytest tests -n auto --timeout=60
 
   # On each platform the release builds for, as the release does it, so that
   # what the release will publish has been built and started before then.

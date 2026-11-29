@@ -1,0 +1,8 @@
+{
+  "id": 2,
+  "method": "catalog_get",
+  "params": {
+    "execution_id": "Rfnw:10:1",
+    "path": "cap/one"
+  }
+}

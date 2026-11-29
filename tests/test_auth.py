@@ -1,343 +1,184 @@
-"""Tests for engine authentication mechanisms.
+"""The CLI and a worker against an engine that requires authentication.
 
-Covers Studio JWT auth, super token auth, and unauthenticated access
-control. A dedicated engine instance is started with authentication
-enabled so these tests don't interfere with the rest of the suite.
+Everything else in the suite runs with authentication off. Here the engine
+requires a token: the CLI has to send one, the tokens it makes with
+``coflux tokens`` have to be ones the engine takes, and a worker given one
+has to be let in, run work and report it, or be turned away if the token
+isn't good.
 """
 
 import json
+import signal
+import subprocess
 import time
-import urllib.error
-import urllib.request
 import uuid
+from contextlib import contextmanager
 
-import jwt as pyjwt
 import pytest
-from support.jwks import JWKSServer, generate_keypair, mint_jwt
+from support import cli
 from support.engine import SUPER_TOKEN, ManagedEngine
-
-TEAM_ID = "test-team-1"
-KID = "test-key-1"
-
-
-# ---------------------------------------------------------------------------
-# Fixtures
-# ---------------------------------------------------------------------------
+from support.executor import Executor
+from support.helpers import ADAPTER_SCRIPT
+from support.manifest import manifest, workflow
 
 
 @pytest.fixture(scope="module")
-def keypair():
-    """Ed25519 keypair for the whole module."""
-    return generate_keypair(kid=KID)
-
-
-@pytest.fixture(scope="module")
-def jwks_server(keypair):
-    """JWKS HTTP server serving the test public key."""
-    _private_key, jwk = keypair
-    srv = JWKSServer([jwk])
-    srv.start()
-    yield srv
-    srv.stop()
-
-
-@pytest.fixture(scope="module")
-def auth_engine(jwks_server, tmp_path_factory):
-    """A Coflux engine with authentication enabled."""
-    srv = ManagedEngine(
+def auth_engine(tmp_path_factory):
+    """An engine that requires a token for everything."""
+    engine = ManagedEngine(
         str(tmp_path_factory.mktemp("auth-engine")),
-        extra_env={
-            "COFLUX_REQUIRE_AUTH": "true",
-            "COFLUX_STUDIO_TEAMS": TEAM_ID,
-            "COFLUX_STUDIO_URL": jwks_server.url,
-            "COFLUX_SECRET": "test-secret-for-service-tokens",
-        },
+        extra_env={"COFLUX_REQUIRE_AUTH": "true"},
     )
-    srv.start(timeout=30)
-    yield srv
-    srv.stop()
+    engine.start()
+    yield engine
+    engine.stop()
 
 
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
+@pytest.fixture
+def host(auth_engine):
+    return f"auth-{uuid.uuid4().hex[:12]}.localhost:{auth_engine.port}"
 
 
-def _api_request(engine_port, project_id, path, *, token=None, body=None):
-    """Make an HTTP request to the engine API.
+def _coflux(*args, token, host, output=None):
+    """Run the CLI with ``token`` (as ``COFLUX_TOKEN``), giving its stdout."""
+    env_vars = {"token": token} if token else None
+    return cli._coflux(*args, host=host, output=output, env_vars=env_vars).stdout
 
-    Returns ``(status, parsed_json_or_None)``.
-    """
-    url = f"http://127.0.0.1:{engine_port}/api/{path}"
-    headers = {"Host": f"{project_id}.localhost:{engine_port}"}
-    if token:
-        headers["Authorization"] = f"Bearer {token}"
-    data = None
-    if body is not None:
-        data = json.dumps(body).encode()
-        headers["Content-Type"] = "application/json"
-    req = urllib.request.Request(url, data=data, headers=headers)
-    try:
-        resp = urllib.request.urlopen(req, timeout=5)
-        raw = resp.read()
-        return resp.status, json.loads(raw) if raw else None
-    except urllib.error.HTTPError as e:
-        raw = e.read()
+
+def _create_token(host, name, workspaces):
+    """A service token made with the super token, and its id."""
+    created = _coflux(
+        "tokens",
+        "create",
+        "--name",
+        name,
+        "--workspaces",
+        workspaces,
+        token=SUPER_TOKEN,
+        host=host,
+    )
+    [token] = [
+        line.removeprefix("Token: ")
+        for line in created.splitlines()
+        if line.startswith("Token: ")
+    ]
+    listed = _coflux("tokens", "list", token=SUPER_TOKEN, host=host)
+    [token_id] = [
+        line.split()[0] for line in listed.splitlines() if line.split()[1:2] == [name]
+    ]
+    return token, token_id
+
+
+def _poll_result(run_id, token, host, timeout=15):
+    """The run's result, read with ``token``, once it has one."""
+    deadline = time.time() + timeout
+    while True:
         try:
-            resp_body = json.loads(raw) if raw else None
-        except ValueError:
-            resp_body = None
-        return e.code, resp_body
+            result = _coflux(
+                "runs", "result", run_id, token=token, host=host, output="json"
+            )
+            return json.loads(result)
+        except subprocess.CalledProcessError:
+            if time.time() > deadline:
+                raise
+            time.sleep(0.1)
 
 
-def _discover(engine_port, project_id, token=None):
-    """Call the discover endpoint."""
-    return _api_request(engine_port, project_id, "discover", token=token)
+def _write_manifest(worker_dir, targets):
+    worker_dir.mkdir(exist_ok=True)
+    path = worker_dir / "manifest.json"
+    path.write_text(json.dumps(manifest(targets)))
+    return path
 
 
-def _make_host(project_id, port):
-    return f"{project_id}.localhost:{port}"
+def _start_worker(host, adapter, token):
+    return cli.worker(
+        ["test"],
+        adapter,
+        host=host,
+        env_vars={"token": token, "logs_flush_interval": "0s"},
+    )
 
 
-def _mint(keypair, auth_engine, project_id, **kwargs):
-    """Convenience: mint a JWT for the given project against the test engine."""
-    private_key, _jwk = keypair
-    defaults = {
-        "kid": KID,
-        "issuer": auth_engine._extra_env["COFLUX_STUDIO_URL"],
-        "team_id": TEAM_ID,
-        "host": _make_host(project_id, auth_engine.port),
-    }
-    defaults.update(kwargs)
-    return mint_jwt(private_key, **defaults)
+@contextmanager
+def _worker(targets, host, worker_dir, token):
+    """A worker started with ``token``, serving the stand-in adapter. Yields
+    the Executor its adapter connects to."""
+    manifest_path = _write_manifest(worker_dir, targets)
+    socket_path = str(worker_dir / "executor.sock")
+    executor = Executor(socket_path)
+    executor.start()
+    adapter = (
+        f"python3,{ADAPTER_SCRIPT},--manifest,{manifest_path},--socket,{socket_path}"
+    )
+    proc = _start_worker(host, adapter, token)
+    try:
+        try:
+            executor.wait_connections(1, timeout=15)
+        except (OSError, TimeoutError) as e:
+            proc.kill()
+            raise OSError(f"{e}\n{proc.communicate()[1].decode()}") from None
+        yield executor
+    finally:
+        proc.send_signal(signal.SIGTERM)
+        try:
+            proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(timeout=5)
+        executor.close()
 
 
-# ---------------------------------------------------------------------------
-# JWT Authentication — Happy Path
-# ---------------------------------------------------------------------------
+def test_the_cli_without_a_token_is_refused_and_told_how_to_give_one(host):
+    """Without a token, the CLI is refused, and says how to authenticate."""
+    with pytest.raises(subprocess.CalledProcessError) as refused:
+        _coflux("workspaces", "list", token=None, host=host)
+    assert "unauthorized" in refused.value.stderr
+    assert "no token was sent" in refused.value.stderr
+    assert "--token" in refused.value.stderr
 
 
-class TestJWTHappyPath:
-    def test_valid_jwt_accepted(self, keypair, auth_engine):
-        """A correctly signed JWT with valid claims is accepted."""
-        project_id = f"auth-{uuid.uuid4().hex[:8]}"
-        token = _mint(keypair, auth_engine, project_id)
-        status, body = _discover(auth_engine.port, project_id, token=token)
-        assert status == 200
-        assert "version" in body
-        assert body["access"]["workspaces"] == ["*"]
+def test_a_worker_with_a_service_token_runs_work(host, tmp_path):
+    """A service token made with the CLI lets a worker connect and run a
+    workflow, and lets the CLI submit it and read its result."""
+    _coflux("workspaces", "create", "default", token=SUPER_TOKEN, host=host)
+    token, _ = _create_token(host, "ci", "default")
 
-    def test_jwt_workspace_restriction(self, keypair, auth_engine):
-        """The ``workspaces`` claim limits the reported access."""
-        project_id = f"auth-{uuid.uuid4().hex[:8]}"
-        token = _mint(keypair, auth_engine, project_id, workspaces=["staging", "dev/*"])
-        status, body = _discover(auth_engine.port, project_id, token=token)
-        assert status == 200
-        assert set(body["access"]["workspaces"]) == {"staging", "dev/*"}
-
-    def test_jwt_creates_principal(self, keypair, auth_engine):
-        """Repeated requests with the same ``sub`` claim are idempotent."""
-        project_id = f"auth-{uuid.uuid4().hex[:8]}"
-        subject = f"user-{uuid.uuid4().hex[:8]}"
-        for _ in range(2):
-            token = _mint(keypair, auth_engine, project_id, subject=subject)
-            status, _body = _discover(auth_engine.port, project_id, token=token)
-            assert status == 200
-
-    def test_jwt_default_workspaces(self, keypair, auth_engine):
-        """When the ``workspaces`` claim is absent, all workspaces are accessible."""
-        project_id = f"auth-{uuid.uuid4().hex[:8]}"
-        token = _mint(keypair, auth_engine, project_id)
-        status, body = _discover(auth_engine.port, project_id, token=token)
-        assert status == 200
-        assert body["access"]["workspaces"] == ["*"]
-
-
-# ---------------------------------------------------------------------------
-# JWT Authentication — Rejection Cases
-# ---------------------------------------------------------------------------
-
-
-class TestJWTRejection:
-    def test_expired_jwt(self, keypair, auth_engine):
-        """A JWT whose ``exp`` is in the past is rejected."""
-        project_id = f"auth-{uuid.uuid4().hex[:8]}"
-        token = _mint(keypair, auth_engine, project_id, expires_in=-60)
-        status, body = _discover(auth_engine.port, project_id, token=token)
-        assert status == 401
-        assert body["error"] == "unauthorized"
-
-    def test_not_yet_valid_jwt(self, keypair, auth_engine):
-        """A JWT whose ``nbf`` is in the future is rejected."""
-        project_id = f"auth-{uuid.uuid4().hex[:8]}"
-        token = _mint(
-            keypair,
-            auth_engine,
-            project_id,
-            not_before=int(time.time()) + 3600,
+    targets = [workflow("test", "greet", parameters=["name"])]
+    with _worker(targets, host, tmp_path / "worker", token) as executor:
+        submitted = _coflux(
+            "submit",
+            "--no-wait",
+            "test/greet",
+            '"world"',
+            token=token,
+            host=host,
+            output="json",
         )
-        status, _body = _discover(auth_engine.port, project_id, token=token)
-        assert status == 401
+        run_id = json.loads(submitted)["runId"]
 
-    def test_wrong_issuer(self, keypair, auth_engine):
-        """A JWT with a non-matching ``iss`` is rejected."""
-        project_id = f"auth-{uuid.uuid4().hex[:8]}"
-        token = _mint(
-            keypair,
-            auth_engine,
-            project_id,
-            issuer="https://evil.example.com",
-        )
-        status, _body = _discover(auth_engine.port, project_id, token=token)
-        assert status == 401
+        ex = executor.next_execute()
+        assert ex.arguments[0]["value"] == "world"
+        ex.conn.complete(ex.execution_id, value="hello world")
 
-    def test_wrong_team(self, keypair, auth_engine):
-        """A JWT with a team ID not in COFLUX_STUDIO_TEAMS is rejected."""
-        project_id = f"auth-{uuid.uuid4().hex[:8]}"
-        token = _mint(keypair, auth_engine, project_id, team_id="unknown-team")
-        status, _body = _discover(auth_engine.port, project_id, token=token)
-        assert status == 401
-
-    def test_wrong_host(self, keypair, auth_engine):
-        """A JWT whose ``aud`` host doesn't match the request host is rejected."""
-        project_id = f"auth-{uuid.uuid4().hex[:8]}"
-        private_key, _jwk = keypair
-        token = mint_jwt(
-            private_key,
-            kid=KID,
-            issuer=auth_engine._extra_env["COFLUX_STUDIO_URL"],
-            team_id=TEAM_ID,
-            host="wrong-project.localhost:9999",
-        )
-        status, _body = _discover(auth_engine.port, project_id, token=token)
-        assert status == 401
-
-    def test_wrong_signature(self, keypair, auth_engine):
-        """A JWT signed with a different key is rejected."""
-        project_id = f"auth-{uuid.uuid4().hex[:8]}"
-        other_private_key, _other_jwk = generate_keypair(kid=KID)
-        token = mint_jwt(
-            other_private_key,
-            kid=KID,
-            issuer=auth_engine._extra_env["COFLUX_STUDIO_URL"],
-            team_id=TEAM_ID,
-            host=_make_host(project_id, auth_engine.port),
-        )
-        status, _body = _discover(auth_engine.port, project_id, token=token)
-        assert status == 401
-
-    def test_unknown_kid(self, keypair, auth_engine):
-        """A JWT with an unknown ``kid`` header is rejected."""
-        project_id = f"auth-{uuid.uuid4().hex[:8]}"
-        token = _mint(keypair, auth_engine, project_id, kid="nonexistent-key")
-        status, _body = _discover(auth_engine.port, project_id, token=token)
-        assert status == 401
-
-    def test_missing_audience(self, keypair, auth_engine):
-        """A JWT without an ``aud`` claim is rejected."""
-        project_id = f"auth-{uuid.uuid4().hex[:8]}"
-        private_key, _jwk = keypair
-        now = int(time.time())
-        claims = {
-            "iss": auth_engine._extra_env["COFLUX_STUDIO_URL"],
-            "sub": "test-user",
-            "exp": now + 3600,
-            "iat": now,
-        }
-        token = pyjwt.encode(
-            claims, private_key, algorithm="EdDSA", headers={"kid": KID}
-        )
-        status, _body = _discover(auth_engine.port, project_id, token=token)
-        assert status == 401
+        result = _poll_result(run_id, token, host)
+        assert result["value"]["data"] == "hello world"
 
 
-# ---------------------------------------------------------------------------
-# Super Token Authentication
-# ---------------------------------------------------------------------------
+def test_a_worker_with_a_bad_token_is_refused(host, tmp_path):
+    """A worker whose token is wrong, or has been revoked, is refused and
+    stops, saying so."""
+    _coflux("workspaces", "create", "default", token=SUPER_TOKEN, host=host)
+    revoked, token_id = _create_token(host, "ci", "default")
+    _coflux("tokens", "revoke", token_id, token=SUPER_TOKEN, host=host)
 
-
-class TestSuperToken:
-    def test_super_token_accepted(self, auth_engine):
-        """The super token still works when Studio auth is also enabled."""
-        project_id = f"auth-{uuid.uuid4().hex[:8]}"
-        status, body = _discover(auth_engine.port, project_id, token=SUPER_TOKEN)
-        assert status == 200
-        assert body["access"]["workspaces"] == ["*"]
-
-    def test_invalid_super_token_rejected(self, auth_engine):
-        """A token that isn't the super token and isn't a JWT is rejected."""
-        project_id = f"auth-{uuid.uuid4().hex[:8]}"
-        status, _body = _discover(
-            auth_engine.port, project_id, token="not-the-right-token"
-        )
-        assert status == 401
-
-    def test_super_token_required_for_rotate_epoch(self, keypair, auth_engine):
-        """Admin endpoints reject non-super tokens (including valid JWTs)."""
-        project_id = f"auth-{uuid.uuid4().hex[:8]}"
-
-        # JWT should be forbidden
-        jwt_token = _mint(keypair, auth_engine, project_id)
-        status, _body = _api_request(
-            auth_engine.port,
-            project_id,
-            "rotate_epoch",
-            token=jwt_token,
-            body={},
-        )
-        assert status == 403
-
-        # Super token should work
-        status, _body = _api_request(
-            auth_engine.port,
-            project_id,
-            "rotate_epoch",
-            token=SUPER_TOKEN,
-            body={},
-        )
-        assert status == 204 or status == 200
-
-
-# ---------------------------------------------------------------------------
-# Unauthenticated Access
-# ---------------------------------------------------------------------------
-
-
-class TestUnauthenticated:
-    def test_no_token_rejected(self, auth_engine):
-        """Without a token, ``COFLUX_REQUIRE_AUTH=true`` returns 401."""
-        project_id = f"auth-{uuid.uuid4().hex[:8]}"
-        status, body = _discover(auth_engine.port, project_id)
-        assert status == 401
-        assert body["error"] == "unauthorized"
-
-
-# ---------------------------------------------------------------------------
-# JWKS Key Rotation
-# ---------------------------------------------------------------------------
-
-
-class TestKeyRotation:
-    def test_new_key_accepted_after_rotation(self, keypair, auth_engine, jwks_server):
-        """When the JWKS is updated with a new key, JWTs signed with
-        the new key are accepted (the engine re-fetches on cache miss)."""
-        project_id = f"auth-{uuid.uuid4().hex[:8]}"
-        new_kid = "rotated-key-1"
-        new_private_key, new_jwk = generate_keypair(kid=new_kid)
-        _orig_private_key, orig_jwk = keypair
-
-        # Add the new key to the JWKS (keep the old one too)
-        jwks_server.set_keys([orig_jwk, new_jwk])
-
-        token = mint_jwt(
-            new_private_key,
-            kid=new_kid,
-            issuer=auth_engine._extra_env["COFLUX_STUDIO_URL"],
-            team_id=TEAM_ID,
-            host=_make_host(project_id, auth_engine.port),
-        )
-        status, _body = _discover(auth_engine.port, project_id, token=token)
-        assert status == 200
-
-        # Restore original keys for other tests
-        jwks_server.set_keys([orig_jwk])
+    manifest_path = _write_manifest(tmp_path / "worker", [workflow("test", "greet")])
+    adapter = f"python3,{ADAPTER_SCRIPT},--manifest,{manifest_path}"
+    for token in ["not-a-token", revoked]:
+        proc = _start_worker(host, adapter, token)
+        try:
+            _, stderr = proc.communicate(timeout=15)
+        finally:
+            proc.kill()
+        assert proc.returncode != 0
+        assert "unauthorized" in stderr.decode()

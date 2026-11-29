@@ -1,0 +1,14 @@
+{
+  "id": 2,
+  "method": "select",
+  "params": {
+    "execution_id": "RGB4:2:1",
+    "handles": [
+      {
+        "type": "input",
+        "id": "RGB4/i1"
+      }
+    ],
+    "suspend": true
+  }
+}

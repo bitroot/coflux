@@ -1,0 +1,22 @@
+{
+  "id": 1,
+  "method": "submit_input",
+  "params": {
+    "execution_id": "RGB4:2:1",
+    "template": "Approve {name}?",
+    "placeholders": {
+      "name": {
+        "type": "inline",
+        "format": "json",
+        "value": "joe",
+        "references": []
+      }
+    },
+    "key": "a151b5aa8b4f1fb2",
+    "title": "Approve",
+    "actions": [
+      "Yes",
+      "No"
+    ]
+  }
+}

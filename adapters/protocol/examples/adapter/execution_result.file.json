@@ -1,0 +1,12 @@
+{
+  "method": "execution_result",
+  "params": {
+    "execution_id": "R5kQ:2:1",
+    "result": {
+      "type": "file",
+      "format": "json",
+      "path": "/tmp/coflux_k2j9x0",
+      "references": []
+    }
+  }
+}

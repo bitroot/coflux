@@ -1,0 +1,3040 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://coflux.com/schemas/adapter-protocol.json",
+  "title": "Coflux adapter protocol",
+  "description": "Messages exchanged between the Coflux CLI and a language adapter over stdio (JSON Lines), and the discovery manifest. Each message is described in `$defs`: `adapter.<method>` for what the adapter sends, `cli.<method>` for what the CLI sends, `result.<method>` for the result in the response to each request, and `Manifest` for the output of `discover`. See README.md.",
+  "anyOf": [
+    {
+      "$ref": "#/$defs/AdapterMessage"
+    },
+    {
+      "$ref": "#/$defs/CliMessage"
+    }
+  ],
+  "$defs": {
+    "ExecutionId": {
+      "description": "An execution's id, `<run>:<step>:<attempt>`. Opaque to the adapter.",
+      "type": "string",
+      "minLength": 1
+    },
+    "Milliseconds": {
+      "description": "A duration in integer milliseconds.",
+      "type": "integer",
+      "minimum": 0
+    },
+    "ParamIndexes": {
+      "description": "Which parameters something applies to: `true` for all of them, or their zero-based indices.",
+      "anyOf": [
+        {
+          "const": true
+        },
+        {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "uniqueItems": true
+        }
+      ]
+    },
+    "Requires": {
+      "description": "Tags an execution requires of the worker that runs it: tag name to accepted values.",
+      "type": "object",
+      "additionalProperties": {
+        "type": "array",
+        "items": {
+          "type": "string"
+        }
+      }
+    },
+    "Stride": {
+      "type": "object",
+      "description": "Positions `start, start+step, ...` up to (not including) `stop` (`null`: no end).",
+      "properties": {
+        "start": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "stop": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "step": {
+          "type": "integer",
+          "minimum": 1
+        }
+      },
+      "required": [
+        "start",
+        "stop",
+        "step"
+      ],
+      "additionalProperties": false
+    },
+    "StreamsConfig": {
+      "type": "object",
+      "description": "Default configuration for the streams a target produces. `buffer` is always present.",
+      "properties": {
+        "buffer": {
+          "description": "Backpressure budget: items the producer may run ahead of the slowest consumer. `0` is lockstep; `null` is unbounded (no flow control).",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "timeout_ms": {
+          "description": "Idle timeout: the CLI force-closes the stream when nothing is appended for this long.",
+          "type": "integer",
+          "minimum": 1
+        }
+      },
+      "required": [
+        "buffer"
+      ],
+      "additionalProperties": false
+    },
+    "Cache": {
+      "type": "object",
+      "properties": {
+        "params": {
+          "$ref": "#/$defs/ParamIndexes"
+        },
+        "max_age_ms": {
+          "$ref": "#/$defs/Milliseconds"
+        },
+        "namespace": {
+          "type": "string"
+        },
+        "version": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "params"
+      ],
+      "additionalProperties": false
+    },
+    "Retries": {
+      "type": "object",
+      "properties": {
+        "limit": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "backoff_min_ms": {
+          "$ref": "#/$defs/Milliseconds"
+        },
+        "backoff_max_ms": {
+          "$ref": "#/$defs/Milliseconds"
+        }
+      },
+      "required": [],
+      "additionalProperties": false
+    },
+    "Defer": {
+      "type": "object",
+      "properties": {
+        "params": {
+          "$ref": "#/$defs/ParamIndexes"
+        }
+      },
+      "required": [
+        "params"
+      ],
+      "additionalProperties": false
+    },
+    "Concurrency": {
+      "type": "object",
+      "properties": {
+        "limit": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "params": {
+          "$ref": "#/$defs/ParamIndexes"
+        },
+        "namespace": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "limit"
+      ],
+      "additionalProperties": false
+    },
+    "ExecutionReference": {
+      "description": "`[\"execution\", execution_id, module, target]`",
+      "type": "array",
+      "prefixItems": [
+        {
+          "const": "execution"
+        },
+        {
+          "type": "string",
+          "minLength": 1
+        },
+        {
+          "type": "string"
+        },
+        {
+          "type": "string"
+        }
+      ],
+      "items": false,
+      "minItems": 4
+    },
+    "AssetReference": {
+      "description": "`[\"asset\", asset_id, name, total_count, total_size]`; the last three are `null` when unknown.",
+      "type": "array",
+      "prefixItems": [
+        {
+          "const": "asset"
+        },
+        {
+          "type": "string",
+          "minLength": 1
+        },
+        {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        }
+      ],
+      "items": false,
+      "minItems": 5
+    },
+    "InputReference": {
+      "description": "`[\"input\", input_id]`",
+      "type": "array",
+      "prefixItems": [
+        {
+          "const": "input"
+        },
+        {
+          "type": "string",
+          "minLength": 1
+        }
+      ],
+      "items": false,
+      "minItems": 2
+    },
+    "FragmentReference": {
+      "description": "`[\"fragment\", format, location, size, metadata]`: a value held outside the data, in a file. From the adapter, `location` is a local path the CLI uploads; to the adapter, a local path the CLI downloaded it to. `format` is opaque to the CLI (`bytes`, `pickle`, `json`).",
+      "type": "array",
+      "prefixItems": [
+        {
+          "const": "fragment"
+        },
+        {
+          "type": "string",
+          "minLength": 1
+        },
+        {
+          "type": "string",
+          "minLength": 1
+        },
+        {
+          "type": "integer",
+          "minimum": 0
+        },
+        {
+          "type": [
+            "object",
+            "null"
+          ]
+        }
+      ],
+      "items": false,
+      "minItems": 5
+    },
+    "Reference": {
+      "oneOf": [
+        {
+          "$ref": "#/$defs/ExecutionReference"
+        },
+        {
+          "$ref": "#/$defs/AssetReference"
+        },
+        {
+          "$ref": "#/$defs/InputReference"
+        },
+        {
+          "$ref": "#/$defs/FragmentReference"
+        }
+      ]
+    },
+    "Value": {
+      "description": "A value as an adapter sends it: encoded data, inline or in a local file, plus the references the data points into. `references` is always present.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "const": "inline"
+            },
+            "format": {
+              "const": "json"
+            },
+            "value": {
+              "description": "The encoded data (see `Data`)."
+            },
+            "references": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/Reference"
+              }
+            }
+          },
+          "required": [
+            "type",
+            "format",
+            "value",
+            "references"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "const": "file"
+            },
+            "format": {
+              "const": "json"
+            },
+            "path": {
+              "description": "A local file holding the encoded data as JSON.",
+              "type": "string",
+              "minLength": 1
+            },
+            "references": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/Reference"
+              }
+            }
+          },
+          "required": [
+            "type",
+            "format",
+            "path",
+            "references"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "CliValue": {
+      "description": "A value as the CLI sends it: as `Value`, except that `value` is left out when it is `null` and `references` when there are none.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "const": "inline"
+            },
+            "format": {
+              "const": "json"
+            },
+            "value": {},
+            "references": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/Reference"
+              }
+            }
+          },
+          "required": [
+            "type",
+            "format"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "const": "file"
+            },
+            "format": {
+              "const": "json"
+            },
+            "path": {
+              "type": "string",
+              "minLength": 1
+            },
+            "references": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/Reference"
+              }
+            }
+          },
+          "required": [
+            "type",
+            "format",
+            "path"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "Data": {
+      "description": "The encoding of data inside a value: JSON scalars and arrays as themselves; every object is tagged by `type`. Shared between adapters; the CLI does not look inside it.",
+      "anyOf": [
+        {
+          "type": [
+            "null",
+            "boolean",
+            "number",
+            "string"
+          ]
+        },
+        {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Data"
+          }
+        },
+        {
+          "type": "object",
+          "required": [
+            "type"
+          ],
+          "oneOf": [
+            {
+              "type": "object",
+              "description": "A map, as alternating keys and values.",
+              "properties": {
+                "type": {
+                  "const": "dict"
+                },
+                "items": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/$defs/Data"
+                  }
+                }
+              },
+              "required": [
+                "type",
+                "items"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "type": {
+                  "const": "set"
+                },
+                "items": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/$defs/Data"
+                  }
+                }
+              },
+              "required": [
+                "type",
+                "items"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "type": {
+                  "const": "tuple"
+                },
+                "items": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/$defs/Data"
+                  }
+                }
+              },
+              "required": [
+                "type",
+                "items"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "type": {
+                  "enum": [
+                    "datetime",
+                    "date",
+                    "time"
+                  ]
+                },
+                "value": {
+                  "description": "ISO 8601",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "value"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "type": {
+                  "const": "duration"
+                },
+                "value": {
+                  "description": "Seconds",
+                  "type": "number"
+                }
+              },
+              "required": [
+                "type",
+                "value"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "type": {
+                  "enum": [
+                    "decimal",
+                    "uuid"
+                  ]
+                },
+                "value": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "value"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "properties": {
+                "type": {
+                  "const": "ref"
+                },
+                "index": {
+                  "description": "Index into the value's `references`.",
+                  "type": "integer",
+                  "minimum": 0
+                }
+              },
+              "required": [
+                "type",
+                "index"
+              ],
+              "additionalProperties": false
+            },
+            {
+              "type": "object",
+              "description": "A stream handle; `stride` only when it isn't the identity.",
+              "properties": {
+                "type": {
+                  "const": "stream"
+                },
+                "id": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "stride": {
+                  "$ref": "#/$defs/Stride"
+                }
+              },
+              "required": [
+                "type",
+                "id"
+              ],
+              "additionalProperties": false
+            }
+          ]
+        }
+      ]
+    },
+    "Error": {
+      "type": "object",
+      "description": "An error as an adapter reports it.",
+      "properties": {
+        "type": {
+          "description": "The error's type, as the adapter names it.",
+          "type": "string"
+        },
+        "message": {
+          "type": "string"
+        },
+        "traceback": {
+          "description": "Free text. The CLI extracts frames from it with a pattern for Python tracebacks.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "message",
+        "traceback"
+      ],
+      "additionalProperties": false
+    },
+    "Handle": {
+      "description": "Something a `select` can wait on.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "enum": [
+                "execution",
+                "input"
+              ]
+            },
+            "id": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "required": [
+            "type",
+            "id"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "const": "stream"
+            },
+            "id": {
+              "type": "string",
+              "minLength": 1
+            },
+            "sequence": {
+              "description": "Resolves once the stream has reached this sequence, or closed.",
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "type",
+            "id",
+            "sequence"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "const": "catalog"
+            },
+            "path": {
+              "type": "string",
+              "minLength": 1
+            },
+            "number": {
+              "description": "Resolves with the first version numbered above this; without it, above what the execution can see.",
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "type",
+            "path"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "AssetEntry": {
+      "description": "`[blob_key, size, metadata]`",
+      "type": "array",
+      "prefixItems": [
+        {
+          "type": "string",
+          "minLength": 1
+        },
+        {
+          "type": "integer",
+          "minimum": 0
+        },
+        {
+          "type": [
+            "object",
+            "null"
+          ]
+        }
+      ],
+      "items": false,
+      "minItems": 3
+    },
+    "Parameter": {
+      "type": "object",
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "annotation": {
+          "description": "The parameter's declared type, as text, for display.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "default": {
+          "description": "The default, as JSON text (`\"2\"`), or `null` for none.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "name",
+        "annotation",
+        "default"
+      ],
+      "additionalProperties": false
+    },
+    "TargetDefinition": {
+      "type": "object",
+      "description": "A target, as discovery reports it. Options that are off are left out.",
+      "properties": {
+        "module": {
+          "type": "string",
+          "minLength": 1
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "type": {
+          "enum": [
+            "task",
+            "workflow"
+          ]
+        },
+        "parameters": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Parameter"
+          }
+        },
+        "wait_for": {
+          "description": "Indices of the parameters whose values are waited on before the execution starts, sorted.",
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 0
+          }
+        },
+        "cache": {
+          "$ref": "#/$defs/Cache"
+        },
+        "retries": {
+          "$ref": "#/$defs/Retries"
+        },
+        "defer": {
+          "$ref": "#/$defs/Defer"
+        },
+        "delay_ms": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "memo": {
+          "$ref": "#/$defs/ParamIndexes"
+        },
+        "requires": {
+          "$ref": "#/$defs/Requires"
+        },
+        "timeout_ms": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "recurrent": {
+          "const": true
+        },
+        "instruction": {
+          "description": "The target's description.",
+          "type": "string"
+        },
+        "streams": {
+          "$ref": "#/$defs/StreamsConfig"
+        },
+        "concurrency": {
+          "$ref": "#/$defs/Concurrency"
+        }
+      },
+      "required": [
+        "module",
+        "name",
+        "type",
+        "parameters"
+      ],
+      "additionalProperties": false
+    },
+    "Manifest": {
+      "type": "object",
+      "description": "The output of `discover`: one JSON object on stdout.",
+      "properties": {
+        "targets": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/TargetDefinition"
+          }
+        }
+      },
+      "required": [
+        "targets"
+      ],
+      "additionalProperties": false
+    },
+    "adapter.ready": {
+      "type": "object",
+      "description": "First line of every `execute` process.",
+      "properties": {
+        "method": {
+          "const": "ready"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "version": {
+              "description": "The protocol version: `0.<minor>` before 1.0, `<major>` after, or `dev`.",
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "required": [
+            "version"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "additionalProperties": false
+    },
+    "adapter.execution_result": {
+      "type": "object",
+      "description": "The execution's result. Always a full value; `value: null` for none. Stream messages may follow.",
+      "properties": {
+        "method": {
+          "const": "execution_result"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "execution_id": {
+              "$ref": "#/$defs/ExecutionId"
+            },
+            "result": {
+              "$ref": "#/$defs/Value"
+            }
+          },
+          "required": [
+            "execution_id",
+            "result"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "additionalProperties": false
+    },
+    "adapter.execution_error": {
+      "type": "object",
+      "description": "The execution failed. Terminal: the CLI stops reading.",
+      "properties": {
+        "method": {
+          "const": "execution_error"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "execution_id": {
+              "$ref": "#/$defs/ExecutionId"
+            },
+            "error": {
+              "type": "object",
+              "properties": {
+                "type": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "message": {
+                  "type": "string"
+                },
+                "traceback": {
+                  "type": "string"
+                },
+                "retryable": {
+                  "description": "Present only when the target decides; `false` stops retries.",
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "type",
+                "message",
+                "traceback"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "execution_id",
+            "error"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "additionalProperties": false
+    },
+    "adapter.log": {
+      "type": "object",
+      "description": "A log entry.",
+      "properties": {
+        "method": {
+          "const": "log"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "execution_id": {
+              "$ref": "#/$defs/ExecutionId"
+            },
+            "level": {
+              "description": "0 debug, 1 stdout, 2 info, 3 stderr, 4 warning, 5 error.",
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 5
+            },
+            "template": {
+              "description": "Message, with `{name}` placeholders left uninterpolated.",
+              "type": "string"
+            },
+            "values": {
+              "type": "object",
+              "additionalProperties": {
+                "$ref": "#/$defs/Value"
+              }
+            }
+          },
+          "required": [
+            "execution_id",
+            "level"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "additionalProperties": false
+    },
+    "adapter.define_metric": {
+      "type": "object",
+      "description": "Defines a metric, once per key per execution, before its first point.",
+      "properties": {
+        "method": {
+          "const": "define_metric"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "execution_id": {
+              "$ref": "#/$defs/ExecutionId"
+            },
+            "key": {
+              "type": "string",
+              "minLength": 1
+            },
+            "definition": {
+              "type": "object",
+              "properties": {
+                "throttle": {
+                  "description": "Maximum points per second.",
+                  "type": "number"
+                },
+                "group": {
+                  "type": "string"
+                },
+                "group_units": {
+                  "type": "string"
+                },
+                "group_lower": {
+                  "type": "number"
+                },
+                "group_upper": {
+                  "type": "number"
+                },
+                "scale": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "units": {
+                  "type": "string"
+                },
+                "progress": {
+                  "const": true
+                },
+                "lower": {
+                  "type": "number"
+                },
+                "upper": {
+                  "type": "number"
+                }
+              },
+              "required": [],
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "execution_id",
+            "key",
+            "definition"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "additionalProperties": false
+    },
+    "adapter.metric": {
+      "type": "object",
+      "description": "A metric point.",
+      "properties": {
+        "method": {
+          "const": "metric"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "execution_id": {
+              "$ref": "#/$defs/ExecutionId"
+            },
+            "key": {
+              "type": "string",
+              "minLength": 1
+            },
+            "value": {
+              "type": "number"
+            },
+            "at": {
+              "description": "The x position; the CLI uses time since the execution started without it.",
+              "type": "number"
+            }
+          },
+          "required": [
+            "execution_id",
+            "key",
+            "value"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "additionalProperties": false
+    },
+    "adapter.checkpoint_update": {
+      "type": "object",
+      "description": "A checkpoint delta: names given a value, and names cleared. A name is in one or the other, never both.",
+      "properties": {
+        "method": {
+          "const": "checkpoint_update"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "execution_id": {
+              "$ref": "#/$defs/ExecutionId"
+            },
+            "set": {
+              "type": "object",
+              "minProperties": 1,
+              "additionalProperties": {
+                "$ref": "#/$defs/Value"
+              }
+            },
+            "reset": {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "type": "string",
+                "minLength": 1
+              },
+              "uniqueItems": true
+            }
+          },
+          "required": [
+            "execution_id"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "additionalProperties": false
+    },
+    "adapter.register_group": {
+      "type": "object",
+      "description": "Opens a group for the children submitted with its `group_id`.",
+      "properties": {
+        "method": {
+          "const": "register_group"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "execution_id": {
+              "$ref": "#/$defs/ExecutionId"
+            },
+            "group_id": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "name": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "concurrency": {
+              "description": "How many of the group's children may run at once; left out for no limit.",
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "required": [
+            "execution_id",
+            "group_id",
+            "name"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "additionalProperties": false
+    },
+    "adapter.stream_append": {
+      "type": "object",
+      "description": "An item for a stream this execution produces.",
+      "properties": {
+        "method": {
+          "const": "stream_append"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "execution_id": {
+              "$ref": "#/$defs/ExecutionId"
+            },
+            "index": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "sequence": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "value": {
+              "$ref": "#/$defs/Value"
+            }
+          },
+          "required": [
+            "execution_id",
+            "index",
+            "sequence",
+            "value"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "additionalProperties": false
+    },
+    "adapter.stream_close": {
+      "type": "object",
+      "description": "The stream ended: exhausted, or with the error that ended it.",
+      "properties": {
+        "method": {
+          "const": "stream_close"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "execution_id": {
+              "$ref": "#/$defs/ExecutionId"
+            },
+            "index": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "error": {
+              "$ref": "#/$defs/Error"
+            }
+          },
+          "required": [
+            "execution_id",
+            "index"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "additionalProperties": false
+    },
+    "adapter.stream_subscribe": {
+      "type": "object",
+      "description": "Starts consuming a stream.",
+      "properties": {
+        "method": {
+          "const": "stream_subscribe"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "execution_id": {
+              "$ref": "#/$defs/ExecutionId"
+            },
+            "subscription_id": {
+              "description": "Chosen by the adapter, unique within the process.",
+              "type": "integer",
+              "minimum": 0
+            },
+            "stream_id": {
+              "type": "string",
+              "minLength": 1
+            },
+            "from_sequence": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "prefetch": {
+              "description": "Delivery window: items pushed beyond those acknowledged.",
+              "type": "integer",
+              "minimum": 1
+            },
+            "stride": {
+              "$ref": "#/$defs/Stride"
+            }
+          },
+          "required": [
+            "execution_id",
+            "subscription_id",
+            "stream_id",
+            "from_sequence",
+            "prefetch",
+            "stride"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "additionalProperties": false
+    },
+    "adapter.stream_ack": {
+      "type": "object",
+      "description": "Consumer progress.",
+      "properties": {
+        "method": {
+          "const": "stream_ack"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "execution_id": {
+              "$ref": "#/$defs/ExecutionId"
+            },
+            "subscription_id": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "count": {
+              "description": "Items processed so far, cumulative.",
+              "type": "integer",
+              "minimum": 0
+            },
+            "sequence": {
+              "description": "Highest sequence among them.",
+              "type": "integer"
+            }
+          },
+          "required": [
+            "execution_id",
+            "subscription_id",
+            "count",
+            "sequence"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "additionalProperties": false
+    },
+    "adapter.stream_unsubscribe": {
+      "type": "object",
+      "description": "Stops consuming a stream.",
+      "properties": {
+        "method": {
+          "const": "stream_unsubscribe"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "execution_id": {
+              "$ref": "#/$defs/ExecutionId"
+            },
+            "subscription_id": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "execution_id",
+            "subscription_id"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "additionalProperties": false
+    },
+    "adapter.submit_execution": {
+      "type": "object",
+      "description": "Submits a child. The callee's options travel with every submission; options that are off are left out.",
+      "properties": {
+        "id": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "method": {
+          "const": "submit_execution"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "execution_id": {
+              "description": "The parent.",
+              "$ref": "#/$defs/ExecutionId"
+            },
+            "module": {
+              "type": "string",
+              "minLength": 1
+            },
+            "target": {
+              "type": "string",
+              "minLength": 1
+            },
+            "arguments": {
+              "description": "Every argument, positionally, with omitted defaults filled in.",
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/Value"
+              }
+            },
+            "type": {
+              "enum": [
+                "task",
+                "workflow"
+              ]
+            },
+            "wait_for": {
+              "type": "array",
+              "items": {
+                "type": "integer",
+                "minimum": 0
+              }
+            },
+            "group_id": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "cache": {
+              "$ref": "#/$defs/Cache"
+            },
+            "defer": {
+              "$ref": "#/$defs/Defer"
+            },
+            "memo": {
+              "$ref": "#/$defs/ParamIndexes"
+            },
+            "delay_ms": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "retries": {
+              "$ref": "#/$defs/Retries"
+            },
+            "recurrent": {
+              "const": true
+            },
+            "requires": {
+              "$ref": "#/$defs/Requires"
+            },
+            "timeout_ms": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "streams": {
+              "$ref": "#/$defs/StreamsConfig"
+            },
+            "concurrency": {
+              "$ref": "#/$defs/Concurrency"
+            }
+          },
+          "required": [
+            "execution_id",
+            "module",
+            "target",
+            "arguments",
+            "type"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "additionalProperties": false
+    },
+    "adapter.select": {
+      "type": "object",
+      "description": "Waits for the first of the handles to resolve.",
+      "properties": {
+        "id": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "method": {
+          "const": "select"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "execution_id": {
+              "$ref": "#/$defs/ExecutionId"
+            },
+            "handles": {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "$ref": "#/$defs/Handle"
+              }
+            },
+            "suspend": {
+              "description": "Whether the engine may suspend the execution while it waits.",
+              "type": "boolean"
+            },
+            "timeout_ms": {
+              "description": "How long to wait; without it, indefinitely.",
+              "type": "integer",
+              "minimum": 0
+            },
+            "cancel_remaining": {
+              "const": true
+            }
+          },
+          "required": [
+            "execution_id",
+            "handles",
+            "suspend"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "additionalProperties": false
+    },
+    "adapter.persist_asset": {
+      "type": "object",
+      "description": "Creates an asset.",
+      "properties": {
+        "id": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "method": {
+          "const": "persist_asset"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "execution_id": {
+              "$ref": "#/$defs/ExecutionId"
+            },
+            "paths": {
+              "description": "Path within the asset to the absolute local file to upload.",
+              "type": "object",
+              "minProperties": 1,
+              "additionalProperties": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "metadata": {
+              "type": "object",
+              "properties": {
+                "name": {
+                  "type": "string"
+                }
+              },
+              "required": [],
+              "additionalProperties": false
+            },
+            "entries": {
+              "description": "Path within the asset to an existing blob.",
+              "type": "object",
+              "minProperties": 1,
+              "additionalProperties": {
+                "$ref": "#/$defs/AssetEntry"
+              }
+            }
+          },
+          "required": [
+            "execution_id"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "additionalProperties": false
+    },
+    "adapter.get_asset": {
+      "type": "object",
+      "description": "Lists an asset's entries.",
+      "properties": {
+        "id": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "method": {
+          "const": "get_asset"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "execution_id": {
+              "$ref": "#/$defs/ExecutionId"
+            },
+            "asset_id": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "required": [
+            "execution_id",
+            "asset_id"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "additionalProperties": false
+    },
+    "adapter.catalog_publish": {
+      "type": "object",
+      "description": "Publishes a value at a catalog path.",
+      "properties": {
+        "id": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "method": {
+          "const": "catalog_publish"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "execution_id": {
+              "$ref": "#/$defs/ExecutionId"
+            },
+            "path": {
+              "type": "string",
+              "minLength": 1
+            },
+            "value": {
+              "$ref": "#/$defs/Value"
+            }
+          },
+          "required": [
+            "execution_id",
+            "path",
+            "value"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "additionalProperties": false
+    },
+    "adapter.catalog_get": {
+      "type": "object",
+      "description": "Reads a catalog path: the current version, or the one numbered.",
+      "properties": {
+        "id": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "method": {
+          "const": "catalog_get"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "execution_id": {
+              "$ref": "#/$defs/ExecutionId"
+            },
+            "path": {
+              "type": "string",
+              "minLength": 1
+            },
+            "number": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "execution_id",
+            "path"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "additionalProperties": false
+    },
+    "adapter.download_blob": {
+      "type": "object",
+      "description": "Writes a blob, or a byte range of one, to a local file.",
+      "properties": {
+        "id": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "method": {
+          "const": "download_blob"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "execution_id": {
+              "$ref": "#/$defs/ExecutionId"
+            },
+            "blob_key": {
+              "type": "string",
+              "minLength": 1
+            },
+            "target_path": {
+              "type": "string",
+              "minLength": 1
+            },
+            "offset": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "length": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          "required": [
+            "execution_id",
+            "blob_key",
+            "target_path"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "additionalProperties": false
+    },
+    "adapter.upload_blob": {
+      "type": "object",
+      "description": "Uploads a local file as a blob. The CLI answers it; no adapter sends it today.",
+      "properties": {
+        "id": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "method": {
+          "const": "upload_blob"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "execution_id": {
+              "$ref": "#/$defs/ExecutionId"
+            },
+            "source_path": {
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "required": [
+            "execution_id",
+            "source_path"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "additionalProperties": false
+    },
+    "adapter.suspend": {
+      "type": "object",
+      "description": "Suspends the execution. After the response the adapter sends nothing more and waits for stdin to close.",
+      "properties": {
+        "id": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "method": {
+          "const": "suspend"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "execution_id": {
+              "$ref": "#/$defs/ExecutionId"
+            },
+            "execute_after": {
+              "description": "When to resume, as epoch milliseconds; without it, as soon as possible.",
+              "type": "integer",
+              "minimum": 0
+            },
+            "stream_wait": {
+              "type": "object",
+              "properties": {
+                "stream_id": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "sequence": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              },
+              "required": [
+                "stream_id",
+                "sequence"
+              ],
+              "additionalProperties": false
+            },
+            "catalog_wait": {
+              "type": "object",
+              "properties": {
+                "path": {
+                  "type": "string",
+                  "minLength": 1
+                }
+              },
+              "required": [
+                "path"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "execution_id"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "additionalProperties": false
+    },
+    "adapter.cancel": {
+      "type": "object",
+      "description": "Cancels executions and inputs.",
+      "properties": {
+        "id": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "method": {
+          "const": "cancel"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "execution_id": {
+              "$ref": "#/$defs/ExecutionId"
+            },
+            "handles": {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "type": "object",
+                "properties": {
+                  "type": {
+                    "enum": [
+                      "execution",
+                      "input"
+                    ]
+                  },
+                  "id": {
+                    "type": "string",
+                    "minLength": 1
+                  }
+                },
+                "required": [
+                  "type",
+                  "id"
+                ],
+                "additionalProperties": false
+              }
+            }
+          },
+          "required": [
+            "execution_id",
+            "handles"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "additionalProperties": false
+    },
+    "adapter.submit_input": {
+      "type": "object",
+      "description": "Asks a person for input.",
+      "properties": {
+        "id": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "method": {
+          "const": "submit_input"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "execution_id": {
+              "$ref": "#/$defs/ExecutionId"
+            },
+            "template": {
+              "type": "string"
+            },
+            "placeholders": {
+              "type": "object",
+              "additionalProperties": {
+                "$ref": "#/$defs/Value"
+              }
+            },
+            "schema": {
+              "description": "A JSON Schema, as text, for the response.",
+              "type": "string"
+            },
+            "key": {
+              "description": "Identifies the input for reuse.",
+              "type": "string"
+            },
+            "title": {
+              "type": "string"
+            },
+            "actions": {
+              "description": "`[respond_label, dismiss_label]`",
+              "type": "array",
+              "prefixItems": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "string"
+                }
+              ],
+              "items": false,
+              "minItems": 2
+            },
+            "initial": {
+              "description": "Plain JSON to pre-fill the response with."
+            },
+            "requires": {
+              "$ref": "#/$defs/Requires"
+            }
+          },
+          "required": [
+            "execution_id",
+            "template"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "additionalProperties": false
+    },
+    "adapter.flush": {
+      "type": "object",
+      "description": "Answered once everything buffered for the execution has reached the engine.",
+      "properties": {
+        "id": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "method": {
+          "const": "flush"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "execution_id": {
+              "$ref": "#/$defs/ExecutionId"
+            }
+          },
+          "required": [
+            "execution_id"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "additionalProperties": false
+    },
+    "adapter.stream_register": {
+      "type": "object",
+      "description": "Registers a stream this execution produces.",
+      "properties": {
+        "id": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "method": {
+          "const": "stream_register"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "execution_id": {
+              "$ref": "#/$defs/ExecutionId"
+            },
+            "position": {
+              "description": "This execution's 0th, 1st, ... registration.",
+              "type": "integer",
+              "minimum": 0
+            },
+            "buffer": {
+              "description": "Backpressure budget; left out for unbounded.",
+              "type": "integer",
+              "minimum": 0
+            },
+            "timeout_ms": {
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "required": [
+            "execution_id",
+            "position"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "id",
+        "method",
+        "params"
+      ],
+      "additionalProperties": false
+    },
+    "result.submit_execution": {
+      "type": "object",
+      "properties": {
+        "execution_id": {
+          "$ref": "#/$defs/ExecutionId"
+        },
+        "module": {
+          "type": "string",
+          "minLength": 1
+        },
+        "target": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "execution_id",
+        "module",
+        "target"
+      ],
+      "additionalProperties": false,
+      "description": "The result of a `submit_execution` request."
+    },
+    "result.select": {
+      "description": "The result of a `select` request.",
+      "oneOf": [
+        {
+          "type": "null",
+          "description": "The wait expired with nothing resolved."
+        },
+        {
+          "type": "object",
+          "properties": {
+            "winner": {
+              "description": "Index into the handles.",
+              "type": "integer",
+              "minimum": 0
+            },
+            "status": {
+              "enum": [
+                "ok",
+                "error",
+                "cancelled",
+                "dismissed",
+                "timeout",
+                "abandoned",
+                "crashed"
+              ]
+            },
+            "value": {
+              "description": "With `ok`; left out for a stream handle.",
+              "$ref": "#/$defs/CliValue"
+            },
+            "error": {
+              "type": "object",
+              "properties": {
+                "type": {
+                  "type": "string"
+                },
+                "message": {
+                  "type": "string"
+                },
+                "traceback": {
+                  "type": "string"
+                },
+                "retryable": {
+                  "type": "boolean"
+                }
+              },
+              "required": [
+                "type",
+                "message"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "winner",
+            "status"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "result.persist_asset": {
+      "type": "object",
+      "properties": {
+        "asset_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "reference": {
+          "$ref": "#/$defs/AssetReference"
+        }
+      },
+      "required": [
+        "asset_id",
+        "reference"
+      ],
+      "additionalProperties": false,
+      "description": "The result of a `persist_asset` request."
+    },
+    "result.get_asset": {
+      "type": "object",
+      "properties": {
+        "entries": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/AssetEntry"
+          }
+        }
+      },
+      "required": [
+        "entries"
+      ],
+      "additionalProperties": false,
+      "description": "The result of a `get_asset` request."
+    },
+    "result.catalog_publish": {
+      "type": "object",
+      "properties": {
+        "number": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "number"
+      ],
+      "additionalProperties": false,
+      "description": "The result of a `catalog_publish` request."
+    },
+    "result.catalog_get": {
+      "type": "object",
+      "properties": {
+        "version": {
+          "oneOf": [
+            {
+              "type": "null"
+            },
+            {
+              "type": "object",
+              "properties": {
+                "number": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "value": {
+                  "$ref": "#/$defs/CliValue"
+                }
+              },
+              "required": [
+                "number",
+                "value"
+              ],
+              "additionalProperties": false
+            }
+          ]
+        }
+      },
+      "required": [
+        "version"
+      ],
+      "additionalProperties": false,
+      "description": "The result of a `catalog_get` request."
+    },
+    "result.download_blob": {
+      "type": "object",
+      "properties": {},
+      "required": [],
+      "additionalProperties": false,
+      "description": "The result of a `download_blob` request."
+    },
+    "result.upload_blob": {
+      "type": "object",
+      "properties": {
+        "blob_key": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "blob_key"
+      ],
+      "additionalProperties": false,
+      "description": "The result of a `upload_blob` request."
+    },
+    "result.suspend": {
+      "type": "object",
+      "properties": {},
+      "required": [],
+      "additionalProperties": false,
+      "description": "The result of a `suspend` request."
+    },
+    "result.cancel": {
+      "type": "object",
+      "properties": {},
+      "required": [],
+      "additionalProperties": false,
+      "description": "The result of a `cancel` request."
+    },
+    "result.submit_input": {
+      "type": "object",
+      "properties": {
+        "input_id": {
+          "type": "string",
+          "minLength": 1
+        }
+      },
+      "required": [
+        "input_id"
+      ],
+      "additionalProperties": false,
+      "description": "The result of a `submit_input` request."
+    },
+    "result.flush": {
+      "type": "object",
+      "properties": {},
+      "required": [],
+      "additionalProperties": false,
+      "description": "The result of a `flush` request."
+    },
+    "result.stream_register": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "index": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "head": {
+          "description": "Last sequence already in the stream; -1 for a new one.",
+          "type": "integer",
+          "minimum": -1
+        }
+      },
+      "required": [
+        "id",
+        "index",
+        "head"
+      ],
+      "additionalProperties": false,
+      "description": "The result of a `stream_register` request."
+    },
+    "cli.execute": {
+      "type": "object",
+      "description": "Runs a target. Sent once per process.",
+      "properties": {
+        "method": {
+          "const": "execute"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "execution_id": {
+              "$ref": "#/$defs/ExecutionId"
+            },
+            "module": {
+              "type": "string",
+              "minLength": 1
+            },
+            "target": {
+              "type": "string",
+              "minLength": 1
+            },
+            "arguments": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/CliValue"
+              }
+            },
+            "working_dir": {
+              "description": "A directory created for this execution and removed after it.",
+              "type": "string",
+              "minLength": 1
+            },
+            "streams": {
+              "description": "Stream configuration for this execution, overriding the target's own.",
+              "$ref": "#/$defs/StreamsConfig"
+            },
+            "checkpoints": {
+              "description": "The step's checkpoints, as left by earlier attempts.",
+              "type": "object",
+              "additionalProperties": {
+                "$ref": "#/$defs/CliValue"
+              }
+            }
+          },
+          "required": [
+            "execution_id",
+            "module",
+            "target",
+            "arguments"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "additionalProperties": false
+    },
+    "cli.stream_items": {
+      "type": "object",
+      "description": "Items for a subscription, as `[sequence, value]` pairs.",
+      "properties": {
+        "method": {
+          "const": "stream_items"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "execution_id": {
+              "$ref": "#/$defs/ExecutionId"
+            },
+            "subscription_id": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "items": {
+              "type": "array",
+              "items": {
+                "type": "array",
+                "prefixItems": [
+                  {
+                    "type": "integer",
+                    "minimum": 0
+                  },
+                  {
+                    "$ref": "#/$defs/CliValue"
+                  }
+                ],
+                "items": false,
+                "minItems": 2
+              }
+            }
+          },
+          "required": [
+            "execution_id",
+            "subscription_id",
+            "items"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "additionalProperties": false
+    },
+    "cli.stream_closed": {
+      "type": "object",
+      "description": "A subscription ended.",
+      "properties": {
+        "method": {
+          "const": "stream_closed"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "execution_id": {
+              "$ref": "#/$defs/ExecutionId"
+            },
+            "subscription_id": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "reason": {
+              "description": "`complete`, `errored`, `cancelled`, `abandoned`, `crashed`, `timeout`, `recurred`, or another reason the subscription could not continue (`stream_not_found`, ...).",
+              "type": "string",
+              "minLength": 1
+            },
+            "error": {
+              "type": "object",
+              "description": "With `errored`: the producer's error, with frames as `[file, line, name, code]`.",
+              "properties": {
+                "type": {
+                  "type": "string"
+                },
+                "message": {
+                  "type": "string"
+                },
+                "frames": {
+                  "type": [
+                    "array",
+                    "null"
+                  ],
+                  "items": {
+                    "type": "array",
+                    "prefixItems": [
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": "integer"
+                      },
+                      {
+                        "type": "string"
+                      },
+                      {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      }
+                    ],
+                    "items": false,
+                    "minItems": 4
+                  }
+                }
+              },
+              "required": [
+                "type",
+                "message",
+                "frames"
+              ],
+              "additionalProperties": false
+            }
+          },
+          "required": [
+            "execution_id",
+            "subscription_id",
+            "reason"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "additionalProperties": false
+    },
+    "cli.stream_demand": {
+      "type": "object",
+      "description": "Lets a bounded producer append `n` more items.",
+      "properties": {
+        "method": {
+          "const": "stream_demand"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "execution_id": {
+              "$ref": "#/$defs/ExecutionId"
+            },
+            "index": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "n": {
+              "description": "Credits to add.",
+              "type": "integer",
+              "minimum": 1
+            }
+          },
+          "required": [
+            "execution_id",
+            "index",
+            "n"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "additionalProperties": false
+    },
+    "cli.stream_force_close": {
+      "type": "object",
+      "description": "The CLI has closed a stream (its idle timeout elapsed); the producer stops without closing it itself.",
+      "properties": {
+        "method": {
+          "const": "stream_force_close"
+        },
+        "params": {
+          "type": "object",
+          "properties": {
+            "execution_id": {
+              "$ref": "#/$defs/ExecutionId"
+            },
+            "index": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "reason": {
+              "description": "Why; `timeout` today.",
+              "type": "string",
+              "minLength": 1
+            }
+          },
+          "required": [
+            "execution_id",
+            "index",
+            "reason"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "additionalProperties": false
+    },
+    "cli.response": {
+      "type": "object",
+      "description": "The answer to a request, matched by `id`. Responses can arrive in any order, interleaved with notifications.",
+      "properties": {
+        "id": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "result": {
+          "description": "The result: see `result.<method>`. `null` alongside an error."
+        },
+        "error": {
+          "type": "object",
+          "properties": {
+            "code": {
+              "type": "string",
+              "minLength": 1
+            },
+            "message": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "code",
+            "message"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "id",
+        "result"
+      ],
+      "additionalProperties": false
+    },
+    "AdapterMessage": {
+      "description": "Any line an adapter writes to stdout during `execute`.",
+      "type": "object",
+      "required": [
+        "method"
+      ],
+      "properties": {
+        "method": {
+          "enum": [
+            "ready",
+            "execution_result",
+            "execution_error",
+            "log",
+            "define_metric",
+            "metric",
+            "checkpoint_update",
+            "register_group",
+            "stream_append",
+            "stream_close",
+            "stream_subscribe",
+            "stream_ack",
+            "stream_unsubscribe",
+            "submit_execution",
+            "select",
+            "persist_asset",
+            "get_asset",
+            "catalog_publish",
+            "catalog_get",
+            "download_blob",
+            "upload_blob",
+            "suspend",
+            "cancel",
+            "submit_input",
+            "flush",
+            "stream_register"
+          ]
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "method": {
+                "const": "ready"
+              }
+            }
+          },
+          "then": {
+            "$ref": "#/$defs/adapter.ready"
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "method": {
+                "const": "execution_result"
+              }
+            }
+          },
+          "then": {
+            "$ref": "#/$defs/adapter.execution_result"
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "method": {
+                "const": "execution_error"
+              }
+            }
+          },
+          "then": {
+            "$ref": "#/$defs/adapter.execution_error"
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "method": {
+                "const": "log"
+              }
+            }
+          },
+          "then": {
+            "$ref": "#/$defs/adapter.log"
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "method": {
+                "const": "define_metric"
+              }
+            }
+          },
+          "then": {
+            "$ref": "#/$defs/adapter.define_metric"
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "method": {
+                "const": "metric"
+              }
+            }
+          },
+          "then": {
+            "$ref": "#/$defs/adapter.metric"
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "method": {
+                "const": "checkpoint_update"
+              }
+            }
+          },
+          "then": {
+            "$ref": "#/$defs/adapter.checkpoint_update"
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "method": {
+                "const": "register_group"
+              }
+            }
+          },
+          "then": {
+            "$ref": "#/$defs/adapter.register_group"
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "method": {
+                "const": "stream_append"
+              }
+            }
+          },
+          "then": {
+            "$ref": "#/$defs/adapter.stream_append"
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "method": {
+                "const": "stream_close"
+              }
+            }
+          },
+          "then": {
+            "$ref": "#/$defs/adapter.stream_close"
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "method": {
+                "const": "stream_subscribe"
+              }
+            }
+          },
+          "then": {
+            "$ref": "#/$defs/adapter.stream_subscribe"
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "method": {
+                "const": "stream_ack"
+              }
+            }
+          },
+          "then": {
+            "$ref": "#/$defs/adapter.stream_ack"
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "method": {
+                "const": "stream_unsubscribe"
+              }
+            }
+          },
+          "then": {
+            "$ref": "#/$defs/adapter.stream_unsubscribe"
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "method": {
+                "const": "submit_execution"
+              }
+            }
+          },
+          "then": {
+            "$ref": "#/$defs/adapter.submit_execution"
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "method": {
+                "const": "select"
+              }
+            }
+          },
+          "then": {
+            "$ref": "#/$defs/adapter.select"
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "method": {
+                "const": "persist_asset"
+              }
+            }
+          },
+          "then": {
+            "$ref": "#/$defs/adapter.persist_asset"
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "method": {
+                "const": "get_asset"
+              }
+            }
+          },
+          "then": {
+            "$ref": "#/$defs/adapter.get_asset"
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "method": {
+                "const": "catalog_publish"
+              }
+            }
+          },
+          "then": {
+            "$ref": "#/$defs/adapter.catalog_publish"
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "method": {
+                "const": "catalog_get"
+              }
+            }
+          },
+          "then": {
+            "$ref": "#/$defs/adapter.catalog_get"
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "method": {
+                "const": "download_blob"
+              }
+            }
+          },
+          "then": {
+            "$ref": "#/$defs/adapter.download_blob"
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "method": {
+                "const": "upload_blob"
+              }
+            }
+          },
+          "then": {
+            "$ref": "#/$defs/adapter.upload_blob"
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "method": {
+                "const": "suspend"
+              }
+            }
+          },
+          "then": {
+            "$ref": "#/$defs/adapter.suspend"
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "method": {
+                "const": "cancel"
+              }
+            }
+          },
+          "then": {
+            "$ref": "#/$defs/adapter.cancel"
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "method": {
+                "const": "submit_input"
+              }
+            }
+          },
+          "then": {
+            "$ref": "#/$defs/adapter.submit_input"
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "method": {
+                "const": "flush"
+              }
+            }
+          },
+          "then": {
+            "$ref": "#/$defs/adapter.flush"
+          }
+        },
+        {
+          "if": {
+            "properties": {
+              "method": {
+                "const": "stream_register"
+              }
+            }
+          },
+          "then": {
+            "$ref": "#/$defs/adapter.stream_register"
+          }
+        }
+      ]
+    },
+    "CliMessage": {
+      "description": "Any line the CLI writes to an adapter's stdin.",
+      "oneOf": [
+        {
+          "type": "object",
+          "required": [
+            "method"
+          ],
+          "properties": {
+            "method": {
+              "enum": [
+                "execute",
+                "stream_items",
+                "stream_closed",
+                "stream_demand",
+                "stream_force_close"
+              ]
+            }
+          },
+          "allOf": [
+            {
+              "if": {
+                "properties": {
+                  "method": {
+                    "const": "execute"
+                  }
+                }
+              },
+              "then": {
+                "$ref": "#/$defs/cli.execute"
+              }
+            },
+            {
+              "if": {
+                "properties": {
+                  "method": {
+                    "const": "stream_items"
+                  }
+                }
+              },
+              "then": {
+                "$ref": "#/$defs/cli.stream_items"
+              }
+            },
+            {
+              "if": {
+                "properties": {
+                  "method": {
+                    "const": "stream_closed"
+                  }
+                }
+              },
+              "then": {
+                "$ref": "#/$defs/cli.stream_closed"
+              }
+            },
+            {
+              "if": {
+                "properties": {
+                  "method": {
+                    "const": "stream_demand"
+                  }
+                }
+              },
+              "then": {
+                "$ref": "#/$defs/cli.stream_demand"
+              }
+            },
+            {
+              "if": {
+                "properties": {
+                  "method": {
+                    "const": "stream_force_close"
+                  }
+                }
+              },
+              "then": {
+                "$ref": "#/$defs/cli.stream_force_close"
+              }
+            }
+          ]
+        },
+        {
+          "$ref": "#/$defs/cli.response"
+        }
+      ]
+    }
+  }
+}

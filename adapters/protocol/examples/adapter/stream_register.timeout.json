@@ -1,0 +1,10 @@
+{
+  "id": 1,
+  "method": "stream_register",
+  "params": {
+    "execution_id": "Rfnw:11:1",
+    "position": 0,
+    "buffer": 5,
+    "timeout_ms": 250
+  }
+}

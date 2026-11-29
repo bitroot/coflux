@@ -1,0 +1,35 @@
+{
+  "method": "execute",
+  "params": {
+    "execution_id": "Rwb2:3:3",
+    "module": "conformance",
+    "target": "consume_resumable",
+    "arguments": [
+      {
+        "type": "inline",
+        "format": "json",
+        "value": {
+          "id": "Rwb2:2_0",
+          "type": "stream"
+        }
+      },
+      {
+        "type": "inline",
+        "format": "json"
+      }
+    ],
+    "working_dir": "/tmp/coflux-exec-1458266293",
+    "checkpoints": {
+      "_cursor/Rwb2:2_0/0,None,1": {
+        "type": "inline",
+        "format": "json",
+        "value": 1
+      },
+      "total": {
+        "type": "inline",
+        "format": "json",
+        "value": 0
+      }
+    }
+  }
+}

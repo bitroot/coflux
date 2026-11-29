@@ -1,0 +1,18 @@
+{
+  "id": 1,
+  "method": "submit_execution",
+  "params": {
+    "execution_id": "RP7L:1:1",
+    "module": "conformance",
+    "target": "echo",
+    "arguments": [
+      {
+        "type": "inline",
+        "format": "json",
+        "value": 3,
+        "references": []
+      }
+    ],
+    "type": "task"
+  }
+}

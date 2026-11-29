@@ -1,0 +1,23 @@
+{
+  "created": false,
+  "version": {
+    "createdAt": 1795984714859,
+    "createdBy": null,
+    "number": 1,
+    "path": "configs/c",
+    "publishedBy": null,
+    "sequence": 2,
+    "value": {
+      "data": {
+        "items": [
+          "threshold",
+          0.7
+        ],
+        "type": "dict"
+      },
+      "references": [],
+      "type": "raw"
+    },
+    "workspaceId": "W9Sw"
+  }
+}

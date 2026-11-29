@@ -1,0 +1,19 @@
+{
+  "entries": {
+    "data.txt": {
+      "blobKey": "f0ca4f3428400218839ff3b2f0872da6cbd7418fa170902b8049e3f5391dbdab",
+      "metadata": {
+        "type": "text/plain; charset=utf-8"
+      },
+      "size": 13
+    },
+    "sub/b.csv": {
+      "blobKey": "5be08c9684a1d25efcee09318204824278b08bbfb4aef973ffefd0b9d7478313",
+      "metadata": {
+        "type": "text/csv; charset=utf-8"
+      },
+      "size": 4
+    }
+  },
+  "name": "results"
+}

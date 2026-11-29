@@ -1,13 +1,16 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/bitroot/coflux/cli/internal/api"
 	"github.com/bitroot/coflux/cli/internal/auth"
@@ -158,15 +161,16 @@ func printTable(headers []string, rows [][]string) {
 		return
 	}
 
-	// Calculate column widths
+	// Column widths are in runes, which is what fmt pads to: a value
+	// rendered with "↦" or "…" is wider in bytes than it shows.
 	widths := make([]int, len(headers))
 	for i, h := range headers {
-		widths[i] = len(h)
+		widths[i] = utf8.RuneCountInString(h)
 	}
 	for _, row := range rows {
 		for i, cell := range row {
-			if i < len(widths) && len(cell) > widths[i] {
-				widths[i] = len(cell)
+			if n := utf8.RuneCountInString(cell); i < len(widths) && n > widths[i] {
+				widths[i] = n
 			}
 		}
 	}
@@ -210,4 +214,25 @@ func humanSize(bytes int64) string {
 		value /= 1024
 	}
 	return fmt.Sprintf("%.1fTiB", value)
+}
+
+// compareIDs orders ids made of parts separated by ':' ("R1:10",
+// "R1:2:3"), comparing the parts that are numbers as numbers, so that step
+// 10 comes after step 9.
+func compareIDs(a, b string) int {
+	as, bs := strings.Split(a, ":"), strings.Split(b, ":")
+	for i := 0; i < len(as) && i < len(bs); i++ {
+		an, aErr := strconv.Atoi(as[i])
+		bn, bErr := strconv.Atoi(bs[i])
+		var c int
+		if aErr == nil && bErr == nil {
+			c = cmp.Compare(an, bn)
+		} else {
+			c = strings.Compare(as[i], bs[i])
+		}
+		if c != 0 {
+			return c
+		}
+	}
+	return cmp.Compare(len(as), len(bs))
 }

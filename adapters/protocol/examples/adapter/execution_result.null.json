@@ -1,0 +1,12 @@
+{
+  "method": "execution_result",
+  "params": {
+    "execution_id": "Rfnw:3:1",
+    "result": {
+      "type": "inline",
+      "format": "json",
+      "value": null,
+      "references": []
+    }
+  }
+}

@@ -1,0 +1,26 @@
+{
+  "method": "stream_closed",
+  "params": {
+    "error": {
+      "frames": [
+        [
+          "/home/user/.venv/lib/python3.12/site-packages/coflux/streams.py",
+          391,
+          "_run",
+          "item = next(iterator)"
+        ],
+        [
+          "/home/user/project/conformance/__init__.py",
+          282,
+          "produce_then_fail",
+          "raise ValueError(\"producer failed\")"
+        ]
+      ],
+      "message": "producer failed",
+      "type": "builtins.ValueError"
+    },
+    "execution_id": "Rfnw:22:1",
+    "reason": "errored",
+    "subscription_id": 0
+  }
+}

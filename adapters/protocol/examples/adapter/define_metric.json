@@ -1,0 +1,14 @@
+{
+  "method": "define_metric",
+  "params": {
+    "execution_id": "Rfnw:2:1",
+    "key": "loss",
+    "definition": {
+      "throttle": 10,
+      "group": "train",
+      "group_units": "epoch",
+      "scale": null,
+      "units": "%"
+    }
+  }
+}

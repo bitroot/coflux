@@ -1,0 +1,9 @@
+{
+  "method": "checkpoint_update",
+  "params": {
+    "execution_id": "Rfnw:7:1",
+    "reset": [
+      "count"
+    ]
+  }
+}

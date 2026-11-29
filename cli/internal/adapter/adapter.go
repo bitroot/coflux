@@ -42,6 +42,9 @@ type Executor struct {
 	closed    bool
 	requestID int
 
+	reapOnce sync.Once
+	reapErr  error
+
 	// Channels for communication
 	messages chan []byte
 	errors   chan error
@@ -310,13 +313,13 @@ func (e *Executor) IsClosed() bool {
 
 // Wait gracefully waits for the executor process to exit within the given
 // timeout. It closes stdin (signaling the process to shut down) and waits.
-// If the process doesn't exit in time, it is force-killed.
+// If the process doesn't exit in time, it is force-killed. An executor
+// already closed, which includes one whose process has closed its stdout,
+// reports no error, but is still waited for, so its process is reaped.
 func (e *Executor) Wait(timeout time.Duration) error {
 	e.mu.Lock()
-	if e.closed {
-		e.mu.Unlock()
-		return nil
-	}
+	alreadyClosed := e.closed
+	e.closed = true
 	e.mu.Unlock()
 
 	// Close stdin to signal the process to exit
@@ -325,35 +328,29 @@ func (e *Executor) Wait(timeout time.Duration) error {
 	// Wait for the process to exit, with timeout
 	done := make(chan error, 1)
 	go func() {
-		done <- e.cmd.Wait()
+		done <- e.reap()
 	}()
 
-	var err error
 	select {
-	case err = <-done:
+	case err := <-done:
+		if alreadyClosed {
+			return nil
+		}
+		return err
 	case <-time.After(timeout):
 		// Process didn't exit in time — force kill
 		if e.cmd.Process != nil {
 			_ = e.cmd.Process.Kill()
 		}
 		<-done
-		err = fmt.Errorf("executor did not exit within %s, killed", timeout)
+		return fmt.Errorf("executor did not exit within %s, killed", timeout)
 	}
-
-	e.mu.Lock()
-	e.closed = true
-	e.mu.Unlock()
-
-	return err
 }
 
 // Close terminates the executor process
 func (e *Executor) Close() error {
 	e.mu.Lock()
-	if e.closed {
-		e.mu.Unlock()
-		return nil
-	}
+	alreadyClosed := e.closed
 	e.closed = true
 	e.mu.Unlock()
 
@@ -364,7 +361,21 @@ func (e *Executor) Close() error {
 		_ = e.cmd.Process.Kill()
 	}
 
-	return e.cmd.Wait()
+	err := e.reap()
+	if alreadyClosed {
+		return nil
+	}
+	return err
+}
+
+// reap waits for the process to exit and releases what it held: until
+// then an exited process stays a zombie, and its pipes stay open. Safe to
+// call more than once.
+func (e *Executor) reap() error {
+	e.reapOnce.Do(func() {
+		e.reapErr = e.cmd.Wait()
+	})
+	return e.reapErr
 }
 
 // NextRequestID returns the next request ID for tracking requests

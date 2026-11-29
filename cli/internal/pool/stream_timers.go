@@ -23,10 +23,16 @@ type streamKey struct {
 	index       int
 }
 
+// timer is the part of *time.Timer the registry uses.
+type timer interface {
+	Stop() bool
+	Reset(d time.Duration) bool
+}
+
 // streamTimer is one active idle-timeout for a single stream.
 type streamTimer struct {
 	timeout time.Duration
-	timer   *time.Timer
+	timer   timer
 	// paused while every consumer of this stream is suspended waiting on
 	// it. Their nap is not the producer being idle — the mirror of the
 	// rule that a suspended producer's own pause doesn't count — and
@@ -43,12 +49,19 @@ type streamTimers struct {
 	mu     sync.Mutex
 	timers map[streamKey]*streamTimer
 	fireFn func(key streamKey)
+
+	// afterFunc starts a countdown, as time.AfterFunc does. Tests replace
+	// it to run the countdowns on a clock they control.
+	afterFunc func(d time.Duration, f func()) timer
 }
 
 func newStreamTimers(fireFn func(key streamKey)) *streamTimers {
 	return &streamTimers{
 		timers: make(map[streamKey]*streamTimer),
 		fireFn: fireFn,
+		afterFunc: func(d time.Duration, f func()) timer {
+			return time.AfterFunc(d, f)
+		},
 	}
 }
 
@@ -67,7 +80,7 @@ func (s *streamTimers) Register(key streamKey, timeoutMs int) {
 		existing.timer.Stop()
 	}
 	st := &streamTimer{timeout: d}
-	st.timer = time.AfterFunc(d, func() { s.fire(key) })
+	st.timer = s.afterFunc(d, func() { s.fire(key) })
 	s.timers[key] = st
 	s.mu.Unlock()
 }

@@ -43,19 +43,6 @@ and authenticating with Studio.`,
 }
 
 func init() {
-	// Set defaults (before config file is read)
-	// Priority: defaults < config file < env vars < flags
-	viper.SetDefault("host", "localhost:7777")
-	viper.SetDefault("workspace", "default")
-	viper.SetDefault("worker.adapter", []string{})
-	viper.SetDefault("worker.concurrency", min(runtime.NumCPU()+4, 32))
-	viper.SetDefault("blobs.threshold", 100)
-	viper.SetDefault("logs.batch_size", 100)
-	viper.SetDefault("logs.flush_interval", "500ms")
-	viper.SetDefault("metrics.batch_size", 100)
-	viper.SetDefault("metrics.flush_interval", "200ms")
-	viper.SetDefault("log_level", "info")
-
 	// Global flags
 	rootCmd.PersistentFlags().StringVarP(&cfgFile, "config", "c", "coflux.toml", "Path to configuration file")
 	rootCmd.PersistentFlags().StringP("host", "", "", "Engine host")
@@ -70,13 +57,7 @@ func init() {
 	rootCmd.PersistentFlags().String("project", "", "")
 	rootCmd.PersistentFlags().MarkHidden("project")
 
-	// Bind flags to viper
-	viper.BindPFlag("host", rootCmd.PersistentFlags().Lookup("host"))
-	viper.BindPFlag("token", rootCmd.PersistentFlags().Lookup("token"))
-	viper.BindPFlag("team", rootCmd.PersistentFlags().Lookup("team"))
-	viper.BindPFlag("workspace", rootCmd.PersistentFlags().Lookup("workspace"))
-	viper.BindPFlag("log_level", rootCmd.PersistentFlags().Lookup("log-level"))
-	viper.BindPFlag("output", rootCmd.PersistentFlags().Lookup("output"))
+	bindSettings()
 
 	// Command groups
 	rootCmd.AddGroup(
@@ -112,6 +93,28 @@ func init() {
 	catalogCmd.GroupID = "management"
 	secretsCmd.GroupID = "management"
 	rootCmd.AddCommand(workspacesCmd, manifestsCmd, poolsCmd, tokensCmd, secretsCmd, assetsCmd, blobsCmd, logsCmd, sessionsCmd, queueCmd, inputsCmd, catalogCmd)
+}
+
+// bindSettings sets the settings' defaults and binds the global flags to
+// them. Priority: defaults < config file < env vars < flags.
+func bindSettings() {
+	viper.SetDefault("host", "localhost:7777")
+	viper.SetDefault("workspace", "default")
+	viper.SetDefault("worker.adapter", []string{})
+	viper.SetDefault("worker.concurrency", min(runtime.NumCPU()+4, 32))
+	viper.SetDefault("blobs.threshold", 100)
+	viper.SetDefault("logs.batch_size", 100)
+	viper.SetDefault("logs.flush_interval", "500ms")
+	viper.SetDefault("metrics.batch_size", 100)
+	viper.SetDefault("metrics.flush_interval", "200ms")
+	viper.SetDefault("log_level", "info")
+
+	viper.BindPFlag("host", rootCmd.PersistentFlags().Lookup("host"))
+	viper.BindPFlag("token", rootCmd.PersistentFlags().Lookup("token"))
+	viper.BindPFlag("team", rootCmd.PersistentFlags().Lookup("team"))
+	viper.BindPFlag("workspace", rootCmd.PersistentFlags().Lookup("workspace"))
+	viper.BindPFlag("log_level", rootCmd.PersistentFlags().Lookup("log-level"))
+	viper.BindPFlag("output", rootCmd.PersistentFlags().Lookup("output"))
 }
 
 func initConfig(cmd *cobra.Command, args []string) error {

@@ -490,6 +490,22 @@ func buildManifests(manifest *adapter.DiscoveryManifest) map[string]map[string]a
 			instruction = *t.Instruction
 		}
 
+		// Build streams (nil if not set). The engine reads a registered
+		// workflow's stream timeout back from `timeout_ms` alone, as a
+		// worker registers it. The buffer key is always present when a
+		// config is set (null = explicitly unbounded, distinct from the
+		// config being absent).
+		var streams any
+		if t.Streams != nil {
+			streamsMap := map[string]any{
+				"buffer": t.Streams.Buffer,
+			}
+			if t.Streams.TimeoutMs != nil {
+				streamsMap["timeout_ms"] = *t.Streams.TimeoutMs
+			}
+			streams = streamsMap
+		}
+
 		def := map[string]any{
 			"parameters":  buildParameters(t.Parameters),
 			"waitFor":     waitFor,
@@ -502,6 +518,7 @@ func buildManifests(manifest *adapter.DiscoveryManifest) map[string]map[string]a
 			"requires":    requires,
 			"instruction": instruction,
 			"memo":        t.Memo,
+			"streams":     streams,
 			"concurrency": concurrency,
 		}
 

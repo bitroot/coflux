@@ -4,8 +4,10 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/bitroot/coflux/cli/internal/blob"
@@ -86,7 +88,8 @@ func runAssetsInspect(cmd *cobra.Command, args []string) error {
 	}
 
 	var rows [][]string
-	for path, entry := range filteredEntries {
+	for _, path := range slices.Sorted(maps.Keys(filteredEntries)) {
+		entry := filteredEntries[path]
 		size := getInt64(entry, "size")
 		blobKey := getString(entry, "blobKey")
 		entryType := "(unknown)"
@@ -200,7 +203,8 @@ func runAssetsDownload(cmd *cobra.Command, args []string) error {
 	fmt.Printf("Downloading %d files (%s)...\n", len(filteredEntries), humanSize(totalSize))
 
 	// Download each file
-	for key, entry := range filteredEntries {
+	for _, key := range slices.Sorted(maps.Keys(filteredEntries)) {
+		entry := filteredEntries[key]
 		blobKey := getString(entry, "blobKey")
 		destPath := filepath.Join(assetsDownloadTo, key)
 

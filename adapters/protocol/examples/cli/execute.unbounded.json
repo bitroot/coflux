@@ -1,0 +1,19 @@
+{
+  "method": "execute",
+  "params": {
+    "execution_id": "Rfnw:25:1",
+    "module": "conformance",
+    "target": "produce_unbounded",
+    "arguments": [
+      {
+        "type": "inline",
+        "format": "json",
+        "value": 5
+      }
+    ],
+    "working_dir": "/tmp/coflux-exec-403301844",
+    "streams": {
+      "buffer": null
+    }
+  }
+}

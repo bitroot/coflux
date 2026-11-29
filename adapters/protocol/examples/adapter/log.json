@@ -1,0 +1,8 @@
+{
+  "method": "log",
+  "params": {
+    "execution_id": "RZv9:1:1",
+    "level": 1,
+    "template": "greeting joe"
+  }
+}

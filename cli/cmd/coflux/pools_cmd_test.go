@@ -1,0 +1,750 @@
+package main
+
+import (
+	"encoding/json"
+	"net/http"
+	"os"
+	"path/filepath"
+	"reflect"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/bitroot/coflux/cli/internal/enginetest"
+)
+
+func poolsEngine(t *testing.T) *enginetest.Engine {
+	engine := capturedEngine(t)
+	engine.Topic("workspaces/"+capturedWorkspace+"/pools", fixture(t, "pools"))
+	engine.Topic("workspaces/"+capturedWorkspace+"/pools/gpu", fixture(t, "pool"))
+	return engine
+}
+
+func TestPoolsListShowsEachPool(t *testing.T) {
+	engine := capturedEngine(t)
+	pools := fixture(t, "pools")
+	pools["cpu"] = map[string]any{
+		"launcher": map[string]any{"type": "process"},
+		"provides": map[string]any{"zone": []any{"b"}, "arch": []any{"arm", "x86"}},
+	}
+	engine.Topic("workspaces/"+capturedWorkspace+"/pools", pools)
+
+	got := lines(mustRunCLI(t, engine, "pools", "list"))
+	// By name, with each pool's tags in order.
+	want := []string{
+		"Name  Launcher  Modules  Provides             Accepts",
+		"cpu   process   (all)    arch:arm,x86 zone:b",
+		"gpu   docker    test     gpu:A100",
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("output:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+}
+
+func TestPoolsListAsJSONIsTheTopic(t *testing.T) {
+	engine := poolsEngine(t)
+	var got map[string]any
+	if err := json.Unmarshal([]byte(mustRunCLI(t, engine, "pools", "list", "-o", "json")), &got); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got, fixture(t, "pools")) {
+		t.Errorf("output = %v", got)
+	}
+
+	engine = capturedEngine(t)
+	engine.Topic("workspaces/"+capturedWorkspace+"/pools", map[string]any{})
+	if got := mustRunCLI(t, engine, "pools", "list"); got != "No pools found.\n" {
+		t.Errorf("output = %q", got)
+	}
+}
+
+func TestPoolsGetShowsThePoolsConfiguration(t *testing.T) {
+	engine := poolsEngine(t)
+	got := mustRunCLI(t, engine, "pools", "get", "gpu")
+	want := "Modules: test\n" +
+		"Provides: gpu:A100\n" +
+		"Idle timeout: 5m\n" +
+		"Launcher: docker\n" +
+		"Image: app:1\n" +
+		"Concurrency: 4\n" +
+		"Environment:\n" +
+		"  A=1\n" +
+		"  B=2\n"
+	if got != want {
+		t.Errorf("output:\n%s\nwant:\n%s", got, want)
+	}
+
+	var pool map[string]any
+	if err := json.Unmarshal([]byte(mustRunCLI(t, engine, "pools", "get", "gpu", "-o", "json")), &pool); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(pool, fixture(t, "pool")["pool"]) {
+		t.Errorf("output = %v", pool)
+	}
+}
+
+func TestPoolsGetShowsEveryLauncherSetting(t *testing.T) {
+	engine := capturedEngine(t)
+	engine.Topic("workspaces/"+capturedWorkspace+"/pools/many", map[string]any{"pool": map[string]any{
+		"accepts":       map[string]any{"team": []any{"ml"}},
+		"launchPolicy":  "demand",
+		"maxWorkers":    20.0,
+		"maxExecutions": 100.0,
+		"maxDurationMs": 900000.0,
+		"launcher": map[string]any{
+			"type": "ecs", "directory": "/app", "dockerHost": "tcp://d", "namespace": "ns",
+			"apiServer": "https://k", "insecure": true, "serviceAccount": "sa", "imagePullPolicy": "Always",
+			"tokenSecret": "tok", "function": "fn", "qualifier": "live", "cluster": "c",
+			"taskDefinition": "td", "region": "eu-west-2", "containerName": "worker",
+			"launchType": "FARGATE", "subnets": []any{"s1", "s2"}, "securityGroups": []any{"g1"},
+			"assignPublicIp": true, "platformVersion": "1.4", "credentialsSecret": "aws",
+			"roleArn": "arn:r", "roleExternalId": "x", "endpoint": "http://e",
+			"serverHost": "old.example.com", "engineSecure": true,
+			"adapter": []any{"python", "-m", "coflux"}, "envSecrets": map[string]any{"KEY": "api-key"},
+		},
+	}})
+	got := mustRunCLI(t, engine, "pools", "get", "many")
+	want := "Modules: (all)\n" +
+		"Accepts: team:ml\n" +
+		"Launch policy: demand\n" +
+		"Max workers: 20\n" +
+		"Max executions: 100\n" +
+		"Max duration: 15m\n" +
+		"Launcher: ecs\n" +
+		"Directory: /app\n" +
+		"Docker host: tcp://d\n" +
+		"Namespace: ns\n" +
+		"API server: https://k (no verify)\n" +
+		"Service account: sa\n" +
+		"Image pull policy: Always\n" +
+		"Token secret: tok\n" +
+		"Function: fn\n" +
+		"Qualifier: live\n" +
+		"Cluster: c\n" +
+		"Task definition: td\n" +
+		"Region: eu-west-2\n" +
+		"Container: worker\n" +
+		"Launch type: FARGATE\n" +
+		"Subnets: s1, s2\n" +
+		"Security groups: g1\n" +
+		"Public IP: yes\n" +
+		"Platform version: 1.4\n" +
+		"Credentials secret: aws\n" +
+		"Role ARN: arn:r\n" +
+		"Role external ID: x\n" +
+		"Endpoint: http://e\n" +
+		"Engine host: old.example.com (https)\n" +
+		"Adapter: python -m coflux\n" +
+		"Secret environment:\n" +
+		"  KEY=<api-key>\n"
+	if got != want {
+		t.Errorf("output:\n%s\nwant:\n%s", got, want)
+	}
+}
+
+func TestPoolsGetOfAPoolThatIsntThereIsAnError(t *testing.T) {
+	engine := capturedEngine(t)
+	run := runCLI(t, engine, "pools", "get", "nope")
+	if run.err == nil || run.err.Error() != "failed to get pool 'nope': not_found" {
+		t.Errorf("err = %v", run.err)
+	}
+}
+
+func TestPoolsCreateSendsThePool(t *testing.T) {
+	engine := capturedEngine(t)
+	engine.Handle("POST", "/api/create_pool", enginetest.Response{Status: http.StatusNoContent})
+
+	got := mustRunCLI(t, engine, "pools", "create", "gpu", "--type", "docker",
+		"--set", "image=app:1", "--set", "concurrency=4", "--set", "env.A=1",
+		"--set", "idleTimeout=5m", "--modules", "test", "--provides", "gpu:A100", "--accepts", "team:ml")
+	if got != "Created pool 'gpu'.\n" {
+		t.Errorf("output = %q", got)
+	}
+	body := engine.Only("POST", "/api/create_pool").JSON(t)
+	want := map[string]any{
+		"workspaceId": capturedWorkspace,
+		"poolName":    "gpu",
+		"pool": map[string]any{
+			"modules":       []any{"test"},
+			"provides":      map[string]any{"gpu": []any{"A100"}},
+			"accepts":       map[string]any{"team": []any{"ml"}},
+			"idleTimeoutMs": float64(300000),
+			"launcher":      map[string]any{"type": "docker", "image": "app:1", "concurrency": float64(4), "env": map[string]any{"A": float64(1)}},
+		},
+	}
+	if !reflect.DeepEqual(body, want) {
+		t.Errorf("request = %v, want %v", body, want)
+	}
+}
+
+func TestPoolsCreateMakesTheWorkspaceIfNeeded(t *testing.T) {
+	engine := capturedEngine(t)
+	engine.Reply("POST", "/api/create_workspace", fixture(t, "create_workspace"))
+	engine.Handle("POST", "/api/create_pool", enginetest.Response{Status: http.StatusNoContent})
+
+	mustRunCLI(t, engine, "pools", "create", "p", "--type", "process", "-w", "staging")
+	if body := engine.Only("POST", "/api/create_workspace").JSON(t); !reflect.DeepEqual(body, map[string]any{"name": "staging"}) {
+		t.Errorf("create_workspace request = %v", body)
+	}
+	if body := engine.Only("POST", "/api/create_pool").JSON(t); body["workspaceId"] != "WxQk" {
+		t.Errorf("create_pool request = %v, want it in the new workspace", body)
+	}
+}
+
+func TestPoolsCreateRefusesWhatItCantSend(t *testing.T) {
+	tests := []struct {
+		name    string
+		args    []string
+		wantErr string
+	}{
+		{"no type", []string{"p"}, `required flag(s) "type" not set`},
+		{"an unknown field", []string{"p", "--type", "docker", "--set", "colour=red"}, `unknown field "colour"`},
+		{"no value", []string{"p", "--type", "docker", "--set", "image"}, `invalid --set value "image": must be key=value`},
+		{"a bare number for a duration", []string{"p", "--type", "docker", "--set", "idleTimeout=300"}, `--set idleTimeout: invalid duration "300"`},
+		{"a negative duration", []string{"p", "--type", "docker", "--set", "maxDuration=-1s"}, `--set maxDuration: duration "-1s" must not be negative`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			engine := capturedEngine(t)
+			run := runCLI(t, engine, append([]string{"pools", "create"}, tt.args...)...)
+			if run.err == nil || !strings.HasPrefix(run.err.Error(), tt.wantErr) {
+				t.Errorf("err = %v, want %q", run.err, tt.wantErr)
+			}
+			if len(engine.Received("POST", "/api/create_pool")) != 0 {
+				t.Errorf("created it anyway")
+			}
+		})
+	}
+}
+
+func TestPoolsCreateReportsTheEnginesRefusal(t *testing.T) {
+	engine := capturedEngine(t)
+	engine.Fail("POST", "/api/create_pool", http.StatusBadRequest, map[string]any{
+		"error": "bad_request", "details": map[string]any{"pool": map[string]any{"launcher": map[string]any{"region": "required", "cluster": "required"}}},
+	})
+	run := runCLI(t, engine, "pools", "create", "p", "--type", "ecs")
+	if want := "bad_request\n  pool.launcher.cluster: required\n  pool.launcher.region: required"; run.err == nil || run.err.Error() != want {
+		t.Errorf("err = %v, want %q", run.err, want)
+	}
+}
+
+func TestPoolsUpdateSendsOnlyWhatChanges(t *testing.T) {
+	engine := capturedEngine(t)
+	engine.Handle("POST", "/api/update_pool", enginetest.Response{Status: http.StatusNoContent})
+
+	got := mustRunCLI(t, engine, "pools", "update", "gpu", "--set", "image=app:2", "--unset", "env.OLD",
+		"--unset", "idleTimeout", "--set", "launchPolicy=demand", "--no-accepts")
+	if got != "Updated pool 'gpu'.\n" {
+		t.Errorf("output = %q", got)
+	}
+	body := engine.Only("POST", "/api/update_pool").JSON(t)
+	want := map[string]any{
+		"workspaceId": capturedWorkspace,
+		"poolName":    "gpu",
+		"pool": map[string]any{
+			"idleTimeoutMs": nil,
+			"launchPolicy":  "demand",
+			"accepts":       nil,
+			"launcher":      map[string]any{"image": "app:2", "env": map[string]any{"OLD": nil}},
+		},
+	}
+	if !reflect.DeepEqual(body, want) {
+		t.Errorf("request = %v, want %v", body, want)
+	}
+}
+
+func TestPoolsUpdateWithNothingToChangeIsAnError(t *testing.T) {
+	engine := capturedEngine(t)
+	run := runCLI(t, engine, "pools", "update", "gpu")
+	if run.err == nil || !strings.HasPrefix(run.err.Error(), "no changes specified") {
+		t.Errorf("err = %v", run.err)
+	}
+	if len(engine.Received("POST", "/api/update_pool")) != 0 {
+		t.Errorf("asked the engine anyway")
+	}
+}
+
+func TestPoolsUpdateReportsTheEnginesRefusal(t *testing.T) {
+	engine := capturedEngine(t)
+	engine.Fail("POST", "/api/update_pool", http.StatusNotFound, map[string]any{"error": "not_found"})
+	run := runCLI(t, engine, "pools", "update", "nope", "--set", "image=app:2")
+	if run.err == nil || run.err.Error() != "not_found" {
+		t.Errorf("err = %v", run.err)
+	}
+	if strings.Contains(run.stdout, "Updated") {
+		t.Errorf("output = %q", run.stdout)
+	}
+}
+
+func TestPoolsDeleteDisableAndEnable(t *testing.T) {
+	tests := []struct {
+		command  string
+		endpoint string
+		wantBody map[string]any
+		wantOut  string
+	}{
+		{"delete", "/api/update_pool", map[string]any{"workspaceId": capturedWorkspace, "poolName": "gpu", "pool": nil}, "Deleted pool 'gpu'.\n"},
+		{"disable", "/api/disable_pool", map[string]any{"workspaceId": capturedWorkspace, "poolName": "gpu"}, "Disabled pool 'gpu'.\n"},
+		{"enable", "/api/enable_pool", map[string]any{"workspaceId": capturedWorkspace, "poolName": "gpu"}, "Enabled pool 'gpu'.\n"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.command, func(t *testing.T) {
+			engine := capturedEngine(t)
+			engine.Handle("POST", tt.endpoint, enginetest.Response{Status: http.StatusNoContent})
+			if got := mustRunCLI(t, engine, "pools", tt.command, "gpu"); got != tt.wantOut {
+				t.Errorf("output = %q", got)
+			}
+			if body := engine.Only("POST", tt.endpoint).JSON(t); !reflect.DeepEqual(body, tt.wantBody) {
+				t.Errorf("request = %v, want %v", body, tt.wantBody)
+			}
+
+			engine = capturedEngine(t)
+			engine.Fail("POST", tt.endpoint, http.StatusNotFound, fixture(t, "error_not_found"))
+			if run := runCLI(t, engine, "pools", tt.command, "gpu"); run.err == nil || run.err.Error() != "not_found" {
+				t.Errorf("err = %v", run.err)
+			}
+		})
+	}
+}
+
+func launchesEngine(t *testing.T) *enginetest.Engine {
+	engine := capturedEngine(t)
+	engine.Topic("workspaces/"+capturedWorkspace+"/pools/gpu", map[string]any{
+		"pool": fixture(t, "pool")["pool"],
+		"workers": map[string]any{
+			"Wrun": map[string]any{"startingAt": 1795984700000.0, "startedAt": 1795984701000.0, "connected": true, "state": "active"},
+			"Wbad": map[string]any{"startingAt": 1795984600000.0, "startError": "no image", "deactivatedAt": 1795984602000.0, "logs": "pulling...\nfailed"},
+			"Wold": map[string]any{"startingAt": 1795984500000.0, "startedAt": 1795984501000.0, "stoppingAt": 1795984550000.0, "stoppedAt": 1795984560000.0, "deactivatedAt": 1795984560000.0, "connected": false},
+		},
+	})
+	return engine
+}
+
+func TestPoolsLaunchesListsWorkersNewestFirst(t *testing.T) {
+	engine := launchesEngine(t)
+	got := lines(plainText(mustRunCLI(t, engine, "pools", "launches", "gpu")))
+	want := []string{
+		"2026-11-29 20:38:21 UTC  Wrun  ◆ Running",
+		"2026-11-29 20:36:42 UTC  Wbad  ✗ Failed  no image",
+		"2026-11-29 20:36:00 UTC  Wold  ◇ Stopped",
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("output:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+
+	var workers map[string]any
+	if err := json.Unmarshal([]byte(mustRunCLI(t, engine, "pools", "launches", "gpu", "-o", "json")), &workers); err != nil {
+		t.Fatal(err)
+	}
+	if len(workers) != 3 {
+		t.Errorf("workers = %v", workers)
+	}
+
+	engine = poolsEngine(t)
+	if got := plainText(mustRunCLI(t, engine, "pools", "launches", "gpu")); got != "No launches.\n" {
+		t.Errorf("output = %q", got)
+	}
+}
+
+func TestPoolsLaunchesShowsOneWorker(t *testing.T) {
+	engine := launchesEngine(t)
+	got := plainText(mustRunCLI(t, engine, "pools", "launches", "gpu", "Wbad"))
+	want := "Status:         ✗ Failed  no image\n" +
+		"Starting at:    2026-11-29 20:36:40 UTC\n" +
+		"Deactivated at: 2026-11-29 20:36:42 UTC\n" +
+		"\nLogs:\npulling...\nfailed\n"
+	if got != want {
+		t.Errorf("output:\n%s\nwant:\n%s", got, want)
+	}
+
+	got = plainText(mustRunCLI(t, engine, "pools", "launches", "gpu", "Wold"))
+	want = "Status:         ◇ Stopped\n" +
+		"Starting at:    2026-11-29 20:35:00 UTC\n" +
+		"Started at:     2026-11-29 20:35:01 UTC\n" +
+		"Stopping at:    2026-11-29 20:35:50 UTC\n" +
+		"Stopped at:     2026-11-29 20:36:00 UTC\n" +
+		"Deactivated at: 2026-11-29 20:36:00 UTC\n" +
+		"Connected:      false\n"
+	if got != want {
+		t.Errorf("output:\n%s\nwant:\n%s", got, want)
+	}
+
+	if run := runCLI(t, engine, "pools", "launches", "gpu", "Wnone"); run.err == nil || run.err.Error() != "worker 'Wnone' not found" {
+		t.Errorf("err = %v", run.err)
+	}
+	if run := runCLI(t, engine, "pools", "launches", "other"); run.err == nil || run.err.Error() != "pool 'other' not found" {
+		t.Errorf("err = %v", run.err)
+	}
+}
+
+func TestWorkerStatus(t *testing.T) {
+	tests := []struct {
+		worker     map[string]any
+		wantStatus string
+		wantErr    string
+	}{
+		{map[string]any{"startingAt": 1.0}, "starting", ""},
+		{map[string]any{"startingAt": 1.0, "startError": "boom"}, "failed", "boom"},
+		{map[string]any{"startedAt": 2.0}, "started", ""},
+		{map[string]any{"startedAt": 2.0, "connected": true}, "running", ""},
+		{map[string]any{"startedAt": 2.0, "stoppingAt": 3.0}, "stopping", ""},
+		{map[string]any{"deactivatedAt": 4.0}, "stopped", ""},
+		{map[string]any{"deactivatedAt": 4.0, "error": "lost"}, "failed", "lost"},
+		{map[string]any{}, "unknown", ""},
+	}
+	for _, tt := range tests {
+		status, errMsg, _ := workerStatus(tt.worker)
+		if status != tt.wantStatus || errMsg != tt.wantErr {
+			t.Errorf("workerStatus(%v) = %q, %q, want %q, %q", tt.worker, status, errMsg, tt.wantStatus, tt.wantErr)
+		}
+	}
+}
+
+func TestPoolsExportWritesTOML(t *testing.T) {
+	engine := capturedEngine(t)
+	getPools := fixture(t, "get_pools")
+	engine.Handle("POST", "/api/get_pools", enginetest.Response{
+		Status: http.StatusOK, Body: getPools["body"], Header: http.Header{"Etag": {getPools["etag"].(string)}},
+	})
+
+	got := mustRunCLI(t, engine, "pools", "export")
+	want := "[gpu]\n" +
+		"idle_timeout = \"5m\"\n" +
+		"modules = [\"test\"]\n" +
+		"provides = {gpu = [\"A100\"]}\n" +
+		"[gpu.launcher]\n" +
+		"concurrency = 4\n" +
+		"env = {A = \"1\", B = \"2\"}\n" +
+		"image = \"app:1\"\n" +
+		"type = \"docker\"\n"
+	if got != want {
+		t.Errorf("output:\n%s\nwant:\n%s", got, want)
+	}
+
+	path := filepath.Join(t.TempDir(), "pools.toml")
+	run := runCLI(t, engine, "pools", "export", "--only", "gpu,other", "-o", path)
+	if run.err != nil || run.stdout != "" || run.stderr != "Exported 1 pool(s) to "+path+"\n" {
+		t.Errorf("run = %+v", run)
+	}
+	if content, err := os.ReadFile(path); err != nil || string(content) != want {
+		t.Errorf("file = %q, %v", content, err)
+	}
+
+	if got := mustRunCLI(t, engine, "pools", "export", "--only", "other"); got != "" {
+		t.Errorf("output = %q, want nothing", got)
+	}
+}
+
+// importEngine is a fake engine whose workspace has the captured gpu pool.
+func importEngine(t *testing.T) *enginetest.Engine {
+	engine := capturedEngine(t)
+	getPools := fixture(t, "get_pools")
+	engine.Handle("POST", "/api/get_pools", enginetest.Response{
+		Status: http.StatusOK, Body: getPools["body"], Header: http.Header{"Etag": {getPools["etag"].(string)}},
+	})
+	engine.Handle("POST", "/api/update_pools", enginetest.Response{Status: http.StatusNoContent})
+	return engine
+}
+
+func writeFile(t *testing.T, content string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "pools.toml")
+	if err := os.WriteFile(path, []byte(content), 0644); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+const importedPools = `
+[gpu]
+modules = ["test"]
+provides = {gpu = ["A100", "H100"]}
+idle_timeout = "10m"
+
+[gpu.launcher]
+type = "docker"
+image = "app:2"
+concurrency = 4
+env = {A = "1"}
+
+[cpu]
+launcher = {type = "process", directory = "/app"}
+`
+
+func TestPoolsImportShowsWhatWouldChange(t *testing.T) {
+	engine := importEngine(t)
+	got := lines(plainText(mustRunCLI(t, engine, "pools", "import", writeFile(t, importedPools), "--dry-run")))
+	want := []string{
+		"",
+		"  + cpu (create)",
+		"    launcher.directory: /app",
+		"    launcher.type: process",
+		"",
+		"  ~ gpu (update)",
+		"    ~ provides: {gpu=[A100]} -> {gpu=[A100 H100]}",
+		"    ~ idleTimeout: 5m -> 10m",
+		"    - launcher.env.B: 2",
+		"    ~ launcher.image: app:1 -> app:2",
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("output:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+	if len(engine.Received("POST", "/api/update_pools")) != 0 {
+		t.Errorf("applied a dry run")
+	}
+}
+
+func TestPoolsImportShowsAChangeToAnyPoolSetting(t *testing.T) {
+	engine := importEngine(t)
+	got := lines(plainText(mustRunCLI(t, engine, "pools", "import", "--dry-run", writeFile(t, `
+[gpu]
+modules = ["test"]
+provides = {gpu = ["A100"]}
+idle_timeout = "5m"
+launch_policy = "demand"
+max_workers = 3
+max_executions = 10
+max_duration = "1h"
+[gpu.launcher]
+type = "docker"
+image = "app:1"
+concurrency = 4
+env = {A = "1", B = "2"}
+`))))
+	want := []string{
+		"",
+		"  ~ gpu (update)",
+		"    + launchPolicy: demand",
+		"    + maxWorkers: 3",
+		"    + maxExecutions: 10",
+		"    + maxDuration: 1h",
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("output:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+}
+
+func TestPoolsImportAppliesTheFileWithTheVersionItWasPlannedAgainst(t *testing.T) {
+	engine := importEngine(t)
+	out := plainText(mustRunCLI(t, engine, "pools", "import", writeFile(t, importedPools), "--yes"))
+	if !strings.HasSuffix(out, "Applied: 1 created, 1 updated.\n") {
+		t.Errorf("output = %q", out)
+	}
+	request := engine.Only("POST", "/api/update_pools")
+	if got, want := request.Header.Get("If-Match"), fixture(t, "get_pools")["etag"]; got != want {
+		t.Errorf("If-Match = %q, want %q", got, want)
+	}
+	body := request.JSON(t)
+	want := map[string]any{
+		"workspaceId": capturedWorkspace,
+		"pools": map[string]any{
+			"cpu": map[string]any{"launcher": map[string]any{"type": "process", "directory": "/app"}},
+			"gpu": map[string]any{
+				"modules":       []any{"test"},
+				"provides":      map[string]any{"gpu": []any{"A100", "H100"}},
+				"idleTimeoutMs": float64(600000),
+				"launcher":      map[string]any{"type": "docker", "image": "app:2", "concurrency": float64(4), "env": map[string]any{"A": "1"}},
+			},
+		},
+	}
+	if !reflect.DeepEqual(body, want) {
+		t.Errorf("request = %v, want %v", body, want)
+	}
+}
+
+func TestPoolsImportOfSomePoolsLeavesTheRest(t *testing.T) {
+	engine := importEngine(t)
+	out := plainText(mustRunCLI(t, engine, "pools", "import", writeFile(t, importedPools), "--yes", "--only", "cpu"))
+	if !strings.HasSuffix(out, "Applied: 1 created.\n") {
+		t.Errorf("output = %q", out)
+	}
+	pools := engine.Only("POST", "/api/update_pools").JSON(t)["pools"].(map[string]any)
+	if want := fixture(t, "get_pools")["body"].(map[string]any)["gpu"]; !reflect.DeepEqual(pools["gpu"], want) {
+		t.Errorf("gpu = %v, want it as it was", pools["gpu"])
+	}
+}
+
+func TestPoolsImportDeletesWhatTheFileLeavesOut(t *testing.T) {
+	engine := importEngine(t)
+	out := plainText(mustRunCLI(t, engine, "pools", "import", writeFile(t, "[cpu]\nlauncher = {type = \"process\"}\n"), "--yes"))
+	if !strings.Contains(out, "  - gpu (delete)\n") || !strings.HasSuffix(out, "Applied: 1 created, 1 deleted.\n") {
+		t.Errorf("output = %q", out)
+	}
+}
+
+func TestPoolsImportReplacesAPoolWhoseLauncherTypeChanges(t *testing.T) {
+	engine := importEngine(t)
+	out := plainText(mustRunCLI(t, engine, "pools", "import", writeFile(t, "[gpu]\nmodules = [\"test\"]\nlauncher = {type = \"process\"}\n"), "--yes"))
+	if !strings.Contains(out, "  ~ gpu (replace — launcher type changed)\n    Before:\n") || !strings.HasSuffix(out, "Applied: 1 replaced.\n") {
+		t.Errorf("output = %q", out)
+	}
+}
+
+func TestPoolsImportWithNothingToChange(t *testing.T) {
+	engine := importEngine(t)
+	content := mustRunCLI(t, engine, "pools", "export")
+	if got := mustRunCLI(t, engine, "pools", "import", writeFile(t, content), "--yes"); got != "No changes.\n" {
+		t.Errorf("output = %q", got)
+	}
+	if len(engine.Received("POST", "/api/update_pools")) != 0 {
+		t.Errorf("applied nothing")
+	}
+}
+
+func TestPoolsImportAsksFirst(t *testing.T) {
+	tests := []struct {
+		answer  string
+		applied bool
+	}{
+		{"y\n", true},
+		{"yes\n", true},
+		{"\n", false},
+		{"no\n", false},
+	}
+	for _, tt := range tests {
+		engine := importEngine(t)
+		run := runCLIWith(t, engine, cliOptions{stdin: tt.answer}, "pools", "import", writeFile(t, importedPools))
+		if run.err != nil {
+			t.Fatal(run.err)
+		}
+		applied := len(engine.Received("POST", "/api/update_pools")) == 1
+		if applied != tt.applied || strings.Contains(run.stdout, "Cancelled.") == tt.applied {
+			t.Errorf("%q: applied = %v, output = %q", tt.answer, applied, run.stdout)
+		}
+	}
+}
+
+func TestPoolsImportFromStandardInput(t *testing.T) {
+	engine := importEngine(t)
+	run := runCLIWith(t, engine, cliOptions{stdin: importedPools}, "pools", "import")
+	if run.err == nil || run.err.Error() != "--yes or --dry-run is required when reading from stdin" {
+		t.Errorf("err = %v", run.err)
+	}
+
+	run = runCLIWith(t, engine, cliOptions{stdin: importedPools}, "pools", "import", "--yes")
+	if run.err != nil || len(engine.Received("POST", "/api/update_pools")) != 1 {
+		t.Errorf("run = %+v", run)
+	}
+}
+
+func TestPoolsImportThatLostARaceIsAnError(t *testing.T) {
+	engine := importEngine(t)
+	engine.Fail("POST", "/api/update_pools", http.StatusPreconditionFailed, map[string]any{"error": "conflict"})
+	run := runCLI(t, engine, "pools", "import", writeFile(t, importedPools), "--yes")
+	if run.err == nil || run.err.Error() != "pool configuration has changed since plan was generated, re-run to see updated plan" {
+		t.Errorf("err = %v", run.err)
+	}
+}
+
+func TestPoolsImportRefusesAFileItCantRead(t *testing.T) {
+	tests := []struct {
+		name    string
+		content string
+		wantErr string
+	}{
+		{"not TOML", "[gpu", "failed to parse TOML"},
+		{"not a table", "gpu = 1\n", "invalid pool configuration for 'gpu'"},
+		{"a bad duration", "[gpu]\nidle_timeout = 5\n", `invalid pool configuration for 'gpu': idle_timeout must be a duration string`},
+		{"a bad max duration", "[gpu]\nmax_duration = \"soon\"\n", `invalid pool configuration for 'gpu': max_duration: invalid duration "soon"`},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			engine := importEngine(t)
+			run := runCLI(t, engine, "pools", "import", writeFile(t, tt.content), "--yes")
+			if run.err == nil || !strings.HasPrefix(run.err.Error(), tt.wantErr) {
+				t.Errorf("err = %v, want %q", run.err, tt.wantErr)
+			}
+			if len(engine.Requests()) != 0 {
+				t.Errorf("asked the engine anyway")
+			}
+		})
+	}
+	engine := importEngine(t)
+	if run := runCLI(t, engine, "pools", "import", filepath.Join(t.TempDir(), "absent.toml")); run.err == nil || !strings.HasPrefix(run.err.Error(), "failed to read file") {
+		t.Errorf("err = %v", run.err)
+	}
+}
+
+func TestPoolsImportAcceptsTheOldLayout(t *testing.T) {
+	engine := importEngine(t)
+	mustRunCLI(t, engine, "pools", "import", writeFile(t, "[pools.cpu]\nlauncher = {type = \"process\"}\n"), "--yes", "--only", "cpu")
+	pools := engine.Only("POST", "/api/update_pools").JSON(t)["pools"].(map[string]any)
+	if _, ok := pools["cpu"]; !ok {
+		t.Errorf("pools = %v", pools)
+	}
+}
+
+func TestPoolDurationsRoundTrip(t *testing.T) {
+	for _, text := range []string{"0s", "500ms", "30s", "5m", "1h", "1h30m", "90m"} {
+		ms, err := parseDurationMs(text)
+		if err != nil {
+			t.Fatalf("%s: %v", text, err)
+		}
+		back, err := parseDurationMs(formatDurationMs(ms))
+		if err != nil || back != ms {
+			t.Errorf("%s: came back as %q", text, formatDurationMs(ms))
+		}
+	}
+	if got := formatDurationMs(5400000); got != "1h30m" {
+		t.Errorf("formatDurationMs(90m) = %q", got)
+	}
+}
+
+func TestTOMLConversionKeepsEveryPoolSetting(t *testing.T) {
+	api := map[string]any{
+		"modules":       []any{"a"},
+		"provides":      map[string]any{"gpu": []any{"A100"}},
+		"accepts":       map[string]any{"team": []any{"ml"}},
+		"idleTimeoutMs": float64(300000),
+		"launchPolicy":  "demand",
+		"maxWorkers":    float64(3),
+		"maxExecutions": float64(10),
+		"maxDurationMs": float64(3600000),
+		"launcher": map[string]any{
+			"type": "ecs", "taskDefinition": "td", "credentialsSecret": "aws",
+			"envSecrets": map[string]any{"KEY": "api-key"}, "concurrency": float64(8),
+		},
+	}
+	toml := apiPoolToTOML(api)
+	if toml["idle_timeout"] != "5m" || toml["max_duration"] != "1h" || toml["max_workers"] != int64(3) {
+		t.Errorf("toml = %v", toml)
+	}
+	launcher := toml["launcher"].(map[string]any)
+	if launcher["task_definition"] != "td" || launcher["credentials_secret"] != "aws" || launcher["concurrency"] != int64(8) {
+		t.Errorf("launcher = %v", launcher)
+	}
+	back, err := tomlPoolToAPI(map[string]any{
+		"modules": []any{"a"}, "provides": map[string]any{"gpu": []any{"A100"}},
+		"accepts": map[string]any{"team": []any{"ml"}}, "idle_timeout": "5m", "launch_policy": "demand",
+		"max_workers": int64(3), "max_executions": int64(10), "max_duration": "1h",
+		"launcher": map[string]any{"type": "ecs", "task_definition": "td", "credentials_secret": "aws",
+			"env_secrets": map[string]any{"KEY": "api-key"}, "concurrency": int64(8)},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !poolsEqual(back, api) {
+		t.Errorf("round trip = %v, want %v", back, api)
+	}
+}
+
+// Launcher settings that aren't strings are shown in the plan as written.
+func TestPoolsImportShowsLauncherFlagsAndLists(t *testing.T) {
+	engine := importEngine(t)
+	got := lines(plainText(mustRunCLI(t, engine, "pools", "import", "--dry-run", "--only", "cpu", writeFile(t, `
+[cpu.launcher]
+type = "process"
+engine_secure = true
+adapter = ["python", "-m", "coflux"]
+`))))
+	want := []string{
+		"",
+		"  + cpu (create)",
+		"    launcher.adapter: [python, -m, coflux]",
+		"    launcher.engineSecure: true",
+		"    launcher.type: process",
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("output:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+}

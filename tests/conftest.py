@@ -1,45 +1,25 @@
-import json
 import subprocess
-import time
 import uuid
 from contextlib import contextmanager
 
 import pytest
 from _pytest.tmpdir import TempPathFactory
 from support import cli
-from support.helpers import (
-    ADAPTER_SCRIPT,
-    get_topic,
-    managed_worker,
-    poll_result,
-    workspace_id,
-)
 from support.engine import ManagedEngine
+from support.helpers import get_topic, managed_worker, poll_result, workspace_id
 
 
 class WorkerContext:
-    def __init__(self, host, workspace, executor, handler, project_id, worker_dir):
+    def __init__(self, host, workspace, executor):
         self.host = host
         self.workspace = workspace
         self.executor = executor
-        self.project_id = project_id
-        self._handler = handler
-        self._worker_dir = worker_dir
 
-    def handle_one(self):
-        """Handle one execution."""
-        ex = self.executor.next_execute()
-        response = self._handler(ex.execution_id, ex.module, ex.target, ex.arguments)
-        if response is not None:
-            ex.conn.send(response)
-
-    def submit(self, module, target, *arguments, idempotency_key=None, catalog=None):
+    def submit(self, module, target, *arguments):
         """Submit a workflow and return the parsed JSON response."""
         return cli.submit(
             f"{module}/{target}",
             *arguments,
-            idempotency_key=idempotency_key,
-            catalog=catalog,
             host=self.host,
             workspace=self.workspace,
         )
@@ -59,29 +39,6 @@ class WorkerContext:
         """Get the run topic snapshot: the latest tree, with groups collapsed."""
         return cli.runs_inspect(run_id, host=self.host, workspace=self.workspace)
 
-    def inspect_execution(self, run_id, execution_id):
-        """Get the execution topic snapshot: what pinning the execution opens."""
-        return get_topic(
-            self.host,
-            "workspaces",
-            workspace_id(self.host, self.workspace),
-            "runs",
-            run_id,
-            "executions",
-            execution_id,
-        )
-
-    def inspect_steps(self, run_id):
-        """Get the steps topic snapshot: every step's structure, nothing collapsed."""
-        return get_topic(
-            self.host,
-            "workspaces",
-            workspace_id(self.host, self.workspace),
-            "runs",
-            run_id,
-            "steps",
-        )
-
     def inspect_group(self, run_id, execution_id, group_id):
         """Get the group topic snapshot: every member of the group."""
         return get_topic(
@@ -100,36 +57,9 @@ class WorkerContext:
         """Get the queue topic snapshot for the workspace."""
         return cli.queue(host=self.host, workspace=self.workspace)
 
-    def rerun(self, step_id, catalog=None):
+    def rerun(self, step_id):
         """Re-run a step and return the parsed JSON response."""
-        return cli.runs_rerun(
-            step_id, catalog=catalog, host=self.host, workspace=self.workspace
-        )
-
-    def cancel(self, execution_id):
-        """Cancel an execution."""
-        cli.runs_cancel(execution_id, host=self.host, workspace=self.workspace)
-
-    def pause(self):
-        """Pause the workspace."""
-        cli.workspaces_pause(host=self.host, workspace=self.workspace)
-
-    def resume(self):
-        """Resume the workspace."""
-        cli.workspaces_resume(host=self.host, workspace=self.workspace)
-
-    def discover_modules(self, *modules):
-        """Discover targets from local code."""
-        manifest_path = self._worker_dir / "manifest.json"
-        socket_path = self._worker_dir / "executor.sock"
-        adapter = f"python3,{ADAPTER_SCRIPT},--manifest,{manifest_path},--socket,{socket_path}"
-        return cli.manifests_discover(
-            *modules, adapter=adapter, host=self.host, workspace=self.workspace
-        )
-
-    def archive_module(self, module):
-        """Archive a module."""
-        cli.manifests_archive(module, host=self.host, workspace=self.workspace)
+        return cli.runs_rerun(step_id, host=self.host, workspace=self.workspace)
 
     def inspect_manifests(self):
         """Get the current manifests for the workspace."""
@@ -157,76 +87,19 @@ class WorkerContext:
         """The versions at a catalog path, newest first."""
         return cli.catalog_inspect(path, host=self.host, workspace=self.workspace)
 
-    def catalog_publish(self, path, value=None, asset_id=None):
-        """Publish a JSON value, or an existing asset, at a path via the CLI."""
+    def catalog_publish(self, path, asset_id):
+        """Publish an existing asset at a path via the CLI."""
         return cli.catalog_publish(
-            path,
-            value=value,
-            asset_id=asset_id,
-            host=self.host,
-            workspace=self.workspace,
+            path, asset_id, host=self.host, workspace=self.workspace
         )
-
-    def catalog_get(self, ref):
-        """The version at ``path`` or ``path@n``, with its value, via the CLI."""
-        return cli.catalog_get(ref, host=self.host, workspace=self.workspace)
 
     def catalog_download(self, ref, dest_dir):
         """Download the assets held at ``path`` or ``path@n`` via the CLI."""
         cli.catalog_download(ref, dest_dir, host=self.host, workspace=self.workspace)
 
-    def logs(
-        self,
-        run_id,
-        step_attempt=None,
-        from_ts=None,
-        json_output=True,
-        min_entries=None,
-        timeout=5,
-    ):
-        """Fetch logs, polling until min_entries are available."""
-        kwargs = {
-            "step_attempt": step_attempt,
-            "from_ts": from_ts,
-            "host": self.host,
-            "workspace": self.workspace,
-            "json_output": json_output,
-        }
-        if not min_entries:
-            return cli.logs_get(run_id, **kwargs)
-        deadline = time.time() + timeout
-        while True:
-            data = cli.logs_get(run_id, **kwargs)
-            if json_output and len(data.get("logs", [])) >= min_entries:
-                return data
-            if not json_output and data.strip():
-                return data
-            if time.time() >= deadline:
-                return data
-            time.sleep(0.05)
-
-    def run(self, module, target, *arguments):
-        """Submit, handle one execution, and return the run result.
-
-        Returns a dict with either {"value": <data>} or
-        {"error": {"type": ..., "message": ...}}.
-        """
-        resp = self.submit(module, target, *arguments)
-        self.handle_one()
-        run_result = self.result(resp["runId"])
-        if run_result["type"] == "value":
-            value = run_result["value"]
-            if value["type"] == "raw":
-                return {"value": value["data"]}
-            elif value["type"] == "blob":
-                blob_file = str(self._worker_dir / f"blob-{value['key'][:16]}")
-                self.get_blob(value["key"], blob_file)
-                with open(blob_file) as f:
-                    return {"value": json.load(f)}
-        elif run_result["type"] == "error":
-            err = run_result["error"]
-            return {"error": {k: v for k, v in err.items() if k in ("type", "message")}}
-        return run_result
+    def logs(self, run_id):
+        """Fetch a run's logs."""
+        return cli.logs_get(run_id, host=self.host, workspace=self.workspace)
 
 
 def pytest_configure(config):
@@ -299,17 +172,16 @@ def pool_launcher(engine):
 def isolated_engine(tmp_path):
     """A dedicated engine + project for tests that need their own engine instance.
 
-    Yields ``(engine, host, project_id)``.  The default workspace is created
+    Yields ``(engine, host)``.  The default workspace is created
     automatically.  Tests may call ``engine.stop()`` / ``engine.start()`` to
     simulate restarts — the fixture cleans up on exit.
     """
-    pid = f"test-{uuid.uuid4().hex[:12]}"
     srv = ManagedEngine(str(tmp_path / "data"))
     srv.start()
-    host = f"{pid}.localhost:{srv.port}"
+    host = f"test-{uuid.uuid4().hex[:12]}.localhost:{srv.port}"
     cli.workspaces_create("default", host=host)
     try:
-        yield srv, host, pid
+        yield srv, host
     finally:
         srv.stop()
 
@@ -319,18 +191,8 @@ def worker(engine, project_id, tmp_path):
     _worker_count = 0
 
     @contextmanager
-    def _worker(
-        targets,
-        handler=None,
-        modules=None,
-        concurrency=1,
-        provides=None,
-        accepts=None,
-        workspace="default",
-    ):
+    def _worker(targets, concurrency=1, provides=None, workspace="default"):
         nonlocal _worker_count
-        if handler is None:
-            handler = lambda eid, module, target, args: None
         _worker_count += 1
 
         host = f"{project_id}.localhost:{engine.port}"
@@ -342,13 +204,20 @@ def worker(engine, project_id, tmp_path):
             worker_dir,
             workspace=workspace,
             concurrency=concurrency,
-            modules=modules,
             provides=provides,
-            accepts=accepts,
         ) as executor:
-            ctx = WorkerContext(
-                host, workspace, executor, handler, project_id, worker_dir
-            )
-            yield ctx
+            yield WorkerContext(host, workspace, executor)
 
     return _worker
+
+
+def pytest_collection_modifyitems(items):
+    """Record the first paragraph of each test's docstring as a ``doc``
+    property, which ``--junitxml`` writes out, so that the test report can
+    say what a test checks rather than repeat its name.
+    """
+    for item in items:
+        doc = getattr(getattr(item, "obj", None), "__doc__", None)
+        if doc:
+            summary = " ".join(doc.strip().split("\n\n")[0].split())
+            item.user_properties.append(("doc", summary))

@@ -41,7 +41,7 @@ type ExecutionHandler interface {
 	// Concurrency limits how many of the group's children run at once (0 = no limit).
 	RegisterGroup(ctx context.Context, executionID string, groupID int, name *string, concurrency int) error
 	// RecordLog records a log message (level: 0=debug, 1=stdout, 2=info, 3=stderr, 4=warning, 5=error)
-	// Template is the message template, values contains serialized values (each is ["raw", data, refs] or ["blob", key, size, refs])
+	// Template is the message template; values are the adapter's, as it sent them
 	RecordLog(ctx context.Context, executionID string, level int, template *string, values map[string]*adapter.Value) error
 	// DefineMetric defines a metric for an execution (metadata only)
 	DefineMetric(ctx context.Context, executionID string, key string, definition map[string]any) error
@@ -951,8 +951,8 @@ func (p *Pool) Abort(executionID string) error {
 }
 
 // PushToExecutor forwards an engine-originated notification to the adapter
-// process handling the given execution. Used for stream_items / stream_closed
-// pushes and, later, stream_produce_until flow-control signals. Silently
+// process handling the given execution: stream_items, stream_closed and
+// stream_demand, and the pool's own stream_force_close. Silently
 // no-ops if the execution isn't active — a late push after the adapter exited
 // isn't an error condition.
 func (p *Pool) PushToExecutor(executionID, method string, params any) error {

@@ -1,0 +1,942 @@
+// Pools: how they're configured, which launch for an execution's module, and
+// what becomes of the workers they launch.
+
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { Harness, setup } from "./harness.ts";
+import { calls, connectLaunched, fleet, poolWorkers, sentTo } from "./scenarios.ts";
+
+const PROCESS = { type: "process", directory: "/tmp" };
+
+// An engine with a workspace, the launcher types given and a secret to keep
+// secrets with, and requests about its pools, each giving status and body.
+function pools(launcherTypes = ["process"]) {
+  const { harness, workspace } = setup({ launcherTypes, secret: "engine-secret" });
+  const request = (name: string, body: Record<string, unknown> = {}, headers: Record<string, string> = {}) =>
+    harness.request(name, { workspaceId: workspace, ...body }, headers);
+  const create = (poolName: string, pool: Record<string, unknown>) =>
+    request("create_pool", { poolName, pool });
+  const update = (poolName: string, pool: unknown) => request("update_pool", { poolName, pool });
+  const read = (poolName: string) => harness.get(`workspaces/${workspace}/pools/${poolName}`).pool;
+  return { harness, workspace, request, create, update, read };
+}
+
+// A launched worker that has connected, and not yet said what it can run.
+function connectSilently(harness: Harness, conn: string, workspace: string, launch: any): void {
+  const token = Buffer.from(launch.env.COFLUX_SESSION).toString("base64url");
+  const upgrade = harness.engine.upgrade({
+    method: "GET",
+    path: "/worker",
+    query: { workspaceId: workspace },
+    headers: { "sec-websocket-protocol": `session.${token}, v1` },
+    body: "",
+  });
+  assert.ok(upgrade.ok);
+  harness.sockets.set(conn, upgrade.attachment);
+  harness.engine.opened(conn, upgrade.attachment);
+}
+
+// Lands each launch, and connects its worker as `w0`, `w1`, ... in turn.
+function landAll(harness: Harness, workspace: string, launches: any[], o: { concurrency?: number } = {}) {
+  launches.forEach((launch, i) => {
+    harness.engine.launched(launch.worker, { ok: true, data: { n: i } });
+    connectLaunched(harness, `w${i}`, workspace, launch, o);
+  });
+}
+
+// The arguments a pool with these modules launches its worker with, for work
+// in a module, or null if it doesn't launch for it.
+function launchFor(modules: string[], module: string): string[] | null {
+  const harness = new Harness(false, { launcherTypes: ["process"] });
+  const { id: workspaceId } = harness.post("create_workspace", { name: "default" });
+  const created = harness.post("create_pool", {
+    workspaceId,
+    poolName: "p",
+    pool: { modules, launcher: { type: "process", directory: "/tmp" } },
+  });
+  assert.equal(created, null);
+  harness.post("submit_workflow", { workspaceId, module, target: "t", arguments: [] });
+  const launches = harness.launcherCalls.filter((c) => c.type === "launch");
+  return launches.length > 0 ? (launches[0] as any).args : null;
+}
+
+test("a pool's module covers itself and its submodules, by whole components", () => {
+  assert.deepEqual(launchFor(["myapp"], "myapp"), ["myapp"]);
+  assert.deepEqual(launchFor(["myapp"], "myapp.workflows"), ["myapp"]);
+  assert.deepEqual(launchFor(["myapp"], "myapp.jobs.nightly"), ["myapp"]);
+  assert.equal(launchFor(["myapp"], "myapp2"), null);
+  assert.equal(launchFor(["myapp.work"], "myapp.workflows"), null);
+  assert.equal(launchFor(["myapp.workflows"], "myapp"), null);
+});
+
+test("any of a pool's modules will do, and its workers are started with all of them", () => {
+  assert.deepEqual(launchFor(["other", "myapp.tasks"], "myapp.tasks.io"), ["other", "myapp.tasks"]);
+  assert.equal(launchFor(["other", "myapp.tasks"], "myapp.workflows"), null);
+});
+
+test("a pool with no modules hosts everything, and tells its workers so", () => {
+  assert.deepEqual(launchFor([], "anything.at.all"), ["--all-modules"]);
+});
+
+test("a pool launches for waiting work, which its worker takes once the launch has landed, across losing memory", () => {
+  const { harness, workspace } = fleet();
+  const { executionId } = harness.submit(workspace);
+  const [launch] = calls(harness, "launch");
+  assert.deepEqual(launch.args, ["test"]);
+  assert.equal(launch.env.COFLUX_WORKSPACE, "default");
+  assert.equal(launch.launcher.directory, "/tmp");
+  harness.restart();
+  harness.submit(workspace);
+  assert.equal(calls(harness, "launch").length, 0, "one at a time, even after losing memory");
+  connectLaunched(harness, "w", workspace, launch);
+  assert.deepEqual(harness.executes("w"), [], "not before its launch has landed");
+  harness.restart();
+  assert.equal(harness.engine.launched(launch.worker, { ok: true, data: { pid: 1 } }), true);
+  assert.deepEqual(harness.executes("w"), [executionId]);
+  const [worker] = poolWorkers(harness, workspace);
+  assert.ok(worker.startedAt);
+  assert.equal(worker.connected, true);
+  assert.equal(worker.executions, 1);
+});
+
+test("a pool's engine host is what its workers connect to, and is accepted by its old name", () => {
+  const { harness, workspace } = fleet({
+    launcher: { type: "process", directory: "/tmp", serverHost: "old:7777", serverSecure: true },
+  });
+  const { launcher } = harness.get(`workspaces/${workspace}/pools/p`).pool;
+  assert.equal(launcher.engineHost, "old:7777");
+  assert.equal(launcher.engineSecure, true);
+  assert.ok(!("serverHost" in launcher) && !("serverSecure" in launcher));
+  harness.submit(workspace);
+  const [launch] = calls(harness, "launch");
+  assert.equal(launch.env.COFLUX_HOST, "old:7777");
+  assert.equal(launch.env.COFLUX_SECURE, "true");
+
+  // In a patch, the new name wins over the old, and the old one can unset.
+  const update = (launcherPatch: unknown) =>
+    harness.post("update_pool", {
+      workspaceId: workspace,
+      poolName: "p",
+      pool: { launcher: launcherPatch },
+    });
+  update({ engineHost: "new:7777", serverHost: "ignored:7777" });
+  update({ serverSecure: null });
+  const patched = harness.get(`workspaces/${workspace}/pools/p`).pool.launcher;
+  assert.equal(patched.engineHost, "new:7777");
+  assert.ok(!("engineSecure" in patched) && !("serverHost" in patched));
+});
+
+test("a pool stored with the old engine host names reads with the new ones", () => {
+  const { harness, workspace } = fleet();
+  harness.sql.run(
+    "UPDATE pool_versions SET definition = ?",
+    JSON.stringify({
+      modules: ["test"],
+      launcher: { type: "process", directory: "/tmp", serverHost: "stored:7777", serverSecure: false },
+    }),
+  );
+  harness.restart();
+  const expected = {
+    type: "process",
+    directory: "/tmp",
+    engineHost: "stored:7777",
+    engineSecure: false,
+  };
+  assert.deepEqual(harness.get(`workspaces/${workspace}/pools/p`).pool.launcher, expected);
+  assert.deepEqual(harness.post("get_pools", { workspaceId: workspace }).p.launcher, expected);
+  harness.submit(workspace);
+  const [launch] = calls(harness, "launch");
+  assert.equal(launch.env.COFLUX_HOST, "stored:7777");
+  assert.equal(launch.env.COFLUX_SECURE, "false");
+});
+
+test("an idle worker is asked to leave, then stopped through its launcher, with memory lost before every wake", () => {
+  const { harness, workspace } = fleet();
+  const { executionId } = harness.submit(workspace);
+  const [launch] = calls(harness, "launch");
+  harness.engine.launched(launch.worker, { ok: true, data: { pid: 1 } });
+  connectLaunched(harness, "w", workspace, launch);
+  // Its idle timeout runs from when it finished, not from when it was ready.
+  harness.now += 10_000;
+  harness.finish("w", executionId);
+  harness.restart();
+  harness.advance(4_999, { hibernating: true });
+  assert.equal(sentTo(harness, "w", "stop").length, 0, "not idle for long enough");
+  harness.advance(1, { hibernating: true });
+  assert.equal(sentTo(harness, "w", "stop").length, 1, "asked over its connection");
+  assert.equal(poolWorkers(harness, workspace)[0].state, "draining");
+  const askedAt = harness.now;
+  harness.advance(29_999, { hibernating: true });
+  assert.equal(calls(harness, "stop").length, 0, "given its grace");
+  harness.advance(1, { hibernating: true });
+  const [stop] = calls(harness, "stop");
+  assert.deepEqual(stop.data, { pid: 1 });
+  harness.engine.stopped(launch.worker, { ok: true });
+  const stopping = poolWorkers(harness, workspace)[0];
+  assert.equal(stopping.stoppingAt, askedAt, "stopping since it was first asked");
+  assert.equal(stopping.deactivatedAt, null);
+  assert.equal(stopping.stopError, null);
+  harness.advance(60_000, { hibernating: true });
+  assert.equal(calls(harness, "stop").length, 0, "a stop that's been accepted isn't asked again");
+  assert.equal(poolWorkers(harness, workspace)[0].stoppedAt, null, "asked isn't stopped");
+  calls(harness, "poll");
+  harness.restart();
+  harness.disconnect("w");
+  // Losing memory lost when it was last polled, so it's polled straight away.
+  assert.equal(calls(harness, "poll").length, 1);
+  harness.engine.polled(launch.worker, { status: "running" });
+  harness.advance(5_000, { hibernating: true });
+  assert.equal(calls(harness, "poll").length, 1, "a disconnected worker is polled every 5s");
+  harness.engine.polled(launch.worker, { status: "exited", error: null, logs: null });
+  const [worker] = poolWorkers(harness, workspace);
+  assert.ok(worker.deactivatedAt);
+  assert.equal(worker.stoppedAt, worker.deactivatedAt);
+  assert.equal(worker.error, null);
+  assert.equal(worker.stopError, null);
+  assert.equal(sentTo(harness, "w", "stop").length, 1, "asked once");
+  assert.equal(harness.wakeAt, null, "nothing left to watch");
+});
+
+test("a removed pool's topic goes on, with the pool null and its workers followed", () => {
+  const { harness, workspace } = fleet();
+  const path = `workspaces/${workspace}/pools/p`;
+  assert.deepEqual(harness.get(`workspaces/${workspace}/pools/never`), { pool: null, workers: {} });
+  const pool = harness.subscribe("t", 1, path);
+  harness.submit(workspace);
+  const [launch] = calls(harness, "launch");
+  harness.engine.launched(launch.worker, { ok: true, data: { pid: 1 } });
+  connectLaunched(harness, "w", workspace, launch);
+  harness.post("update_pool", { workspaceId: workspace, poolName: "p", pool: null });
+  assert.equal(pool().pool, null);
+  harness.disconnect("w");
+  const [worker] = Object.values(pool().workers) as any[];
+  assert.equal(worker.connected, false);
+  assert.deepEqual(pool(), harness.get(path));
+});
+
+test("a launch whose result never comes is given up on, and its work launched for again", () => {
+  const { harness, workspace } = fleet();
+  harness.submit(workspace);
+  calls(harness, "launch");
+  harness.advance(599_999, { hibernating: true });
+  assert.equal(calls(harness, "launch").length, 0);
+  harness.advance(1, { hibernating: true });
+  const [replacement, worker] = poolWorkers(harness, workspace);
+  assert.equal(worker.error, "launch_incomplete");
+  assert.equal(replacement.deactivatedAt, null);
+  assert.equal(calls(harness, "launch").length, 1, "launched again");
+});
+
+test("a demand pool launches for each waiting execution up to its maximum, and failures together back it off once", () => {
+  const { harness, workspace } = fleet({ launchPolicy: "demand", maxWorkers: 2 });
+  for (let i = 0; i < 3; i++) harness.submit(workspace);
+  const launches = calls(harness, "launch");
+  assert.equal(launches.length, 2);
+  for (const launch of launches) {
+    harness.engine.launched(launch.worker, { ok: false, error: "launch_server_error", detail: "Try again" });
+  }
+  assert.equal(calls(harness, "launch").length, 0, "backing off");
+  harness.advance(4_999, { hibernating: true });
+  assert.equal(calls(harness, "launch").length, 0);
+  harness.advance(1, { hibernating: true });
+  assert.equal(calls(harness, "launch").length, 2, "one backoff of 5s, where two would be 10s");
+  const failed = poolWorkers(harness, workspace).filter((w) => w.startError === "launch_server_error");
+  assert.deepEqual(failed.map((w) => w.logs), ["Try again", "Try again"]);
+});
+
+test("a throttled pool is held back briefly, rather than backing off", () => {
+  const { harness, workspace } = fleet();
+  harness.submit(workspace);
+  for (let i = 0; i < 2; i++) {
+    const [launch] = calls(harness, "launch");
+    harness.engine.launched(launch.worker, { ok: false, error: "launch_throttled" });
+    harness.advance(4_999, { hibernating: true });
+    assert.equal(calls(harness, "launch").length, 0, "held");
+    harness.advance(1, { hibernating: true });
+    harness.launcherCalls = harness.launcherCalls.filter((c) => c.type === "launch");
+  }
+  assert.equal(calls(harness, "launch").length, 1, "the second hold is as short as the first");
+});
+
+test("a worker takes no more than its pool allows, though memory is lost in between, then leaves", () => {
+  const { harness, workspace } = fleet({ maxExecutions: 2, idleTimeoutMs: 60_000 });
+  const first = harness.submit(workspace).executionId as string;
+  const [launch] = calls(harness, "launch");
+  harness.engine.launched(launch.worker, { ok: true, data: {} });
+  connectLaunched(harness, "w", workspace, launch);
+  harness.finish("w", first);
+  harness.restart();
+  const second = harness.submit(workspace).executionId as string;
+  assert.deepEqual(harness.executes("w"), [first, second]);
+  harness.restart();
+  harness.submit(workspace);
+  assert.deepEqual(harness.executes("w"), [first, second], "spent");
+  harness.finish("w", second);
+  assert.equal(sentTo(harness, "w", "stop").length, 1, "let go once done, whatever its idle timeout");
+});
+
+test("each change to a worker's state is kept, with why it was made", () => {
+  const { harness, workspace } = fleet({ maxExecutions: 1, idleTimeoutMs: 60_000 });
+  const first = harness.submit(workspace).executionId as string;
+  const [launch] = calls(harness, "launch");
+  harness.engine.launched(launch.worker, { ok: true, data: {} });
+  connectLaunched(harness, "w", workspace, launch);
+  const { externalId } = harness.sql.get<{ externalId: string }>(
+    "SELECT external_id AS externalId FROM workers",
+  )!;
+  const change = (name: string) =>
+    harness.post(name, { workspaceId: workspace, workerId: externalId });
+  change("stop_worker");
+  change("stop_worker");
+  change("resume_worker");
+  harness.restart();
+  assert.equal(poolWorkers(harness, workspace)[0].state, "active");
+  harness.finish("w", first);
+  assert.equal(poolWorkers(harness, workspace)[0].state, "draining");
+  assert.deepEqual(
+    harness.sql
+      .all<{ version: number; state: number; reason: string }>(
+        "SELECT version, state, reason FROM worker_states",
+      )
+      .map((row) => [row.version, row.state, row.reason]),
+    [
+      [1, 2, "requested"],
+      [2, 0, "requested"],
+      [3, 2, "spent"],
+    ],
+  );
+});
+
+test("work sent to a worker that will be ended is capped to finish before then", () => {
+  const { harness, workspace } = fleet();
+  const { executionId } = harness.submit(workspace);
+  const [launch] = calls(harness, "launch");
+  harness.engine.launched(launch.worker, {
+    ok: true,
+    data: {},
+    launchedAt: harness.now,
+    expiresAt: harness.now + 60_000,
+  });
+  harness.restart();
+  connectLaunched(harness, "w", workspace, launch);
+  const [execute] = sentTo(harness, "w", "execute");
+  assert.equal(execute!.frame[1].params[0], executionId);
+  assert.equal(execute!.frame[1].params[6], 50_000, "what's left of it, less a margin");
+});
+
+test("a worker that connects and never says what it can run is broken, and counts against its pool", () => {
+  const { harness, workspace } = fleet();
+  harness.submit(workspace);
+  const [launch] = calls(harness, "launch");
+  harness.engine.launched(launch.worker, { ok: true, data: {} });
+  const token = Buffer.from(launch.env.COFLUX_SESSION).toString("base64url");
+  const upgrade = harness.engine.upgrade({
+    method: "GET",
+    path: "/worker",
+    query: { workspaceId: workspace },
+    headers: { "sec-websocket-protocol": `session.${token}, v1` },
+    body: "",
+  });
+  assert.ok(upgrade.ok);
+  harness.sockets.set("w", upgrade.attachment);
+  harness.engine.opened("w", upgrade.attachment);
+  harness.advance(600_000, { hibernating: true });
+  assert.equal(poolWorkers(harness, workspace)[0].deactivatedAt, null);
+  harness.advance(1, { hibernating: true });
+  assert.equal(poolWorkers(harness, workspace)[0].error, "no_targets");
+  assert.ok(harness.closes.some((c) => c.conn === "w" && c.reason === "session_invalid"));
+  assert.equal(calls(harness, "launch").length, 0, "backing off");
+  harness.advance(5_000, { hibernating: true });
+  assert.equal(calls(harness, "launch").length, 1);
+});
+
+test("a deleted pool's worker is still polled and stopped through the launcher it was launched with", () => {
+  const { harness, workspace } = fleet();
+  harness.submit(workspace);
+  const [launch] = calls(harness, "launch");
+  harness.engine.launched(launch.worker, { ok: true, data: { pid: 1 } });
+  calls(harness, "poll");
+  harness.post("update_pool", { workspaceId: workspace, poolName: "p", pool: null });
+  harness.restart();
+  harness.advance(0);
+  const polls = calls(harness, "poll");
+  assert.equal(polls.length, 1);
+  assert.equal(polls[0].launcher.directory, "/tmp");
+  harness.advance(600_000, { hibernating: true });
+  const worker = harness.sql.get<{ error: string | null }>("SELECT error FROM workers")!;
+  assert.equal(worker.error, null);
+  const stops = calls(harness, "stop");
+  assert.ok(stops.length > 0, "a worker that never connected is stopped");
+  assert.equal(stops[0].launcher.directory, "/tmp");
+});
+
+// Configuration
+
+test("a pool can't be made twice, and one that isn't there can't be changed, enabled or disabled", () => {
+  const { harness, workspace, create, request } = pools();
+  assert.equal(create("p", { modules: ["test"], launcher: PROCESS }).status, 204);
+  assert.deepEqual(create("p", { modules: ["test"], launcher: { ...PROCESS, directory: "/elsewhere" } }), {
+    status: 409,
+    body: { error: "already_exists" },
+  });
+  assert.equal(harness.get(`workspaces/${workspace}/pools/p`).pool.launcher.directory, "/tmp", "left as it was");
+  const notFound = { status: 404, body: { error: "not_found" } };
+  assert.deepEqual(request("update_pool", { poolName: "nope", pool: { launcher: { concurrency: 2 } } }), notFound);
+  assert.deepEqual(request("enable_pool", { poolName: "nope" }), notFound);
+  assert.deepEqual(request("disable_pool", { poolName: "nope" }), notFound);
+  assert.deepEqual(Object.keys(harness.get(`workspaces/${workspace}/pools`)), ["p"], "nothing left behind");
+  harness.submit(workspace);
+  assert.equal(calls(harness, "launch").length, 1, "and the pool that is there still launches");
+});
+
+test("a disabled pool launches nothing, and launches for what's waiting once it's enabled again", () => {
+  const { harness, workspace } = fleet();
+  const state = () => harness.get(`workspaces/${workspace}/pools/p`).pool.state;
+  assert.equal(state(), "active");
+  assert.equal(harness.request("disable_pool", { workspaceId: workspace, poolName: "p" }).status, 204);
+  assert.equal(state(), "disabled");
+  harness.submit(workspace);
+  assert.equal(calls(harness, "launch").length, 0);
+  assert.equal(harness.request("enable_pool", { workspaceId: workspace, poolName: "p" }).status, 204);
+  assert.equal(state(), "active");
+  assert.equal(calls(harness, "launch").length, 1);
+});
+
+test("a pool that can't be is refused, saying which field is wrong, and isn't made", () => {
+  const { harness, workspace, create } = pools(["process", "ecs", "lambda"]);
+  const ecs = { type: "ecs", cluster: "c", taskDefinition: "t", region: "eu-west-1" };
+  const cases: [Record<string, unknown>, Record<string, string>][] = [
+    // A name already covers its submodules, so there's no pattern syntax.
+    [{ modules: ["myapp.*"], launcher: PROCESS }, { "pool.modules": "invalid" }],
+    [{ launchPolicy: "eager", launcher: PROCESS }, { "pool.launchPolicy": "invalid" }],
+    [{ maxWorkers: 0, launcher: PROCESS }, { "pool.maxWorkers": "invalid" }],
+    [{ idleTimeoutMs: -1, launcher: PROCESS }, { "pool.idleTimeoutMs": "invalid" }],
+    [{ launcher: { ...PROCESS, env: { COFLUX_HOST: "x" } } }, { "pool.launcher.env": "reserved" }],
+    [{ launcher: { ...PROCESS, concurrency: 0 } }, { "pool.launcher.concurrency": "out_of_range" }],
+    [{ launcher: { type: "docker", image: "i" } }, { "pool.launcher": "invalid" }],
+    [{ launcher: { type: "process" } }, { "pool.launcher.directory": "required" }],
+    [
+      { launcher: { ...ecs, launchType: "EC2", capacityProvider: "FARGATE_SPOT" } },
+      { "pool.launcher.capacityProvider": "exclusive", "pool.launcher.launchType": "exclusive" },
+    ],
+    [{ launcher: { ...ecs, launchType: "SPOT" } }, { "pool.launcher.launchType": "unknown_value" }],
+    [{ launcher: { ...ecs, region: "EU WEST" } }, { "pool.launcher.region": "malformed" }],
+    [{ launcher: { ...ecs, roleExternalId: "ext-id" } }, { "pool.launcher.roleArn": "required" }],
+    [
+      { launcher: { type: "lambda", function: "f", region: "eu-west-1", endpoint: "ftp://x" } },
+      { "pool.launcher.endpoint": "malformed" },
+    ],
+  ];
+  for (const [pool, details] of cases) {
+    assert.deepEqual(create("p", pool), { status: 400, body: { error: "bad_request", details } }, JSON.stringify(pool));
+  }
+  assert.deepEqual(harness.get(`workspaces/${workspace}/pools`), {});
+});
+
+test("a pool's lifecycle settings are its own rather than its launcher's, and a null in a patch unsets one", () => {
+  const { create, update, read } = pools();
+  const settings = {
+    idleTimeoutMs: 300_000,
+    launchPolicy: "demand",
+    maxWorkers: 3,
+    maxExecutions: 1,
+    maxDurationMs: 900_000,
+  };
+  assert.equal(create("p", { modules: ["test"], launcher: PROCESS, ...settings }).status, 204);
+  assert.deepEqual(read("p"), {
+    modules: ["test"],
+    provides: {},
+    accepts: {},
+    launcher: PROCESS,
+    state: "active",
+    ...settings,
+  });
+  // Zero is a value: workers let go as soon as they're idle.
+  assert.equal(update("p", { idleTimeoutMs: 0 }).status, 204);
+  assert.equal(read("p").idleTimeoutMs, 0);
+  assert.equal(update("p", { idleTimeoutMs: null, launchPolicy: null, maxDurationMs: null }).status, 204);
+  const pool = read("p");
+  assert.ok(!("idleTimeoutMs" in pool) && !("launchPolicy" in pool) && !("maxDurationMs" in pool));
+  assert.equal(pool.maxWorkers, 3, "what the patch didn't name is kept");
+  assert.deepEqual(pool.launcher, PROCESS);
+});
+
+test("a patch to a launcher keeps what it doesn't name, merges environments by key, and can't change its type", () => {
+  const { create, update, read } = pools(["process", "docker"]);
+  create("p", { modules: ["test"], launcher: { ...PROCESS, concurrency: 2, env: { A: "1", B: "2" } } });
+  assert.equal(update("p", { launcher: { concurrency: 8, env: { EXTRA: "val", A: null } } }).status, 204);
+  assert.deepEqual(read("p").launcher, { ...PROCESS, concurrency: 8, env: { B: "2", EXTRA: "val" } });
+  update("p", { launcher: { env: { B: null, EXTRA: null } } });
+  assert.deepEqual(read("p").launcher, { ...PROCESS, concurrency: 8 }, "an emptied map is gone");
+  assert.deepEqual(update("p", { launcher: { type: "docker", image: "worker:1" } }), {
+    status: 409,
+    body: { error: "type_change" },
+  });
+  assert.deepEqual(update("p", { launcher: { type: "kubernetes" } }), {
+    status: 400,
+    body: { error: "bad_request", details: { "pool.launcher": "invalid" } },
+  });
+  assert.deepEqual(update("p", { launcher: { concurrency: 0 } }), {
+    status: 400,
+    body: { error: "bad_request", details: { "pool.launcher.concurrency": "invalid" } },
+  });
+  assert.deepEqual(read("p").launcher, { ...PROCESS, concurrency: 8 });
+});
+
+test("an ECS pool takes a lone subnet or security group where it takes a list, and keeps assignPublicIp only when it's set", () => {
+  const { create, update, read } = pools(["ecs"]);
+  const ecs = { type: "ecs", cluster: "c", taskDefinition: "t", region: "us-east-1" };
+  create("p", { launcher: { ...ecs, subnets: "subnet-9", securityGroups: "sg-1", assignPublicIp: true } });
+  assert.deepEqual(read("p").launcher, { ...ecs, subnets: ["subnet-9"], securityGroups: ["sg-1"], assignPublicIp: true });
+  update("p", { launcher: { subnets: "subnet-10" } });
+  assert.deepEqual(read("p").launcher.subnets, ["subnet-10"]);
+  create("q", { launcher: { ...ecs, assignPublicIp: false } });
+  assert.deepEqual(read("q").launcher, ecs);
+});
+
+test("a pool naming a secret its workspace doesn't have is refused when it's saved, by what the save would leave", () => {
+  const { harness, create, update } = pools(["kubernetes"]);
+  const k8s = (tokenSecret: string) => ({
+    modules: ["test"],
+    launcher: { type: "kubernetes", image: "worker:1", apiServer: "https://k8s.example.com", tokenSecret },
+  });
+  const missing = (...secrets: string[]) => ({ status: 400, body: { error: "secrets_not_found", details: { secrets } } });
+  assert.deepEqual(create("p", k8s("nope")), missing("nope"));
+  harness.post("set_secret", { name: "k8s-token", workspaces: ["default"], value: "bearer" });
+  assert.equal(create("p", k8s("k8s-token")).status, 204);
+  assert.deepEqual(update("p", { launcher: { envSecrets: { X: "missing" } } }), missing("missing"));
+  harness.post("delete_secret", { name: "k8s-token", workspaces: ["default"] });
+  // The patch names no secret, but would leave the pool naming one that's gone.
+  assert.deepEqual(update("p", { launcher: { namespace: "other" } }), missing("k8s-token"));
+  assert.equal(update("p", { launcher: { namespace: "other", tokenSecret: null } }).status, 204);
+});
+
+test("a secret serves the workspaces its scope names, whatever they inherit from, when a pool is saved", () => {
+  const harness = new Harness(false, { launcherTypes: ["kubernetes"], secret: "engine-secret" });
+  const { id: production } = harness.post("create_workspace", { name: "production" });
+  const { id: joe } = harness.post("create_workspace", { name: "development/joe", baseId: production });
+  harness.post("set_secret", { name: "k8s-token", workspaces: ["development/*"], value: "bearer" });
+  const launcher = { type: "kubernetes", image: "worker:1", tokenSecret: "k8s-token" };
+  const create = (workspaceId: string) =>
+    harness.request("create_pool", { workspaceId, poolName: "p", pool: { launcher } });
+  assert.equal(create(joe).status, 204);
+  assert.deepEqual(create(production).body, { error: "secrets_not_found", details: { secrets: ["k8s-token"] } });
+});
+
+test("a workspace's pools are replaced together, keeping whether each is disabled, unless they've changed since they were read", () => {
+  const { harness, workspace, create, request, read } = pools();
+  create("a", { modules: ["a"], launcher: PROCESS });
+  create("b", { modules: ["b"], launcher: PROCESS });
+  request("disable_pool", { poolName: "a" });
+  const exported = () => {
+    const reply = harness.http({
+      method: "POST",
+      path: "/api/get_pools",
+      query: {},
+      headers: {},
+      body: JSON.stringify({ workspaceId: workspace }),
+    });
+    return { pools: JSON.parse(reply.body!), etag: reply.headers!["etag"]! };
+  };
+  const before = exported();
+  assert.deepEqual(before.pools, {
+    a: { modules: ["a"], launcher: PROCESS },
+    b: { modules: ["b"], launcher: PROCESS },
+  });
+  const replacement = {
+    a: { modules: ["a"], launcher: PROCESS, idleTimeoutMs: 300_000 },
+    c: { modules: ["c"], launcher: PROCESS, provides: { gpu: ["a100"] } },
+  };
+  assert.equal(request("update_pools", { pools: replacement }, { "if-match": before.etag }).status, 204);
+  assert.deepEqual(exported().pools, replacement);
+  assert.equal(read("a").state, "disabled", "a pool that's kept keeps its state");
+  assert.equal(read("b"), null, "and one that's left out is deleted");
+  // The etag read before is stale now.
+  assert.deepEqual(request("update_pools", { pools: {} }, { "if-match": before.etag }), {
+    status: 412,
+    body: { error: "conflict", details: { message: "Pool configuration has changed" } },
+  });
+  assert.deepEqual(
+    request("update_pools", { pools: { d: { launcher: { type: "kubernetes", image: "i", tokenSecret: "s" } } } }),
+    { status: 400, body: { error: "bad_request", details: { "pools.d.launcher": "invalid" } } },
+  );
+  assert.deepEqual(request("update_pools", { pools: { "not a name": { launcher: PROCESS } } }).body, {
+    error: "bad_request",
+    details: { "pools.not a name": "invalid_name" },
+  });
+  assert.deepEqual(Object.keys(exported().pools), ["a", "c"], "nothing changed by a refusal");
+});
+
+test("the pools topic shows each pool with its state and settings, and follows them changing", () => {
+  const { harness, workspace, create, update, request } = pools();
+  const path = `workspaces/${workspace}/pools`;
+  const topic = harness.subscribe("t", 1, path);
+  create("a", { modules: ["a"], launcher: PROCESS, maxWorkers: 2 });
+  create("b", { launcher: PROCESS, accepts: { gpu: "a100" } });
+  request("disable_pool", { poolName: "a" });
+  update("b", { launcher: { concurrency: 4 } });
+  const expected = {
+    a: { modules: ["a"], provides: {}, accepts: {}, launcher: PROCESS, state: "disabled", maxWorkers: 2 },
+    b: { modules: [], provides: {}, accepts: { gpu: ["a100"] }, launcher: { ...PROCESS, concurrency: 4 }, state: "active" },
+  };
+  assert.deepEqual(topic(), expected);
+  assert.deepEqual(harness.get(path), expected);
+  update("a", null);
+  assert.deepEqual(topic(), { b: expected.b });
+  assert.deepEqual(harness.get(path), { b: expected.b });
+});
+
+// Launching and stopping
+
+const LAMBDA = { type: "lambda", function: "worker", region: "us-east-1" };
+
+test("a launched worker is told where to connect and with what session, and given its pool's adapter, concurrency and environment", () => {
+  const { harness, workspace, create } = pools();
+  create("p", {
+    modules: ["test", "other"],
+    launcher: { ...PROCESS, adapter: ["python3", "adapter.py", "--x"], concurrency: 4, env: { PLAIN: "value" } },
+  });
+  const { executionId } = harness.submit(workspace);
+  const [launch] = calls(harness, "launch");
+  assert.deepEqual(launch.args, ["test", "other"]);
+  assert.equal(typeof launch.env.COFLUX_SESSION, "string");
+  assert.deepEqual(
+    { ...launch.env, COFLUX_SESSION: "<session>" },
+    {
+      COFLUX_HOST: "localhost:7777",
+      COFLUX_WORKSPACE: "default",
+      COFLUX_SESSION: "<session>",
+      COFLUX_WORKER_ADAPTER: "python3,adapter.py,--x",
+      COFLUX_WORKER_CONCURRENCY: "4",
+      PLAIN: "value",
+    },
+  );
+  harness.engine.launched(launch.worker, { ok: true, data: {} });
+  connectLaunched(harness, "w", workspace, launch, { concurrency: 4 });
+  assert.deepEqual(harness.executes("w"), [executionId], "the session is one it can take work on");
+});
+
+test("a pool that provides tags launches for work that requires them, and not for work it can't take", () => {
+  const { harness, workspace, create } = pools();
+  create("p", { modules: ["test"], launcher: PROCESS, provides: { gpu: ["A100"] } });
+  harness.submit(workspace, "ok", { requires: { gpu: ["H100"] } });
+  assert.equal(calls(harness, "launch").length, 0);
+  const { executionId } = harness.submit(workspace, "ok", { requires: { gpu: ["A100"] } });
+  const [launch] = calls(harness, "launch");
+  harness.engine.launched(launch.worker, { ok: true, data: {} });
+  connectLaunched(harness, "w", workspace, launch);
+  assert.deepEqual(harness.executes("w"), [executionId]);
+  const [session] = Object.values(harness.get(`workspaces/${workspace}/sessions`)) as any[];
+  assert.equal(session.poolName, "p");
+  assert.deepEqual(session.provides, { gpu: ["A100"] });
+});
+
+test("work with a timeout past a pool's longest isn't launched for or given to its workers, and work within it is", () => {
+  const { harness, workspace } = fleet({ maxDurationMs: 60_000 });
+  harness.submit(workspace, "long", { timeoutMs: 120_000 });
+  assert.equal(calls(harness, "launch").length, 0);
+  const short = harness.submit(workspace, "short", { timeoutMs: 5_000 }).executionId as string;
+  const [launch] = calls(harness, "launch");
+  harness.engine.launched(launch.worker, { ok: true, data: {} });
+  connectLaunched(harness, "w", workspace, launch, { targets: ["long", "short"] });
+  assert.deepEqual(harness.executes("w"), [short]);
+  harness.finish("w", short);
+  assert.deepEqual(harness.executes("w"), [short], "free, and still not given the long one");
+});
+
+test("once a launch says how long its workers live, work that wouldn't fit in one is kept off the pool rather than cut short", () => {
+  const { harness, workspace, create } = pools(["lambda"]);
+  create("p", { modules: ["test"], launcher: LAMBDA });
+  const first = harness.submit(workspace).executionId as string;
+  const [launch] = calls(harness, "launch");
+  harness.engine.launched(launch.worker, {
+    ok: true,
+    data: {},
+    launchedAt: harness.now,
+    expiresAt: harness.now + 60_000,
+  });
+  connectLaunched(harness, "w", workspace, launch);
+  harness.finish("w", first);
+  harness.restart();
+  // Within the type's longest, but not the workers' life less the end of it
+  // in which they're given nothing.
+  harness.submit(workspace, "slow", { timeoutMs: 600_000 });
+  harness.submit(workspace, "edge", { timeoutMs: 30_001 });
+  assert.equal(calls(harness, "launch").length, 0);
+  harness.submit(workspace, "fits", { timeoutMs: 30_000 });
+  assert.equal(calls(harness, "launch").length, 1);
+});
+
+test("a Lambda pool launches for each waiting execution and uses each worker for one, unless it says otherwise", () => {
+  const { harness, workspace, create, read } = pools(["lambda"]);
+  create("p", { modules: ["test"], launcher: LAMBDA });
+  // The type's defaults are applied, not stored.
+  assert.deepEqual(read("p"), {
+    modules: ["test"],
+    provides: {},
+    accepts: {},
+    launcher: LAMBDA,
+    state: "active",
+  });
+  const ids = [0, 1, 2].map(() => harness.submit(workspace).executionId as string);
+  const launches = calls(harness, "launch");
+  assert.equal(launches.length, 3, "all at once");
+  assert.deepEqual(
+    launches.map((l) => l.env.COFLUX_WORKER_CONCURRENCY),
+    ["1", "1", "1"],
+  );
+  landAll(harness, workspace, launches);
+  assert.deepEqual([0, 1, 2].flatMap((i) => harness.executes(`w${i}`)).sort(), [...ids].sort());
+  const [mine] = harness.executes("w0");
+  harness.finish("w0", mine!);
+  assert.equal(sentTo(harness, "w0", "stop").length, 1, "let go as soon as it's done");
+
+  const own = pools(["lambda"]);
+  own.create("p", {
+    modules: ["test"],
+    launcher: { ...LAMBDA, concurrency: 2 },
+    launchPolicy: "gradual",
+    maxExecutions: 5,
+    idleTimeoutMs: 60_000,
+  });
+  const first = own.harness.submit(own.workspace).executionId as string;
+  own.harness.submit(own.workspace);
+  const [launch] = calls(own.harness, "launch");
+  assert.equal(calls(own.harness, "launch").length, 0, "one at a time");
+  assert.equal(launch.env.COFLUX_WORKER_CONCURRENCY, "2");
+  own.harness.engine.launched(launch.worker, { ok: true, data: {} });
+  connectLaunched(own.harness, "w", own.workspace, launch, { concurrency: 2 });
+  const [, second] = own.harness.executes("w");
+  own.harness.finish("w", first);
+  own.harness.finish("w", second!);
+  assert.equal(sentTo(own.harness, "w", "stop").length, 0, "kept for its idle timeout");
+  const third = own.harness.submit(own.workspace).executionId as string;
+  assert.equal(own.harness.executes("w")[2], third);
+});
+
+test("a demand pool launches a single-use worker for each waiting execution up to its maximum, and the rest once one has gone", () => {
+  const { harness, workspace } = fleet({ launchPolicy: "demand", maxWorkers: 2, maxExecutions: 1, idleTimeoutMs: 0 });
+  for (let i = 0; i < 3; i++) harness.submit(workspace);
+  const launches = calls(harness, "launch");
+  assert.equal(launches.length, 2);
+  landAll(harness, workspace, launches);
+  const [first] = harness.executes("w0");
+  harness.finish("w0", first!);
+  assert.equal(sentTo(harness, "w0", "stop").length, 1, "spent");
+  assert.equal(calls(harness, "launch").length, 0, "it still counts until it's gone");
+  harness.disconnect("w0");
+  harness.engine.workerExited(launches[0].worker);
+  const [poll] = calls(harness, "poll").filter((p) => p.worker === launches[0].worker);
+  assert.ok(poll, "a worker known to have exited is polled at once");
+  harness.engine.polled(launches[0].worker, { status: "exited", error: null, logs: null });
+  assert.equal(calls(harness, "launch").length, 1);
+  const gone = poolWorkers(harness, workspace).find((w) => w.deactivatedAt !== null);
+  assert.equal(gone.executions, 1);
+  assert.equal(gone.error, null);
+  assert.equal(gone.stopError, null);
+  assert.equal(gone.stoppedAt, gone.deactivatedAt);
+
+  // With no maximum of its own, a demand pool stops at ten.
+  const unbounded = fleet({ launchPolicy: "demand" });
+  for (let i = 0; i < 12; i++) unbounded.harness.submit(unbounded.workspace);
+  assert.equal(calls(unbounded.harness, "launch").length, 10);
+});
+
+test("a pool's idle timeout is how long an idle worker is kept, longer or shorter than the default", () => {
+  const warm = fleet({ idleTimeoutMs: 60_000 });
+  const first = warm.harness.submit(warm.workspace).executionId as string;
+  const [launch] = calls(warm.harness, "launch");
+  warm.harness.engine.launched(launch.worker, { ok: true, data: {} });
+  connectLaunched(warm.harness, "w", warm.workspace, launch);
+  warm.harness.finish("w", first);
+  warm.harness.advance(12_000, { hibernating: true });
+  assert.equal(sentTo(warm.harness, "w", "stop").length, 0);
+  assert.equal(poolWorkers(warm.harness, warm.workspace)[0].stoppingAt, null);
+  const second = warm.harness.submit(warm.workspace).executionId as string;
+  assert.deepEqual(warm.harness.executes("w"), [first, second], "the next run goes to the same worker");
+  assert.equal(calls(warm.harness, "launch").length, 0);
+  warm.harness.finish("w", second);
+  warm.harness.advance(59_999, { hibernating: true });
+  assert.equal(sentTo(warm.harness, "w", "stop").length, 0);
+  warm.harness.advance(1, { hibernating: true });
+  assert.equal(sentTo(warm.harness, "w", "stop").length, 1);
+
+  const brief = fleet({ idleTimeoutMs: 2_000 });
+  const only = brief.harness.submit(brief.workspace).executionId as string;
+  const [briefLaunch] = calls(brief.harness, "launch");
+  brief.harness.engine.launched(briefLaunch.worker, { ok: true, data: {} });
+  connectLaunched(brief.harness, "w", brief.workspace, briefLaunch);
+  brief.harness.finish("w", only);
+  brief.harness.advance(1_999, { hibernating: true });
+  assert.equal(sentTo(brief.harness, "w", "stop").length, 0);
+  brief.harness.advance(1, { hibernating: true });
+  assert.equal(sentTo(brief.harness, "w", "stop").length, 1, "milliseconds, not seconds");
+});
+
+test("a launched worker slow to say what it can run isn't drained while it starts, and is given its work once it does", () => {
+  const { harness, workspace } = fleet();
+  const { executionId } = harness.submit(workspace);
+  const [launch] = calls(harness, "launch");
+  harness.engine.launched(launch.worker, { ok: true, data: {} });
+  connectSilently(harness, "w", workspace, launch);
+  // Longer than the default idle timeout.
+  harness.advance(8_000, { hibernating: true });
+  assert.equal(sentTo(harness, "w", "stop").length, 0);
+  const [worker] = poolWorkers(harness, workspace);
+  assert.equal(worker.state, "active");
+  assert.equal(worker.stoppingAt, null);
+  harness.declare("w", ["ok"], { concurrency: 1 });
+  assert.deepEqual(harness.executes("w"), [executionId]);
+});
+
+test("an idle worker that leaves when it's asked is stopped without its launcher, once a poll finds it gone", () => {
+  const { harness, workspace } = fleet();
+  const { executionId } = harness.submit(workspace);
+  const [launch] = calls(harness, "launch");
+  harness.engine.launched(launch.worker, { ok: true, data: { pid: 1 } });
+  connectLaunched(harness, "w", workspace, launch);
+  harness.finish("w", executionId);
+  harness.advance(5_000, { hibernating: true });
+  assert.equal(sentTo(harness, "w", "stop").length, 1);
+  let [worker] = poolWorkers(harness, workspace);
+  assert.equal(worker.stoppingAt, harness.now);
+  assert.equal(worker.stoppedAt, null, "asked, not yet gone");
+  harness.now += 1_000;
+  harness.disconnect("w");
+  harness.advance(5_000, { hibernating: true });
+  const polls = calls(harness, "poll");
+  assert.ok(polls.length > 0);
+  harness.engine.polled(launch.worker, { status: "exited", error: null, logs: null });
+  [worker] = poolWorkers(harness, workspace);
+  assert.ok(worker.deactivatedAt);
+  assert.equal(worker.stoppedAt, worker.deactivatedAt);
+  assert.equal(worker.error, null);
+  assert.equal(worker.stopError, null);
+  harness.advance(60_000, { hibernating: true });
+  assert.equal(calls(harness, "stop").length, 0, "its launcher was never asked");
+});
+
+test("a worker found to have failed is shown with what its launcher said, and not as stopped", () => {
+  const { harness, workspace } = fleet();
+  harness.submit(workspace);
+  const [launch] = calls(harness, "launch");
+  harness.engine.launched(launch.worker, { ok: true, data: {} });
+  connectLaunched(harness, "w", workspace, launch);
+  calls(harness, "poll");
+  harness.engine.polled(launch.worker, { status: "running" });
+  // Mid-execution, so that it isn't idle.
+  harness.disconnect("w");
+  harness.advance(5_000);
+  assert.equal(calls(harness, "poll").length, 1);
+  const logs = "Essential container in task exited - OutOfMemoryError: Container killed due to memory usage - exit code 137";
+  harness.engine.polled(launch.worker, { status: "exited", error: "oom_killed", logs });
+  const [worker] = poolWorkers(harness, workspace);
+  assert.ok(worker.deactivatedAt);
+  assert.equal(worker.error, "oom_killed");
+  assert.equal(worker.logs, logs);
+  assert.equal(worker.stoppingAt, null);
+  assert.equal(worker.stoppedAt, null);
+});
+
+test("a stop its launcher refuses is shown, and asked for again after a while", () => {
+  const { harness, workspace } = fleet();
+  const { executionId } = harness.submit(workspace);
+  const [launch] = calls(harness, "launch");
+  harness.engine.launched(launch.worker, { ok: true, data: {} });
+  connectLaunched(harness, "w", workspace, launch);
+  harness.finish("w", executionId);
+  harness.advance(35_000, { hibernating: true });
+  assert.equal(calls(harness, "stop").length, 1);
+  harness.engine.stopped(launch.worker, { ok: false, error: "api_error:AccessDeniedException" });
+  assert.equal(poolWorkers(harness, workspace)[0].stopError, "api_error:AccessDeniedException");
+  harness.advance(29_999, { hibernating: true });
+  assert.equal(calls(harness, "stop").length, 0);
+  harness.advance(1, { hibernating: true });
+  assert.equal(calls(harness, "stop").length, 1);
+  harness.engine.stopped(launch.worker, { ok: true });
+  assert.equal(poolWorkers(harness, workspace)[0].stopError, null);
+});
+
+test("a worker whose launcher can't say how it is is given up on only after three failed polls over five minutes", () => {
+  const { harness, workspace } = fleet();
+  const { executionId } = harness.submit(workspace);
+  const [launch] = calls(harness, "launch");
+  harness.engine.launched(launch.worker, { ok: true, data: {} });
+  // Busy and connected, so it's polled every 30s and nothing else happens.
+  connectLaunched(harness, "w", workspace, launch);
+  const wait = () => {
+    for (let i = 0; i < 2; i++) {
+      harness.message("w", "record_heartbeats", [{ [executionId]: 0 }]);
+      harness.advance(15_000);
+    }
+  };
+  const answer = (result: any) => {
+    assert.equal(calls(harness, "poll").length, 1, "polled");
+    harness.engine.polled(launch.worker, result);
+  };
+  const failed = { status: "failed", reason: "request_failed" };
+  answer(failed);
+  wait();
+  answer(failed);
+  wait();
+  // An answer starts the count again.
+  answer({ status: "running" });
+  for (let elapsed = 0; elapsed <= 300_000; elapsed += 30_000) {
+    wait();
+    answer(failed);
+    assert.equal(poolWorkers(harness, workspace)[0].deactivatedAt, null, `${elapsed}ms in`);
+  }
+  wait();
+  answer(failed);
+  const [worker] = poolWorkers(harness, workspace);
+  assert.ok(worker.deactivatedAt);
+  assert.equal(worker.error, "poll_error");
+});
+
+test("work sent to a Lambda worker is capped to finish before Lambda ends it, and none is sent near the end", () => {
+  const { harness, workspace, create } = pools(["lambda"]);
+  create("p", { modules: ["test"], launcher: { ...LAMBDA }, maxExecutions: 3, idleTimeoutMs: 60_000 });
+  const untimed = harness.submit(workspace).executionId as string;
+  const [launch] = calls(harness, "launch");
+  // As the Lambda launcher reports a function with a 60s timeout, the
+  // shortest it launches with.
+  harness.engine.launched(launch.worker, {
+    ok: true,
+    data: {},
+    launchedAt: harness.now,
+    expiresAt: harness.now + 60_000,
+  });
+  connectLaunched(harness, "w", workspace, launch);
+  assert.equal(harness.executed("w", untimed)!.timeoutMs, 50_000, "what's left of it, less 10s");
+  harness.timeout("w", untimed);
+  harness.now += 5_000;
+  const timed = harness.submit(workspace, "ok", { timeoutMs: 20_000 }).executionId as string;
+  assert.equal(harness.executed("w", timed)!.timeoutMs, 20_000, "its own, where that's sooner");
+  harness.finish("w", timed);
+  harness.now += 25_001;
+  harness.submit(workspace);
+  assert.deepEqual(harness.executes("w"), [untimed, timed], "nothing new in its last 30s");
+});
+
+test("a worker that fails before it's ever ready counts against its pool, and one that fails after doesn't", () => {
+  // On demand, so that nothing but a backoff holds a launch back.
+  const { harness, workspace } = fleet({ launchPolicy: "demand" });
+  harness.submit(workspace);
+  const [launch] = calls(harness, "launch");
+  harness.engine.launched(launch.worker, { ok: true, data: {} });
+  calls(harness, "poll");
+  harness.engine.polled(launch.worker, { status: "exited", error: "exit_code:2", logs: "no adapter" });
+  assert.equal(calls(harness, "launch").length, 0, "backing off");
+  harness.advance(4_999);
+  assert.equal(calls(harness, "launch").length, 0);
+  harness.advance(1);
+  const [again] = calls(harness, "launch");
+  assert.ok(again);
+
+  harness.engine.launched(again.worker, { ok: true, data: {} });
+  connectLaunched(harness, "w", workspace, again);
+  calls(harness, "poll");
+  harness.engine.polled(again.worker, { status: "exited", error: "oom_killed", logs: null });
+  harness.submit(workspace);
+  assert.equal(calls(harness, "launch").length, 1, "launched for at once");
+});

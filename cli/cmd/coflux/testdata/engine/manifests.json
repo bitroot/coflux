@@ -1,0 +1,39 @@
+{
+  "test": {
+    "asks": {
+      "cache": null,
+      "concurrency": null,
+      "defer": null,
+      "delayMs": 0,
+      "parameters": [],
+      "requires": {},
+      "retries": null,
+      "waitFor": []
+    },
+    "main": {
+      "cache": null,
+      "concurrency": null,
+      "defer": null,
+      "delayMs": 0,
+      "parameters": [
+        {
+          "annotation": null,
+          "default": null,
+          "name": "x"
+        },
+        {
+          "annotation": null,
+          "default": "2",
+          "name": "y"
+        }
+      ],
+      "requires": {},
+      "retries": {
+        "backoffMaxMs": 0,
+        "backoffMinMs": 0,
+        "limit": 1
+      },
+      "waitFor": []
+    }
+  }
+}

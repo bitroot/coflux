@@ -4,7 +4,8 @@
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { type Harness, setup } from "./harness.ts";
+import { type Harness, handle, inputHandle, json, raw, setup } from "./harness.ts";
+import { CACHE, parent } from "./scenarios.ts";
 
 // 1 (running)
 // ├─ 2 (completed)
@@ -262,4 +263,734 @@ test("a run deferred to another's execution is shown its result, though memory w
   assert.deepEqual(held(), harness.get(path));
   assert.equal(execution().result.execution.executionId, leader.executionId);
   assert.equal(execution().result.result.value.data, 5);
+});
+
+test("the run topics, kept up to date, match what they'd be built as afresh", () => {
+  const { harness, workspace } = setup();
+  const root = parent(harness, workspace, ["ok", "child", "leaf"]);
+  const [run] = root.split(":");
+  const base = `workspaces/${workspace}/runs/${run}`;
+  harness.message("a", "register_group", [root, 0, "batch", 0]);
+  const items = [1, 2, 3].map((x) =>
+    harness.child("a", x, root, "child", [["raw", x, []]], { group: 0 }),
+  );
+  const ungrouped = harness.child("a", 4, root, "leaf", []);
+  const paths = [
+    base,
+    `${base}/steps`,
+    `${base}/executions/${root}/groups/0`,
+    `${base}/executions/${items[1]}`,
+  ];
+  const held = paths.map((path, channel) => harness.subscribe("t", channel, path));
+  const check = (when: string) => {
+    for (const [i, path] of paths.entries()) {
+      assert.deepEqual(held[i]!(), harness.get(path), `${path}, ${when}`);
+    }
+  };
+  check("at first");
+
+  // Under the first member, so that a re-run of it takes it out of view.
+  const grandchild = harness.child("a", 5, items[0]!, "leaf", []);
+  check("with a grandchild");
+  harness.restart();
+  harness.finish("a", grandchild);
+  harness.finish("a", items[1]!);
+  harness.finish("a", items[2]!);
+  harness.finish("a", ungrouped);
+  harness.message("a", "put_error", [items[0], ["Boom", "failed", []]]);
+  harness.message("a", "notify_terminated", [[items[0]]]);
+  check("once they've finished");
+
+  const value = harness.get(base);
+  assert.deepEqual(Object.keys(value.steps).sort(), [1, 2, 5, 6].map((n) => `${run}:${n}`));
+  const opened = value.steps[`${run}:1`].executions["1"];
+  assert.deepEqual(opened.groups["0"].members.byStatus, {
+    assigning: 0, running: 0, completed: 2, errored: 1, aborted: 0, suspended: 0,
+  });
+  assert.equal(harness.get(paths[3]!).root, items[1]);
+  assert.deepEqual(Object.keys(harness.get(paths[3]!).steps), [`${run}:3`]);
+
+  const { attempt } = harness.post("rerun_step", { workspaceId: workspace, stepId: `${run}:2` });
+  assert.equal(attempt, 2);
+  check("after a re-run");
+  assert.deepEqual(Object.keys(harness.get(base).steps).sort(), [1, 2, 5].map((n) => `${run}:${n}`));
+  harness.restart();
+  harness.finish("a", `${run}:2:2`);
+  harness.finish("a", root);
+  check("once it's all done");
+  const group = harness.get(paths[2]!);
+  assert.deepEqual(
+    group.order.map((id: string) => group.members[id].status),
+    ["completed", "completed", "completed"],
+  );
+  assert.equal(group.members[`${run}:2`].attempt, 2);
+});
+
+// A run with a bit of everything, so that every field a step or an execution
+// can have is filled in somewhere: arguments, an asset, a checkpoint, a stream
+// and its consumer, a metric, an answered input, a catalog version published
+// and read, a group whose first member failed and is to be retried, and a
+// cached, memoised, limited child with a result. Each topic is subscribed to as
+// soon as there's something to see, and read as it's been kept up to date,
+// checked against what it would be built as afresh. Ids are from a seed.
+function everything() {
+  const { harness, workspace } = setup({}, { seed: 1 });
+  harness.worker("a", workspace, ["main", "item", "leaf", "reader"], { concurrency: 0, provides: { gpu: ["a100"] } });
+  const { runId: run, executionId: root } = harness.submit(workspace, "main", {
+    arguments: [json({ x: 1 })],
+    requires: { gpu: ["a100"] },
+  });
+  const base = `workspaces/${workspace}/runs/${run}`;
+  const paths: Record<string, string> = { run: base, steps: `${base}/steps` };
+  const held: Record<string, () => any> = {};
+  const watch = (name: string, path: string) => {
+    paths[name] = path;
+    held[name] = harness.subscribe("t", Object.keys(held).length, path);
+  };
+  watch("run", paths.run!);
+  watch("steps", paths.steps!);
+
+  harness.now += 1;
+  harness.call("a", "put_asset", [root, "data", { "a.csv": ["a".repeat(64), 3, { rows: 1 }] }]);
+  harness.message("a", "register_group", [root, 0, "batch", 1]);
+  const retries = { limit: 1, backoff_min_ms: 0, backoff_max_ms: 0 };
+  const first = harness.child("a", root, "item", [raw(1)], { group: 0, retries });
+  harness.child("a", root, "item", [raw(2)], { group: 0 });
+  watch("group", `${base}/executions/${root}/groups/0`);
+  watch("execution", `${base}/executions/${first}`);
+  harness.now += 1;
+  harness.fail("a", first, { type: "ValueError", message: "bad", frames: [["main.py", 3, "go", "raise"]] });
+  harness.advance(0);
+
+  harness.now += 1;
+  harness.call("a", "checkpoint_update", [root, { cursor: raw(5) }, []]);
+  const stream = harness.registerStream("a", root, 0, { buffer: 2 }).id;
+  harness.message("a", "stream_append", [root, 0, 0, raw("x")]);
+  harness.message("a", "define_metric", [root, "loss", { scale: "ratio", lower: 0 }]);
+  const leaf = harness.child("a", root, "leaf", [raw(null)], {
+    cache: CACHE,
+    memo: true,
+    concurrency: { limit: 1, key: null },
+    timeoutMs: 5000,
+    requires: { gpu: ["a100"] },
+  });
+  harness.finish("a", leaf, 42);
+  harness.select("a", root, [handle(leaf)]);
+  const reader = harness.child("a", root, "reader", []);
+  harness.message("a", "stream_subscribe", [1, reader, stream, 0, null, 10]);
+
+  harness.now += 1;
+  const input = harness.input("a", root, { title: "Name" });
+  harness.select("a", root, [inputHandle(input)]);
+  harness.post("respond_input", { inputId: input, value: "Alice" });
+  harness.catalogPublish("a", root, "m/x", raw(1));
+  harness.catalogGet("a", reader, "m/x");
+
+  return (name: string) => {
+    const value = held[name]!();
+    assert.deepEqual(value, harness.get(paths[name]!), name);
+    return value;
+  };
+}
+
+test("a run topic shows every field of the steps in its latest tree, and the detail of each step's latest attempt", () => {
+  const read = everything();
+  assert.deepEqual(read("run"), {
+    createdAt: 1000000,
+    createdBy: null,
+    parent: null,
+    requires: { gpu: ["a100"] },
+    steps: {
+      "RlNj:1": {
+        arguments: [{ type: "raw", data: { type: "dict", items: ["x", 1] }, references: [] }],
+        attempts: {
+          "1": {
+            assignedAt: 1000000,
+            completedAt: null,
+            completion: null,
+            createdAt: 1000000,
+            executeAfter: null,
+            executionId: "RlNj:1:1",
+            workspaceId: "W3cS",
+          },
+        },
+        cacheConfig: null,
+        cacheKey: null,
+        concurrency: null,
+        createdAt: 1000000,
+        executions: {
+          "1": {
+            assignedAt: 1000000,
+            completedAt: null,
+            completion: null,
+            createdAt: 1000000,
+            executeAfter: null,
+            executionId: "RlNj:1:1",
+            workspaceId: "W3cS",
+            assets: {
+              AJ3jDD8pQsMDJlmLn: {
+                name: "data",
+                totalCount: 1,
+                totalSize: 3,
+                entry: {
+                  path: "a.csv",
+                  blobKey: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                  size: 3,
+                  metadata: { rows: 1 },
+                },
+              },
+            },
+            checkpoints: {
+              before: {},
+              after: { cursor: { type: "raw", data: 5, references: [] } },
+            },
+            children: [
+              { stepId: "RlNj:2", attempt: 1, groupId: 0 },
+              { stepId: "RlNj:4", attempt: 1, groupId: null },
+              { stepId: "RlNj:5", attempt: 1, groupId: null },
+            ],
+            createdBy: null,
+            dependencies: {
+              "RlNj:4:1": {
+                type: "result",
+                execution: { executionId: "RlNj:4:1", module: "test", target: "leaf" },
+                pending: false,
+              },
+              "RlNj/i1": {
+                type: "input",
+                inputId: "RlNj/i1",
+                title: "Name",
+                status: "value",
+                pending: false,
+              },
+            },
+            groups: {
+              "0": {
+                name: "batch",
+                concurrency: 1,
+                members: {
+                  total: 2,
+                  byStatus: {
+                    assigning: 1,
+                    running: 1,
+                    completed: 0,
+                    errored: 0,
+                    aborted: 0,
+                    suspended: 0,
+                  },
+                },
+              },
+            },
+            inputs: { "RlNj/i1": { title: "Name", status: "value" } },
+            metrics: {
+              loss: {
+                group: null,
+                groupUnits: null,
+                groupLower: null,
+                groupUpper: null,
+                scale: "ratio",
+                units: null,
+                progress: false,
+                lower: 0,
+                upper: null,
+              },
+            },
+            published: {
+              "m/x@1": {
+                path: "m/x",
+                number: 1,
+                sequence: 1,
+                value: { type: "raw", data: 1, references: [] },
+                createdAt: 1000004,
+                workspaceId: "W3cS",
+                publishedBy: "RlNj:1:1",
+                createdBy: null,
+              },
+            },
+            result: null,
+            resultAt: null,
+          },
+        },
+        group: null,
+        memoKey: null,
+        module: "test",
+        parentId: null,
+        recurrent: false,
+        requires: { gpu: ["a100"] },
+        retries: null,
+        stepNumber: 1,
+        streams: {
+          "0": {
+            id: "RlNj:1_0",
+            index: 0,
+            position: 0,
+            workspaceId: "W3cS",
+            buffer: 2,
+            timeoutMs: null,
+            openedAt: 1000003,
+            attempts: [1],
+            closedAt: null,
+            closedBy: null,
+            reason: null,
+            error: null,
+          },
+        },
+        target: "main",
+        timeoutMs: 0,
+        type: "workflow",
+      },
+      "RlNj:2": {
+        arguments: [{ type: "raw", data: 1, references: [] }],
+        attempts: {
+          "1": {
+            assignedAt: 1000001,
+            completedAt: 1000002,
+            completion: { kind: "errored", successor: { type: "execution", id: "RlNj:2:2" } },
+            createdAt: 1000001,
+            executeAfter: null,
+            executionId: "RlNj:2:1",
+            workspaceId: "W3cS",
+          },
+          "2": {
+            assignedAt: null,
+            completedAt: null,
+            completion: null,
+            createdAt: 1000002,
+            executeAfter: 1000002,
+            executionId: "RlNj:2:2",
+            workspaceId: "W3cS",
+          },
+        },
+        cacheConfig: null,
+        cacheKey: null,
+        concurrency: null,
+        createdAt: 1000001,
+        executions: {
+          "2": {
+            assignedAt: null,
+            completedAt: null,
+            completion: null,
+            createdAt: 1000002,
+            executeAfter: 1000002,
+            executionId: "RlNj:2:2",
+            workspaceId: "W3cS",
+            assets: {},
+            checkpoints: { before: {}, after: {} },
+            children: [],
+            createdBy: null,
+            dependencies: {},
+            groups: {},
+            inputs: {},
+            metrics: {},
+            published: {},
+            result: null,
+            resultAt: null,
+          },
+        },
+        group: { limit: 1, key: "RlNj:1:1/0" },
+        memoKey: null,
+        module: "test",
+        parentId: "RlNj:1:1",
+        recurrent: false,
+        requires: {},
+        retries: { limit: 1, backoffMinMs: 0, backoffMaxMs: 0 },
+        stepNumber: 2,
+        streams: {},
+        target: "item",
+        timeoutMs: 0,
+        type: "task",
+      },
+      "RlNj:4": {
+        arguments: [{ type: "raw", data: null, references: [] }],
+        attempts: {
+          "1": {
+            assignedAt: 1000003,
+            completedAt: 1000003,
+            completion: { kind: "succeeded", successor: null },
+            createdAt: 1000003,
+            executeAfter: null,
+            executionId: "RlNj:4:1",
+            workspaceId: "W3cS",
+          },
+        },
+        cacheConfig: { params: true, maxAgeMs: null, namespace: null, version: null },
+        cacheKey: "1e88a1e96a",
+        concurrency: { limit: 1, key: "5e6f9f7a64" },
+        createdAt: 1000003,
+        executions: {
+          "1": {
+            assignedAt: 1000003,
+            completedAt: 1000003,
+            completion: { kind: "succeeded", successor: null },
+            createdAt: 1000003,
+            executeAfter: null,
+            executionId: "RlNj:4:1",
+            workspaceId: "W3cS",
+            assets: {},
+            checkpoints: { before: {}, after: {} },
+            children: [],
+            createdBy: null,
+            dependencies: {},
+            groups: {},
+            inputs: {},
+            metrics: {},
+            published: {},
+            result: {
+              createdBy: null,
+              type: "value",
+              value: { type: "raw", data: 42, references: [] },
+            },
+            resultAt: 1000003,
+          },
+        },
+        group: null,
+        memoKey: "1e88a1e96a",
+        module: "test",
+        parentId: "RlNj:1:1",
+        recurrent: false,
+        requires: { gpu: ["a100"] },
+        retries: null,
+        stepNumber: 4,
+        streams: {},
+        target: "leaf",
+        timeoutMs: 5000,
+        type: "task",
+      },
+      "RlNj:5": {
+        arguments: [],
+        attempts: {
+          "1": {
+            assignedAt: 1000003,
+            completedAt: null,
+            completion: null,
+            createdAt: 1000003,
+            executeAfter: null,
+            executionId: "RlNj:5:1",
+            workspaceId: "W3cS",
+          },
+        },
+        cacheConfig: null,
+        cacheKey: null,
+        concurrency: null,
+        createdAt: 1000003,
+        executions: {
+          "1": {
+            assignedAt: 1000003,
+            completedAt: null,
+            completion: null,
+            createdAt: 1000003,
+            executeAfter: null,
+            executionId: "RlNj:5:1",
+            workspaceId: "W3cS",
+            assets: {},
+            checkpoints: { before: {}, after: {} },
+            children: [],
+            createdBy: null,
+            dependencies: {
+              "RlNj:1_0": {
+                type: "stream",
+                streamId: "RlNj:1_0",
+                module: "test",
+                target: "main",
+                pending: false,
+              },
+              "m/x@1": {
+                type: "catalog",
+                path: "m/x",
+                number: 1,
+                version: {
+                  path: "m/x",
+                  number: 1,
+                  sequence: 1,
+                  value: { type: "raw", data: 1, references: [] },
+                  createdAt: 1000004,
+                  workspaceId: "W3cS",
+                  publishedBy: "RlNj:1:1",
+                  createdBy: null,
+                },
+                pending: false,
+              },
+            },
+            groups: {},
+            inputs: {},
+            metrics: {},
+            published: {},
+            result: null,
+            resultAt: null,
+          },
+        },
+        group: null,
+        memoKey: null,
+        module: "test",
+        parentId: "RlNj:1:1",
+        recurrent: false,
+        requires: {},
+        retries: null,
+        stepNumber: 5,
+        streams: {},
+        target: "reader",
+        timeoutMs: 0,
+        type: "task",
+      },
+    },
+  });
+});
+
+test("the steps topic shows every step's attempts and children, and nothing else", () => {
+  const read = everything();
+  assert.deepEqual(read("steps"), {
+    steps: {
+      "RlNj:1": {
+        stepNumber: 1,
+        module: "test",
+        target: "main",
+        type: "workflow",
+        parentId: null,
+        createdAt: 1000000,
+        attempts: {
+          "1": {
+            assignedAt: 1000000,
+            completedAt: null,
+            completion: null,
+            createdAt: 1000000,
+            executeAfter: null,
+            executionId: "RlNj:1:1",
+            workspaceId: "W3cS",
+            children: [
+              { stepId: "RlNj:2", attempt: 1, groupId: 0 },
+              { stepId: "RlNj:3", attempt: 1, groupId: 0 },
+              { stepId: "RlNj:4", attempt: 1, groupId: null },
+              { stepId: "RlNj:5", attempt: 1, groupId: null },
+            ],
+          },
+        },
+      },
+      "RlNj:2": {
+        stepNumber: 2,
+        module: "test",
+        target: "item",
+        type: "task",
+        parentId: "RlNj:1:1",
+        createdAt: 1000001,
+        attempts: {
+          "1": {
+            assignedAt: 1000001,
+            completedAt: 1000002,
+            completion: { kind: "errored", successor: { type: "execution", id: "RlNj:2:2" } },
+            createdAt: 1000001,
+            executeAfter: null,
+            executionId: "RlNj:2:1",
+            workspaceId: "W3cS",
+            children: [],
+          },
+          "2": {
+            assignedAt: null,
+            completedAt: null,
+            completion: null,
+            createdAt: 1000002,
+            executeAfter: 1000002,
+            executionId: "RlNj:2:2",
+            workspaceId: "W3cS",
+            children: [],
+          },
+        },
+      },
+      "RlNj:3": {
+        stepNumber: 3,
+        module: "test",
+        target: "item",
+        type: "task",
+        parentId: "RlNj:1:1",
+        createdAt: 1000001,
+        attempts: {
+          "1": {
+            assignedAt: 1000002,
+            completedAt: null,
+            completion: null,
+            createdAt: 1000001,
+            executeAfter: null,
+            executionId: "RlNj:3:1",
+            workspaceId: "W3cS",
+            children: [],
+          },
+        },
+      },
+      "RlNj:4": {
+        stepNumber: 4,
+        module: "test",
+        target: "leaf",
+        type: "task",
+        parentId: "RlNj:1:1",
+        createdAt: 1000003,
+        attempts: {
+          "1": {
+            assignedAt: 1000003,
+            completedAt: 1000003,
+            completion: { kind: "succeeded", successor: null },
+            createdAt: 1000003,
+            executeAfter: null,
+            executionId: "RlNj:4:1",
+            workspaceId: "W3cS",
+            children: [],
+          },
+        },
+      },
+      "RlNj:5": {
+        stepNumber: 5,
+        module: "test",
+        target: "reader",
+        type: "task",
+        parentId: "RlNj:1:1",
+        createdAt: 1000003,
+        attempts: {
+          "1": {
+            assignedAt: 1000003,
+            completedAt: null,
+            completion: null,
+            createdAt: 1000003,
+            executeAfter: null,
+            executionId: "RlNj:5:1",
+            workspaceId: "W3cS",
+            children: [],
+          },
+        },
+      },
+    },
+  });
+});
+
+test("a group's topic lists its members in order, each with its latest attempt, arguments and branch status", () => {
+  const read = everything();
+  assert.deepEqual(read("group"), {
+    name: "batch",
+    concurrency: 1,
+    members: {
+      "RlNj:2": {
+        stepId: "RlNj:2",
+        attempt: 2,
+        module: "test",
+        target: "item",
+        arguments: [{ type: "raw", data: 1, references: [] }],
+        status: "assigning",
+        createdAt: 1000001,
+      },
+      "RlNj:3": {
+        stepId: "RlNj:3",
+        attempt: 1,
+        module: "test",
+        target: "item",
+        arguments: [{ type: "raw", data: 2, references: [] }],
+        status: "running",
+        createdAt: 1000001,
+      },
+    },
+    order: ["RlNj:2", "RlNj:3"],
+  });
+});
+
+test("an execution opened from outside the latest tree shows its step with that attempt's detail, and where it hangs from", () => {
+  const read = everything();
+  assert.deepEqual(read("execution"), {
+    root: "RlNj:2:1",
+    parent: { executionId: "RlNj:1:1", groupId: 0 },
+    steps: {
+      "RlNj:2": {
+        arguments: [{ type: "raw", data: 1, references: [] }],
+        attempts: {
+          "1": {
+            assignedAt: 1000001,
+            completedAt: 1000002,
+            completion: { kind: "errored", successor: { type: "execution", id: "RlNj:2:2" } },
+            createdAt: 1000001,
+            executeAfter: null,
+            executionId: "RlNj:2:1",
+            workspaceId: "W3cS",
+          },
+          "2": {
+            assignedAt: null,
+            completedAt: null,
+            completion: null,
+            createdAt: 1000002,
+            executeAfter: 1000002,
+            executionId: "RlNj:2:2",
+            workspaceId: "W3cS",
+          },
+        },
+        cacheConfig: null,
+        cacheKey: null,
+        concurrency: null,
+        createdAt: 1000001,
+        executions: {
+          "1": {
+            assignedAt: 1000001,
+            completedAt: 1000002,
+            completion: { kind: "errored", successor: { type: "execution", id: "RlNj:2:2" } },
+            createdAt: 1000001,
+            executeAfter: null,
+            executionId: "RlNj:2:1",
+            workspaceId: "W3cS",
+            assets: {},
+            checkpoints: { before: {}, after: {} },
+            children: [],
+            createdBy: null,
+            dependencies: {},
+            groups: {},
+            inputs: {},
+            metrics: {},
+            published: {},
+            result: {
+              createdBy: null,
+              type: "error",
+              error: {
+                type: "ValueError",
+                message: "bad",
+                frames: [{ file: "main.py", line: 3, name: "go", code: "raise" }],
+              },
+              retry: 2,
+              retryable: null,
+            },
+            resultAt: 1000002,
+          },
+        },
+        group: { limit: 1, key: "RlNj:1:1/0" },
+        memoKey: null,
+        module: "test",
+        parentId: "RlNj:1:1",
+        recurrent: false,
+        requires: {},
+        retries: { limit: 1, backoffMinMs: 0, backoffMaxMs: 0 },
+        stepNumber: 2,
+        streams: {},
+        target: "item",
+        timeoutMs: 0,
+        type: "task",
+      },
+    },
+  });
+});
+
+test("a metric is defined once per key, as it was first defined, with what wasn't given left empty", () => {
+  const { harness, workspace } = setup();
+  harness.worker("a", workspace);
+  const { runId, executionId } = harness.submit(workspace);
+  const define = (key: string, definition?: object) =>
+    harness.message("a", "define_metric", [executionId, key, definition]);
+  define("loss", {
+    group: "training", group_units: "steps", group_lower: 0, group_upper: 100,
+    scale: "ratio", lower: 0, upper: 1,
+  });
+  define("done", { units: "items", progress: true, lower: "0" });
+  define("loss");
+  const empty = {
+    group: null, groupUnits: null, groupLower: null, groupUpper: null,
+    scale: null, units: null, progress: false, lower: null, upper: null,
+  };
+  const defined = {
+    loss: { ...empty, group: "training", groupUnits: "steps", groupLower: 0, groupUpper: 100, scale: "ratio", lower: 0, upper: 1 },
+    done: { ...empty, units: "items", progress: true },
+  };
+  const metrics = () => harness.topic(workspace, runId).steps[`${runId}:1`].executions["1"].metrics;
+  assert.deepEqual(metrics(), defined);
+  harness.finish("a", executionId);
+  assert.deepEqual(metrics(), defined, "and kept once it's finished");
 });

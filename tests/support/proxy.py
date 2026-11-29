@@ -28,7 +28,7 @@ class TCPProxy:
 
     def _accept_loop(self):
         while self._running:
-            readable, _, _ = select.select([self._server], [], [], 0.5)
+            readable, _, _ = select.select([self._server], [], [], 0.05)
             if not readable:
                 continue
             try:

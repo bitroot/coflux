@@ -1,0 +1,42 @@
+{
+  "method": "execute",
+  "params": {
+    "execution_id": "R5kQ:3:1",
+    "module": "conformance",
+    "target": "echo",
+    "arguments": [
+      {
+        "type": "file",
+        "format": "json",
+        "path": "/tmp/coflux-blobs/2c/2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
+        "references": [
+          [
+            "execution",
+            "R5kQ:2:1",
+            "conformance",
+            "echo"
+          ],
+          [
+            "asset",
+            "AsQpxWPYMF3xkPBs7",
+            "bundle",
+            1,
+            5
+          ],
+          [
+            "input",
+            "R5kQ/i1"
+          ],
+          [
+            "fragment",
+            "bytes",
+            "/tmp/coflux-blobs/9a/9a1f",
+            5,
+            null
+          ]
+        ]
+      }
+    ],
+    "working_dir": "/tmp/coflux-exec-1415179196"
+  }
+}

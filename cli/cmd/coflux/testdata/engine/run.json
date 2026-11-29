@@ -1,0 +1,109 @@
+{
+  "createdAt": 1795984712845,
+  "createdBy": null,
+  "parent": null,
+  "requires": {},
+  "steps": {
+    "Rybc:1": {
+      "arguments": [
+        {
+          "data": 1,
+          "references": [],
+          "type": "raw"
+        },
+        {
+          "data": 2,
+          "references": [],
+          "type": "raw"
+        }
+      ],
+      "attempts": {
+        "1": {
+          "assignedAt": 1795984712845,
+          "completedAt": 1795984712870,
+          "completion": {
+            "kind": "errored",
+            "successor": {
+              "id": "Rybc:1:2",
+              "type": "execution"
+            }
+          },
+          "createdAt": 1795984712845,
+          "executeAfter": null,
+          "executionId": "Rybc:1:1",
+          "workspaceId": "W9Sw"
+        },
+        "2": {
+          "assignedAt": 1795984712870,
+          "completedAt": 1795984713322,
+          "completion": {
+            "kind": "succeeded",
+            "successor": null
+          },
+          "createdAt": 1795984712870,
+          "executeAfter": 1795984712869,
+          "executionId": "Rybc:1:2",
+          "workspaceId": "W9Sw"
+        }
+      },
+      "cacheConfig": null,
+      "cacheKey": null,
+      "concurrency": null,
+      "createdAt": 1795984712845,
+      "executions": {
+        "2": {
+          "assets": {},
+          "assignedAt": 1795984712870,
+          "checkpoints": {
+            "after": {},
+            "before": {}
+          },
+          "children": [],
+          "completedAt": 1795984713322,
+          "completion": {
+            "kind": "succeeded",
+            "successor": null
+          },
+          "createdAt": 1795984712870,
+          "createdBy": null,
+          "dependencies": {},
+          "executeAfter": 1795984712869,
+          "executionId": "Rybc:1:2",
+          "groups": {},
+          "inputs": {},
+          "metrics": {},
+          "published": {},
+          "result": {
+            "createdBy": null,
+            "type": "value",
+            "value": {
+              "data": {
+                "answer": 42
+              },
+              "references": [],
+              "type": "raw"
+            }
+          },
+          "resultAt": 1795984713322,
+          "workspaceId": "W9Sw"
+        }
+      },
+      "group": null,
+      "memoKey": null,
+      "module": "test",
+      "parentId": null,
+      "recurrent": false,
+      "requires": {},
+      "retries": {
+        "backoffMaxMs": 0,
+        "backoffMinMs": 0,
+        "limit": 1
+      },
+      "stepNumber": 1,
+      "streams": {},
+      "target": "main",
+      "timeoutMs": 60000,
+      "type": "workflow"
+    }
+  }
+}

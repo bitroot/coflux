@@ -1,0 +1,24 @@
+{
+  "id": 1,
+  "method": "catalog_publish",
+  "params": {
+    "execution_id": "Rfnw:10:1",
+    "path": "cap/one",
+    "value": {
+      "type": "inline",
+      "format": "json",
+      "value": {
+        "type": "dict",
+        "items": [
+          "k",
+          [
+            1,
+            2.5,
+            null
+          ]
+        ]
+      },
+      "references": []
+    }
+  }
+}

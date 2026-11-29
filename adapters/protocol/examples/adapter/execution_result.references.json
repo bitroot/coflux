@@ -1,0 +1,23 @@
+{
+  "method": "execution_result",
+  "params": {
+    "execution_id": "RpmP:1:1",
+    "result": {
+      "type": "inline",
+      "format": "json",
+      "value": {
+        "type": "ref",
+        "index": 0
+      },
+      "references": [
+        [
+          "asset",
+          "ALv5YrnqfRWZG9ydV",
+          "greeting",
+          1,
+          5
+        ]
+      ]
+    }
+  }
+}

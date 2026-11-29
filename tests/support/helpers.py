@@ -1,4 +1,5 @@
-"""Shared helpers for tests that manage workers directly."""
+"""Shared helpers: polling for results, reading topics, calling the engine's
+API, and running a worker against the stand-in adapter."""
 
 import hashlib
 import json
@@ -10,9 +11,9 @@ import urllib.request
 from contextlib import contextmanager
 
 from . import cli
+from .engine import SUPER_TOKEN
 from .executor import Executor
 from .manifest import manifest
-from .engine import SUPER_TOKEN
 
 ADAPTER_SCRIPT = os.path.join(os.path.dirname(__file__), "adapter.py")
 
@@ -52,10 +53,8 @@ def workspace_id(host, name="default"):
     )
 
 
-def api_post(port, project_id, path, token=None, body=None):
+def api_post(port, project_id, path, body=None):
     """POST to an engine management API endpoint, returning the decoded reply."""
-    if token is None:
-        token = SUPER_TOKEN
     url = f"http://{project_id}.localhost:{port}/api/{path}"
     req = urllib.request.Request(
         url,
@@ -63,7 +62,7 @@ def api_post(port, project_id, path, token=None, body=None):
         data=json.dumps(body if body is not None else {}).encode(),
         headers={
             "Content-Type": "application/json",
-            "Authorization": f"Bearer {token}",
+            "Authorization": f"Bearer {SUPER_TOKEN}",
         },
     )
     with urllib.request.urlopen(req, timeout=10) as resp:
@@ -71,17 +70,15 @@ def api_post(port, project_id, path, token=None, body=None):
     return json.loads(content) if content else {}
 
 
-def put_blob(port, project_id, content, token=None):
+def put_blob(port, project_id, content):
     """Store a blob the way a browser would: PUT to its own content hash."""
-    if token is None:
-        token = SUPER_TOKEN
     key = hashlib.sha256(content).hexdigest()
     url = f"http://{project_id}.localhost:{port}/blobs/{key}"
     req = urllib.request.Request(
         url,
         method="PUT",
         data=content,
-        headers={"Authorization": f"Bearer {token}"},
+        headers={"Authorization": f"Bearer {SUPER_TOKEN}"},
     )
     urllib.request.urlopen(req, timeout=10)
     return key
@@ -94,17 +91,13 @@ def managed_worker(
     worker_dir,
     workspace="default",
     concurrency=1,
-    modules=None,
     provides=None,
-    accepts=None,
 ):
     """Start a worker with an executor and clean up on exit.
 
     Yields an Executor. The caller is responsible for interacting
     with the executor and polling for results.
     """
-    if modules is None:
-        modules = ["test"]
     worker_dir.mkdir(exist_ok=True)
     socket_path = str(worker_dir / "executor.sock")
     manifest_path = str(worker_dir / "manifest.json")
@@ -119,14 +112,13 @@ def managed_worker(
         f"python3,{ADAPTER_SCRIPT},--manifest,{manifest_path},--socket,{socket_path}"
     )
     worker_proc = cli.worker(
-        modules,
+        ["test"],
         adapter,
         concurrency=concurrency,
         provides=provides,
-        accepts=accepts,
         host=host,
         workspace=workspace,
-        env_vars={"logs_store_flush_interval": "0"},
+        env_vars={"logs_flush_interval": "0s"},
     )
 
     def worker_stderr():

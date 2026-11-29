@@ -1,0 +1,21 @@
+{
+  "DXYwVryslzJ5": {
+    "accepts": {},
+    "concurrency": 4,
+    "connected": true,
+    "createdBy": null,
+    "executing": 0,
+    "executions": 5,
+    "poolName": null,
+    "provides": {},
+    "targets": {
+      "test": [
+        "asks",
+        "item",
+        "main",
+        "producer"
+      ]
+    },
+    "workerState": null
+  }
+}

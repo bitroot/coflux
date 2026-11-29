@@ -1,0 +1,12 @@
+{
+  "method": "execution_error",
+  "params": {
+    "execution_id": "R5kQ:2:1",
+    "error": {
+      "type": "builtins.RuntimeError",
+      "message": "not worth retrying",
+      "traceback": "Traceback (most recent call last):\n  File \"/home/user/project/conformance/__init__.py\", line 101, in fail_unretryable\n    raise RuntimeError(\"not worth retrying\")\nRuntimeError: not worth retrying\n",
+      "retryable": false
+    }
+  }
+}

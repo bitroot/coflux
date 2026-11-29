@@ -12,7 +12,6 @@ import os
 import socket
 import sys
 import threading
-import time
 
 
 def _hosted(module, names):
@@ -20,12 +19,6 @@ def _hosted(module, names):
 
 
 def discover(args):
-    # --discover-delay stands in for a worker that is slow to start: a big
-    # import, or an image still being pulled. The worker has a session
-    # from the moment the engine launches it, but can't say what it runs
-    # until this returns.
-    if args.discover_delay:
-        time.sleep(args.discover_delay)
     with open(args.manifest) as f:
         manifest = json.load(f)
     if args.modules:
@@ -43,11 +36,11 @@ def execute(args):
     stdout_fd = sys.stdout.buffer.fileno()
 
     # Exit when EITHER direction ends:
-    #   * stdin closes — the CLI's old pattern (break loop, Wait, close stdin).
-    #   * the test's socket closes — the new pattern, simulating the real
-    #     adapter exiting after its task finishes. The CLI's post-fix receive
-    #     loop stays open until EOF on adapter stdout, so mock-side socket
-    #     close is how tests signal "this execution's work is done".
+    #   * stdin closes — the CLI is done with this adapter.
+    #   * the test's socket closes — standing in for the real adapter exiting
+    #     after its task finishes. The CLI keeps receiving until EOF on the
+    #     adapter's stdout, so closing the socket is how tests signal "this
+    #     execution's work is done".
     done = threading.Event()
 
     def stdin_to_socket():
@@ -86,7 +79,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--manifest", required=True)
     parser.add_argument("--socket")
-    parser.add_argument("--discover-delay", type=float, default=0)
     parser.add_argument("command", choices=["discover", "execute"])
     parser.add_argument("modules", nargs="*")
     args = parser.parse_args()

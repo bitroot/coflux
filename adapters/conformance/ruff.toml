@@ -1,0 +1,4 @@
+# The driver is imported by its bare name, which ruff would otherwise sort as
+# first- or third-party depending on the directory it runs from.
+[lint.isort]
+known-first-party = ["driver"]

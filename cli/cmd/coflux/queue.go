@@ -70,7 +70,7 @@ func parseQueueEntries(data map[string]any) []queueEntry {
 		entries = append(entries, entry)
 	}
 	sort.Slice(entries, func(i, j int) bool {
-		return entries[i].id < entries[j].id
+		return compareIDs(entries[i].id, entries[j].id) < 0
 	})
 	return entries
 }

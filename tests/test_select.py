@@ -1,4 +1,10 @@
-"""A suspended select wakes on whichever handle resolves first."""
+"""End-to-end tests for select.
+
+These check that the CLI carries a select over several kinds of handle
+between an adapter and the engine in both directions, including one that
+suspends and the successor that resumes it. The engine's decisions about
+select are tested in the engine's own suite, and the CLI's in its own.
+"""
 
 import time
 
@@ -7,8 +13,11 @@ from support.manifest import task, workflow
 
 
 def test_suspended_select_wakes_on_any_handle(worker):
-    """Select is first-wins, and that holds across a suspension: the
-    successor is gated on the group as a whole, not on every member."""
+    """A select that suspends on an input and a child resumes when the child finishes, though the input is unanswered.
+
+    The successor's select over the same handles names the child as the
+    winner, by its place among them.
+    """
     targets = [workflow("test", "main"), task("test", "child")]
 
     with worker(targets, concurrency=2) as ctx:
@@ -27,15 +36,19 @@ def test_suspended_select_wakes_on_any_handle(worker):
         )
         msg["id"] = 999
         ex.conn.send(msg)
-        time.sleep(0.5)
+
+        successor = f"{resp['stepId']}:2"
+        deadline = time.time() + 10
+        while successor not in ctx.queue():
+            assert time.time() < deadline, "successor never queued"
+            time.sleep(0.05)
 
         child_ex = ctx.executor.next_execute()
         assert child_ex.target == "child"
         child_ex.conn.complete(child_ex.execution_id, value="child done")
 
-        # The input is still unanswered, but the child finishing is enough.
         resumed = ctx.executor.next_execute()
-        assert resumed.execution_id == f"{resp['stepId']}:2"
+        assert resumed.execution_id == successor
         result = resumed.conn.select(
             resumed.execution_id,
             [protocol.input_handle(input_id), protocol.execution_handle(child)],

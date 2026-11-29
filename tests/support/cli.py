@@ -2,16 +2,21 @@ import json
 import os
 import subprocess
 
-_COFLUX_BIN = os.environ.get("COFLUX_BIN", "coflux")
+_bin = os.environ.get("COFLUX_BIN", "coflux")
+# A path is taken from where the suite is run, as some workers start elsewhere.
+BIN = os.path.abspath(_bin) if os.sep in _bin else _bin
 
 
 def _build_env(env_vars=None):
     """Build a clean subprocess env, optionally with extra COFLUX_ variables.
 
-    Keys like "logs_store_flush_interval" are translated to
-    "COFLUX_LOGS_STORE_FLUSH_INTERVAL". PATH is always included.
+    Keys like "logs_flush_interval" are translated to
+    "COFLUX_LOGS_FLUSH_INTERVAL". PATH is always included.
     """
     env = {"PATH": os.environ["PATH"]}
+    # A CLI built with coverage writes its counters here.
+    if "GOCOVERDIR" in os.environ:
+        env["GOCOVERDIR"] = os.environ["GOCOVERDIR"]
     if env_vars:
         for key, value in env_vars.items():
             env[f"COFLUX_{key.upper()}"] = value
@@ -24,10 +29,9 @@ def _coflux(
     workspace="default",
     output="json",
     env_vars=None,
-    timeout=30,
     input=None,
 ):
-    cmd = [_COFLUX_BIN]
+    cmd = [BIN]
     if host:
         cmd.extend(["--host", host])
     if workspace:
@@ -41,27 +45,15 @@ def _coflux(
         text=True,
         env=_build_env(env_vars),
         check=True,
-        timeout=timeout,
+        timeout=30,
         input=input,
     )
 
 
-def submit(
-    target,
-    *arguments,
-    idempotency_key=None,
-    catalog=None,
-    host=None,
-    workspace="default",
-):
-    args = ["submit", "--no-wait"]
-    if idempotency_key:
-        args.extend(["--idempotency-key", idempotency_key])
-    if catalog:
-        args.extend(["--catalog", catalog])
-    args.append(target)
-    args.extend(arguments)
-    result = _coflux(*args, host=host, workspace=workspace)
+def submit(target, *arguments, host=None, workspace="default"):
+    result = _coflux(
+        "submit", "--no-wait", target, *arguments, host=host, workspace=workspace
+    )
     return json.loads(result.stdout)
 
 
@@ -77,19 +69,11 @@ def runs_inspect(run_id, host=None, workspace="default"):
     return json.loads(result.stdout)
 
 
-def runs_rerun(step_id, catalog=None, host=None, workspace="default"):
-    args = ["runs", "rerun", "--no-wait"]
-    if catalog:
-        args.extend(["--catalog", catalog])
-    args.append(step_id)
-    result = _coflux(*args, host=host, workspace=workspace)
-    return json.loads(result.stdout)
-
-
-def runs_cancel(execution_id, host=None, workspace="default"):
-    _coflux(
-        "runs", "cancel", str(execution_id), host=host, workspace=workspace, output=None
+def runs_rerun(step_id, host=None, workspace="default"):
+    result = _coflux(
+        "runs", "rerun", "--no-wait", step_id, host=host, workspace=workspace
     )
+    return json.loads(result.stdout)
 
 
 def queue(host=None, workspace="default"):
@@ -104,18 +88,6 @@ def workspaces_create(name, base=None, host=None, workspace="default"):
     _coflux(*args, host=host, workspace=workspace, output=None)
 
 
-def workspaces_pause(host=None, workspace="default"):
-    _coflux("workspaces", "pause", host=host, workspace=workspace, output=None)
-
-
-def workspaces_resume(host=None, workspace="default"):
-    _coflux("workspaces", "resume", host=host, workspace=workspace, output=None)
-
-
-def workspaces_archive(host=None, workspace="default"):
-    _coflux("workspaces", "archive", host=host, workspace=workspace, output=None)
-
-
 def manifests_register(*modules, adapter=None, host=None, workspace="default"):
     args = ["manifests"]
     if adapter:
@@ -123,20 +95,6 @@ def manifests_register(*modules, adapter=None, host=None, workspace="default"):
     args.append("register")
     args.extend(modules)
     _coflux(*args, host=host, workspace=workspace, output=None)
-
-
-def manifests_discover(*modules, adapter=None, host=None, workspace="default"):
-    args = ["manifests"]
-    if adapter:
-        args.extend(["--adapter", adapter])
-    args.append("discover")
-    args.extend(modules)
-    result = _coflux(*args, host=host, workspace=workspace)
-    return json.loads(result.stdout)
-
-
-def manifests_archive(module, host=None, workspace="default"):
-    _coflux("manifests", "archive", module, host=host, workspace=workspace, output=None)
 
 
 def manifests_inspect(host=None, workspace="default"):
@@ -173,20 +131,11 @@ def catalog_inspect(path, host=None, workspace="default"):
     return json.loads(result.stdout)
 
 
-def catalog_publish(path, value=None, asset_id=None, host=None, workspace="default"):
-    """Publish a JSON ``value`` or an existing asset (``asset_id``) at a path."""
-    args = ["catalog", "publish", path]
-    if asset_id is not None:
-        args.extend(["--asset", asset_id])
-    else:
-        args.append(json.dumps(value))
-    result = _coflux(*args, host=host, workspace=workspace)
-    return json.loads(result.stdout)
-
-
-def catalog_get(ref, host=None, workspace="default"):
-    """The version at ``path`` or ``path@n``, with its value, as JSON."""
-    result = _coflux("catalog", "get", ref, host=host, workspace=workspace)
+def catalog_publish(path, asset_id, host=None, workspace="default"):
+    """Publish an existing asset at a path."""
+    result = _coflux(
+        "catalog", "publish", path, "--asset", asset_id, host=host, workspace=workspace
+    )
     return json.loads(result.stdout)
 
 
@@ -216,11 +165,6 @@ def blobs_get(key, output_path, host=None, workspace="default"):
     )
 
 
-def inputs_inspect(input_id, host=None, workspace="default"):
-    result = _coflux("inputs", "inspect", str(input_id), host=host, workspace=workspace)
-    return json.loads(result.stdout)
-
-
 def inputs_respond(input_id, value, host=None, workspace="default"):
     _coflux(
         "inputs",
@@ -233,41 +177,14 @@ def inputs_respond(input_id, value, host=None, workspace="default"):
     )
 
 
-def inputs_dismiss(input_id, host=None, workspace="default"):
-    _coflux(
-        "inputs",
-        "dismiss",
-        str(input_id),
-        host=host,
-        workspace=workspace,
-        output=None,
-    )
-
-
-def logs_get(
-    run_id,
-    step_attempt=None,
-    from_ts=None,
-    host=None,
-    workspace="default",
-    json_output=True,
-):
-    args = ["logs", run_id]
-    if step_attempt:
-        args.append(step_attempt)
-    if from_ts is not None:
-        args.extend(["--from", str(from_ts)])
-    result = _coflux(
-        *args, host=host, workspace=workspace, output="json" if json_output else None
-    )
-    if json_output:
-        return json.loads(result.stdout)
-    return result.stdout
+def logs_get(run_id, host=None, workspace="default"):
+    result = _coflux("logs", run_id, host=host, workspace=workspace)
+    return json.loads(result.stdout)
 
 
 def logs_follow(run_id, host=None, workspace="default"):
     """Follow a run's logs, as a process that writes an entry a line as JSON."""
-    cmd = [_COFLUX_BIN]
+    cmd = [BIN]
     if host:
         cmd.extend(["--host", host])
     if workspace:
@@ -281,28 +198,21 @@ def logs_follow(run_id, host=None, workspace="default"):
 def _pools_set_args(
     modules=None,
     provides=None,
-    accepts=None,
     process_dir=None,
-    docker_image=None,
     adapter=None,
     concurrency=None,
     idle_timeout=None,
     env=None,
 ):
-    """Build --set/--modules/--provides/--accepts args for pool create/update."""
+    """Build --set/--modules/--provides args for pool create/update."""
     args = []
     if modules:
         args.extend(["--modules", ",".join(modules)])
     if provides:
         for key, values in provides.items():
             args.extend(["--provides", ",".join(f"{key}:{v}" for v in values)])
-    if accepts:
-        for key, values in accepts.items():
-            args.extend(["--accepts", ",".join(f"{key}:{v}" for v in values)])
     if process_dir:
         args.extend(["--set", f"directory={process_dir}"])
-    if docker_image:
-        args.extend(["--set", f"image={docker_image}"])
     if adapter:
         args.extend(["--set", f"adapter={json.dumps(adapter)}"])
     if concurrency:
@@ -320,11 +230,8 @@ def pools_create(
     type,
     modules=None,
     provides=None,
-    accepts=None,
     process_dir=None,
-    docker_image=None,
     adapter=None,
-    concurrency=None,
     idle_timeout=None,
     env=None,
     sets=(),
@@ -336,11 +243,8 @@ def pools_create(
         _pools_set_args(
             modules=modules,
             provides=provides,
-            accepts=accepts,
             process_dir=process_dir,
-            docker_image=docker_image,
             adapter=adapter,
-            concurrency=concurrency,
             idle_timeout=idle_timeout,
             env=env,
         )
@@ -350,34 +254,9 @@ def pools_create(
     _coflux(*args, host=host, workspace=workspace, output=None)
 
 
-def pools_update(
-    name,
-    modules=None,
-    provides=None,
-    accepts=None,
-    process_dir=None,
-    docker_image=None,
-    adapter=None,
-    concurrency=None,
-    idle_timeout=None,
-    env=None,
-    host=None,
-    workspace="default",
-):
+def pools_update(name, concurrency=None, env=None, host=None, workspace="default"):
     args = ["pools", "update", name]
-    args.extend(
-        _pools_set_args(
-            modules=modules,
-            provides=provides,
-            accepts=accepts,
-            process_dir=process_dir,
-            docker_image=docker_image,
-            adapter=adapter,
-            concurrency=concurrency,
-            idle_timeout=idle_timeout,
-            env=env,
-        )
-    )
+    args.extend(_pools_set_args(concurrency=concurrency, env=env))
     _coflux(*args, host=host, workspace=workspace, output=None)
 
 
@@ -400,14 +279,6 @@ def pools_launches(name, host=None, workspace="default"):
     return json.loads(result.stdout)
 
 
-def pools_enable(name, host=None, workspace="default"):
-    _coflux("pools", "enable", name, host=host, workspace=workspace, output=None)
-
-
-def pools_disable(name, host=None, workspace="default"):
-    _coflux("pools", "disable", name, host=host, workspace=workspace, output=None)
-
-
 def pools_export(host=None, workspace="default"):
     result = _coflux("pools", "export", host=host, workspace=workspace, output=None)
     return result.stdout
@@ -419,40 +290,16 @@ def secrets_set(name, value, workspaces, host=None, workspace="default"):
     _coflux(*args, host=host, workspace=workspace, output=None, input=value)
 
 
-def secrets_list(host=None, workspace="default"):
-    result = _coflux("secrets", "list", host=host, workspace=workspace)
-    return json.loads(result.stdout)
-
-
-def secrets_delete(name, workspaces, host=None, workspace="default"):
-    args = ["secrets", "delete", name, "--workspaces", workspaces]
-    _coflux(*args, host=host, workspace=workspace, output=None)
-
-
-def pools_import(path, host=None, workspace="default"):
-    _coflux(
-        "pools",
-        "import",
-        str(path),
-        "--yes",
-        host=host,
-        workspace=workspace,
-        output=None,
-    )
-
-
 def worker(
     modules,
     adapter,
     concurrency=1,
     provides=None,
-    accepts=None,
     host=None,
     workspace="default",
     env_vars=None,
-    log_level=None,
 ):
-    cmd = [_COFLUX_BIN]
+    cmd = [BIN]
     if host:
         cmd.extend(["--host", host])
     if workspace:
@@ -467,14 +314,9 @@ def worker(
             str(concurrency),
         ]
     )
-    if log_level:
-        cmd.extend(["--log-level", log_level])
     if provides:
         for key, values in provides.items():
             cmd.extend(["--provides", ",".join(f"{key}:{v}" for v in values)])
-    if accepts:
-        for key, values in accepts.items():
-            cmd.extend(["--accepts", ",".join(f"{key}:{v}" for v in values)])
     cmd.extend(modules)
     return subprocess.Popen(
         cmd, env=_build_env(env_vars), stdout=subprocess.PIPE, stderr=subprocess.PIPE

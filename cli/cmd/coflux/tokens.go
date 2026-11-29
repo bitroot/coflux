@@ -2,6 +2,7 @@ package main
 
 import (
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -41,6 +42,14 @@ func runTokensList(cmd *cobra.Command, args []string) error {
 		fmt.Println("No tokens found.")
 		return nil
 	}
+
+	sort.Slice(tokens, func(i, j int) bool {
+		ci, cj := getInt64(tokens[i], "createdAt"), getInt64(tokens[j], "createdAt")
+		if ci != cj {
+			return ci < cj
+		}
+		return getString(tokens[i], "externalId") < getString(tokens[j], "externalId")
+	})
 
 	var rows [][]string
 	for _, t := range tokens {

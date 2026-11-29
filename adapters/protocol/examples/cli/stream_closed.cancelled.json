@@ -1,0 +1,8 @@
+{
+  "method": "stream_closed",
+  "params": {
+    "execution_id": "R5kQ:3:1",
+    "subscription_id": 0,
+    "reason": "cancelled"
+  }
+}

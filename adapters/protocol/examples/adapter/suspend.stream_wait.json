@@ -1,0 +1,11 @@
+{
+  "id": 3,
+  "method": "suspend",
+  "params": {
+    "execution_id": "Rwb2:3:2",
+    "stream_wait": {
+      "stream_id": "Rwb2:2_0",
+      "sequence": 1
+    }
+  }
+}

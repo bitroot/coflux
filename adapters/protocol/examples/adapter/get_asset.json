@@ -1,0 +1,8 @@
+{
+  "id": 1,
+  "method": "get_asset",
+  "params": {
+    "execution_id": "Rfnw:9:1",
+    "asset_id": "AsQpxWPYMF3xkPBs7"
+  }
+}

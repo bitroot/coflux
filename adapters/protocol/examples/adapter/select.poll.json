@@ -1,0 +1,15 @@
+{
+  "id": 6,
+  "method": "select",
+  "params": {
+    "execution_id": "Rfnw:12:1",
+    "handles": [
+      {
+        "type": "execution",
+        "id": "Rfnw:14:1"
+      }
+    ],
+    "suspend": false,
+    "timeout_ms": 0
+  }
+}

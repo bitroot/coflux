@@ -1,0 +1,128 @@
+{
+  "targets": [
+    {
+      "module": "conformance",
+      "name": "add",
+      "type": "workflow",
+      "parameters": [
+        {
+          "name": "a",
+          "annotation": null,
+          "default": null
+        },
+        {
+          "name": "b",
+          "annotation": null,
+          "default": "2"
+        }
+      ],
+      "instruction": "Adds two numbers."
+    },
+    {
+      "module": "conformance",
+      "name": "configured",
+      "type": "task",
+      "parameters": [
+        {
+          "name": "x",
+          "annotation": null,
+          "default": null
+        },
+        {
+          "name": "y",
+          "annotation": null,
+          "default": null
+        }
+      ],
+      "wait_for": [
+        1
+      ],
+      "cache": {
+        "params": [
+          0
+        ],
+        "max_age_ms": 60000,
+        "namespace": "ns",
+        "version": "v1"
+      },
+      "retries": {
+        "limit": 3,
+        "backoff_min_ms": 1000,
+        "backoff_max_ms": 10000
+      },
+      "defer": {
+        "params": [
+          0
+        ]
+      },
+      "delay_ms": 5000,
+      "memo": true,
+      "requires": {
+        "region": [
+          "eu"
+        ]
+      },
+      "timeout_ms": 30000,
+      "concurrency": {
+        "limit": 2,
+        "params": [
+          0
+        ],
+        "namespace": "pool"
+      }
+    },
+    {
+      "module": "conformance",
+      "name": "produce",
+      "type": "task",
+      "parameters": [
+        {
+          "name": "n",
+          "annotation": null,
+          "default": null
+        }
+      ],
+      "streams": {
+        "buffer": 0
+      }
+    },
+    {
+      "module": "conformance",
+      "name": "produce_forever",
+      "type": "task",
+      "parameters": [],
+      "streams": {
+        "buffer": 5,
+        "timeout_ms": 250
+      }
+    },
+    {
+      "module": "conformance",
+      "name": "produce_unbounded",
+      "type": "task",
+      "parameters": [
+        {
+          "name": "n",
+          "annotation": null,
+          "default": null
+        }
+      ],
+      "streams": {
+        "buffer": null
+      }
+    },
+    {
+      "module": "conformance",
+      "name": "recurring",
+      "type": "task",
+      "parameters": [],
+      "recurrent": true
+    },
+    {
+      "module": "conformance.nested",
+      "name": "leaf",
+      "type": "task",
+      "parameters": []
+    }
+  ]
+}
