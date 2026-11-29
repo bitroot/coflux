@@ -31,6 +31,7 @@ Fixes:
 
 - Sends each target's timeout from `manifests register`.
 - Prints the right dates in `inputs list` and `inputs inspect`.
+- Lists inputs newest first in `inputs list`, with each one's title in place of two columns that were always empty.
 
 ## 0.12.0
 

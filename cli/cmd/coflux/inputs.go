@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"sort"
 
 	"github.com/spf13/cobra"
 )
@@ -32,8 +33,8 @@ var inputsListCmd = &cobra.Command{
 	Long: `List inputs with active dependencies (executions waiting for a response).
 
 With --all, the workspace's most recent other inputs are listed too: those that
-have been responded to, dismissed or cancelled, and those that are unanswered
-with nothing waiting on them.`,
+have been responded to, dismissed or cancelled, and those that are inactive
+(unanswered, with nothing waiting on them).`,
 	RunE: runInputsList,
 }
 
@@ -58,7 +59,7 @@ func inputState(entry map[string]any) string {
 	if active, _ := entry["active"].(bool); active {
 		return "pending"
 	}
-	return "not waited on"
+	return "inactive"
 }
 
 func runInputsList(cmd *cobra.Command, args []string) error {
@@ -113,32 +114,39 @@ func runInputsList(cmd *cobra.Command, args []string) error {
 		return nil
 	}
 
-	var rows [][]string
-	for id, v := range data {
-		entry, ok := v.(map[string]any)
-		if !ok {
-			continue
+	// Newest first.
+	ids := make([]string, 0, len(data))
+	for id := range data {
+		ids = append(ids, id)
+	}
+	createdAt := func(id string) int64 {
+		return getInt64(data[id].(map[string]any), "createdAt")
+	}
+	sort.Slice(ids, func(i, j int) bool {
+		if createdAt(ids[i]) != createdAt(ids[j]) {
+			return createdAt(ids[i]) > createdAt(ids[j])
 		}
-		runID := getString(entry, "runId")
-		executionID := getString(entry, "executionId")
-		key := getString(entry, "key")
-		createdAt := getInt64(entry, "createdAt")
+		return ids[i] < ids[j]
+	})
+
+	var rows [][]string
+	for _, id := range ids {
+		entry := data[id].(map[string]any)
+		title := getString(entry, "title")
+		if title == "" {
+			title = "-"
+		}
 		requires := ""
 		if r, ok := entry["requires"].(map[string]any); ok {
 			requires = formatTagSet(r)
 		}
 
-		if key == "" {
-			key = "-"
-		}
-
 		row := []string{
 			id,
-			runID,
-			executionID,
-			key,
+			title,
+			getString(entry, "runId"),
 			requires,
-			formatMillis(createdAt),
+			formatMillis(createdAt(id)),
 		}
 		if inputsListAll {
 			row = append(row, inputState(entry))
@@ -146,7 +154,7 @@ func runInputsList(cmd *cobra.Command, args []string) error {
 		rows = append(rows, row)
 	}
 
-	headers := []string{"ID", "Run", "Execution", "Key", "Requires", "Created"}
+	headers := []string{"ID", "Title", "Run", "Requires", "Created"}
 	if inputsListAll {
 		headers = append(headers, "State")
 	}
