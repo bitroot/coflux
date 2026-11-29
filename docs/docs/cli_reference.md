@@ -47,6 +47,17 @@ coflux submit --requires gpu:A100 --memo myapp/train '"config"'
 
 ## `coflux runs`
 
+### `coflux runs list`
+
+List the runs most recently started in the workspace, across its workflows, newest first. The engine lists the latest 100, which is what the filters apply to.
+
+A run's status is `running` or `queued` while anything of it is unfinished. After that it's how its first step ended: `completed`, `errored`, `aborted` or `cancelled`.
+
+| Flag | Description |
+|------|-------------|
+| `--module` | Only runs of this module's workflows |
+| `--status` | Only runs with this status |
+
 ### `coflux runs inspect <run-id>`
 
 Inspect a run (target, status, timestamps, step/execution counts).
