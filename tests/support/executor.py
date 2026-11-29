@@ -255,7 +255,15 @@ class ExecutorConnection:
         msg = protocol.suspend_request(
             None, execution_id, execute_after, stream_wait, catalog_wait
         )
-        return self._request(msg)
+        try:
+            return self._request(msg)
+        except ConnectionError:
+            # The engine aborts a suspended execution straight away, and the
+            # abort can close this connection before the CLI's reply is
+            # written. Either way the suspension was recorded — the CLI only
+            # forwards it after flushing checkpoints — so, like the real
+            # adapter, treat being killed as confirmation.
+            return None
 
     def checkpoint_set(self, execution_id, **values):
         """Set one or more checkpoints (plain JSON values)."""
