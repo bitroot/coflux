@@ -387,10 +387,16 @@ def test_inputs_topics(worker):
         ex = ctx.executor.next_execute()
         input_id = ex.conn.submit_input(ex.execution_id, "Name?")
 
-        assert inputs() == {}
+        # It's listed from when it's asked, though nothing is waiting on it yet.
+        entry = inputs()[input_id]
+        assert entry["runId"] == run_id
+        assert entry["title"] is None
+        assert entry["requires"] == {}
+        assert isinstance(entry["createdAt"], int)
+        assert entry["active"] is False
+        assert entry["response"] is None
 
-        # Waiting on the input makes it active until it is answered and the
-        # execution that waited has finished.
+        # Waiting on the input makes it active until it is answered.
         resolved = {}
         thread = threading.Thread(
             target=lambda: resolved.update(
@@ -398,16 +404,19 @@ def test_inputs_topics(worker):
             )
         )
         thread.start()
-        entry = wait_for(lambda: inputs().get(input_id))
-        assert entry["runId"] == run_id
-        assert entry["title"] is None
-        assert entry["requires"] == {}
-        assert isinstance(entry["createdAt"], int)
+        wait_for(lambda: True if inputs()[input_id]["active"] else None)
+        assert inputs()[input_id]["response"] is None
 
+        # Once answered it stays listed, with who answered and when, but not
+        # the answer itself.
         cli.inputs_respond(input_id, "Alice", host=ctx.host)
         thread.join(timeout=5)
         assert resolved["value"] == "Alice"
-        wait_for(lambda: True if inputs() == {} else None)
+        response = wait_for(lambda: inputs()[input_id]["response"])
+        assert response["type"] == "value"
+        assert isinstance(response["createdAt"], int)
+        assert "value" not in response
+        assert inputs()[input_id]["active"] is False
 
         ex.conn.complete(ex.execution_id, value="done")
         assert ctx.result(run_id)["value"]["data"] == "done"
