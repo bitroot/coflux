@@ -239,7 +239,7 @@ See [pools](./pools.md) for launcher-specific fields.
 
 | Command | Description |
 |---------|-------------|
-| `inputs list` | List pending inputs (`--run` to filter by run ID) |
+| `inputs list` | List pending inputs (`--run` to filter by run ID, `--all` to include recent inputs that aren't pending) |
 | `inputs inspect <input-id>` | Show a prompt's template, schema, and current state |
 | `inputs respond <input-id> <value>` | Submit a response (value as JSON) |
 | `inputs dismiss <input-id>` | Dismiss a prompt |

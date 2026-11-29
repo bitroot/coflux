@@ -165,13 +165,19 @@ export function submitInput(
   const submitter: [number, number] = [from.step, from.attempt];
 
   if (request.key !== null) {
+    // One asked here, whatever's come of it, or one that's been answered in a
+    // workspace this inherits from: an answer is inherited, as a result is, but
+    // a question that's still open there is that workspace's to answer.
     const chain = state.chain(workspaceId);
     const row = state.sql.get<Row>(
       `SELECT i.*, r.external_id AS run FROM inputs i JOIN runs r ON r.id = i.run_id
-       WHERE i.run_id = ? AND i.key = ? AND i.workspace_id IN (${chain.map(() => "?").join(", ")})
+       WHERE i.run_id = ? AND i.key = ?
+         AND (i.workspace_id = ? OR (i.response IS NOT NULL
+           AND i.workspace_id IN (${chain.map(() => "?").join(", ")})))
        ORDER BY i.created_at DESC, i.number DESC LIMIT 1`,
       from.runId,
       request.key,
+      workspaceId,
       ...chain,
     );
     if (row) {
@@ -208,7 +214,14 @@ export function submitInput(
     state.now(),
   );
   state.touchStep(from.run, from.step);
+  // It's listed from now, though nothing's waiting on it yet.
+  touchWorkspace(state, workspaceId);
   return { id: inputId(from.run, number) };
+}
+
+function touchWorkspace(state: State, workspaceId: number): void {
+  const workspace = state.workspaces.get(workspaceId);
+  if (workspace) state.topics.touch(`workspaces/${workspace.externalId}/inputs`);
 }
 
 // What `select` reports for an input. Null while it's unanswered.
@@ -289,8 +302,7 @@ function answer(state: State, input: Input, response: Response): void {
 // steps that asked it or waited on it.
 function touchInput(state: State, input: Input): void {
   state.topics.touch(`inputs/${input.id}`);
-  const workspace = state.workspaces.get(input.workspaceId);
-  if (workspace) state.topics.touch(`workspaces/${workspace.externalId}/inputs`);
+  touchWorkspace(state, input.workspaceId);
   for (const [step] of input.submitters) state.touchStep(input.run, step);
   for (const dependent of input.dependents) {
     const { run, step } = parseExecutionId(dependent);
@@ -362,12 +374,42 @@ export function inputValue(state: State, id: string, withActive: boolean): Json 
   return value;
 }
 
-// The workspace's unanswered inputs that something unfinished is waiting on.
-// Found from the unfinished executions, so it follows active work, not history.
+// How many inputs a workspace lists besides those that are being waited on.
+const MAX_RECENT_INPUTS = 50;
+
+// When an input was last of interest: when it was answered, or else asked.
+const settledAt = (input: Input) => input.response?.createdAt ?? input.createdAt;
+
+// The inputs asked in a workspace: every unanswered one that something
+// unfinished is waiting on, which are the ones to be answered, and then the
+// most recent of the rest. Those are the answered ones (without their values,
+// which the input's own topic has), by when they were answered, and the
+// unanswered ones that nothing's waiting on: not yet, or not any more, as
+// what asked has ended without an answer. An input is its own workspace's,
+// wherever what's waiting on it is running.
+//
+// The waited-on ones are found from the unfinished executions, so they follow
+// active work, and the rest from the workspace's own, a bounded number at a
+// time, so the cost of neither grows with history.
 export function workspaceInputs(state: State, workspace: string): Json | undefined {
   const id = liveWorkspaceId(state, workspace);
   if (id === undefined) return undefined;
   const value: { [id: string]: Json } = {};
+  const put = (input: Input, active: boolean) => {
+    const { response } = input;
+    value[input.id] = {
+      runId: input.run,
+      createdAt: input.createdAt,
+      title: input.details.title,
+      requires: input.details.requires,
+      active,
+      response: response && {
+        type: response.type,
+        createdAt: response.createdAt,
+        createdBy: response["createdBy"] ?? null,
+      },
+    };
+  };
   for (const { dependency } of state.sql.all<{ dependency: string }>(
     `SELECT DISTINCT d.dependency FROM executions e
      JOIN execution_dependencies d
@@ -376,12 +418,28 @@ export function workspaceInputs(state: State, workspace: string): Json | undefin
   )) {
     const input = findInput(state, dependency);
     if (!input || input.response || input.workspaceId !== id) continue;
-    value[input.id] = {
-      runId: input.run,
-      createdAt: input.createdAt,
-      title: input.details.title,
-      requires: input.details.requires,
-    };
+    put(input, true);
   }
+  const waited = Object.keys(value).length;
+  const select = `SELECT i.*, r.external_id AS run FROM inputs i JOIN runs r ON r.id = i.run_id`;
+  const answered = state.sql.all<Row>(
+    `${select} WHERE i.workspace_id = ? AND i.response IS NOT NULL
+     ORDER BY json_extract(i.response, '$.createdAt') DESC LIMIT ?`,
+    id,
+    MAX_RECENT_INPUTS,
+  );
+  // As many again as are waited on, since those are among them.
+  const unanswered = state.sql.all<Row>(
+    `${select} WHERE i.workspace_id = ? AND i.response IS NULL
+     ORDER BY i.created_at DESC LIMIT ?`,
+    id,
+    MAX_RECENT_INPUTS + waited,
+  );
+  const rest = [...answered, ...unanswered]
+    .map((row) => fromRow(row))
+    .filter((input) => !Object.hasOwn(value, input.id))
+    .sort((a, b) => settledAt(b) - settledAt(a) || b.number - a.number)
+    .slice(0, MAX_RECENT_INPUTS);
+  for (const input of rest) put(input, false);
   return value;
 }

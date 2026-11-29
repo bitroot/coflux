@@ -613,4 +613,13 @@ export const migrations: readonly string[] = [
   -- (runs_target being by target before it's by when).
   CREATE INDEX runs_workspace ON runs (workspace_id, created_at);
   `,
+  `
+  -- A workspace's most recent inputs, besides those being waited on: the
+  -- answered ones by when they were answered, which is in the response, and
+  -- the unanswered ones by when they were asked.
+  CREATE INDEX inputs_answered ON inputs (workspace_id, json_extract(response, '$.createdAt'))
+    WHERE response IS NOT NULL;
+  CREATE INDEX inputs_unanswered ON inputs (workspace_id, created_at)
+    WHERE response IS NULL;
+  `,
 ];

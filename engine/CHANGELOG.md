@@ -16,10 +16,13 @@ Enhancements:
 - Records who started each worker session (`createdBy` in the sessions topic).
 - Adds a topic of a workspace's executions by hour (`workspaces/<id>/executions`).
 - Adds a topic of a workspace's most recent runs, across its workflows (`workspaces/<id>/runs`).
+- Lists a workspace's recent inputs in its inputs topic (`workspaces/<id>/inputs`), besides those being waited on: the ones that have been answered, and the unanswered ones that nothing is waiting on. Each entry says which with `active` and `response`.
 - Closes a topic connection once its token expires or is revoked.
 
 Changes:
 
+- Takes a run's outcome, in the workflow and runs topics, from the last attempt at its first step, so that re-running it replaces the outcome it had.
+- Asks an input afresh in a workspace whose base has asked it and not had an answer. An answer given in the base is still inherited.
 - Renames duration fields to carry their unit, all in milliseconds: `delayMs`, `timeoutMs`, `maxAgeMs`, `backoffMinMs`, `backoffMaxMs` and `idleTimeoutMs`.
 - Chooses a project by its host alone. The `X-Project` header and `?project=` parameter are no longer read.
 - Follows logs and metrics over a WebSocket rather than server-sent events. `coflux logs --follow` from an earlier CLI doesn't work against this engine.

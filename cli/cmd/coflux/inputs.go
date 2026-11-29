@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"sort"
 
 	"github.com/spf13/cobra"
 )
@@ -21,17 +22,44 @@ func init() {
 
 // inputs list
 
-var inputsListRun string
+var (
+	inputsListRun string
+	inputsListAll bool
+)
 
 var inputsListCmd = &cobra.Command{
 	Use:   "list",
 	Short: "List pending inputs",
-	Long:  `List inputs with active dependencies (executions waiting for a response).`,
-	RunE:  runInputsList,
+	Long: `List inputs with active dependencies (executions waiting for a response).
+
+With --all, the workspace's most recent other inputs are listed too: those that
+have been responded to, dismissed or cancelled, and those that are inactive
+(unanswered, with nothing waiting on them).`,
+	RunE: runInputsList,
 }
 
 func init() {
 	inputsListCmd.Flags().StringVar(&inputsListRun, "run", "", "Filter by run ID")
+	inputsListCmd.Flags().BoolVar(&inputsListAll, "all", false, "Include recent inputs that aren't pending")
+}
+
+// inputState names how an input in a workspace's list stands: by its
+// response, or else by whether anything is waiting on it.
+func inputState(entry map[string]any) string {
+	if response, ok := entry["response"].(map[string]any); ok {
+		switch getString(response, "type") {
+		case "value":
+			return "responded"
+		case "dismissed":
+			return "dismissed"
+		case "cancelled":
+			return "cancelled"
+		}
+	}
+	if active, _ := entry["active"].(bool); active {
+		return "pending"
+	}
+	return "inactive"
 }
 
 func runInputsList(cmd *cobra.Command, args []string) error {
@@ -55,58 +83,82 @@ func runInputsList(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
-	// Filter by run if requested
-	if inputsListRun != "" {
-		filtered := make(map[string]any)
-		for id, v := range data {
-			if entry, ok := v.(map[string]any); ok {
-				if getString(entry, "runId") == inputsListRun {
-					filtered[id] = v
-				}
-			}
+	// The topic lists recent inputs besides the pending ones, which are left
+	// out unless asked for. Filter by run too, if requested.
+	filtered := make(map[string]any)
+	for id, v := range data {
+		entry, ok := v.(map[string]any)
+		if !ok {
+			continue
 		}
-		data = filtered
+		if !inputsListAll && inputState(entry) != "pending" {
+			continue
+		}
+		if inputsListRun != "" && getString(entry, "runId") != inputsListRun {
+			continue
+		}
+		filtered[id] = v
 	}
+	data = filtered
 
 	if isOutput("json") {
 		return outputJSON(data)
 	}
 
 	if len(data) == 0 {
-		fmt.Println("No pending inputs.")
+		if inputsListAll {
+			fmt.Println("No inputs.")
+		} else {
+			fmt.Println("No pending inputs.")
+		}
 		return nil
 	}
 
-	var rows [][]string
-	for id, v := range data {
-		entry, ok := v.(map[string]any)
-		if !ok {
-			continue
+	// Newest first.
+	ids := make([]string, 0, len(data))
+	for id := range data {
+		ids = append(ids, id)
+	}
+	createdAt := func(id string) int64 {
+		return getInt64(data[id].(map[string]any), "createdAt")
+	}
+	sort.Slice(ids, func(i, j int) bool {
+		if createdAt(ids[i]) != createdAt(ids[j]) {
+			return createdAt(ids[i]) > createdAt(ids[j])
 		}
-		runID := getString(entry, "runId")
-		executionID := getString(entry, "executionId")
-		key := getString(entry, "key")
-		createdAt := getInt64(entry, "createdAt")
+		return ids[i] < ids[j]
+	})
+
+	var rows [][]string
+	for _, id := range ids {
+		entry := data[id].(map[string]any)
+		title := getString(entry, "title")
+		if title == "" {
+			title = "-"
+		}
 		requires := ""
 		if r, ok := entry["requires"].(map[string]any); ok {
 			requires = formatTagSet(r)
 		}
 
-		if key == "" {
-			key = "-"
-		}
-
-		rows = append(rows, []string{
+		row := []string{
 			id,
-			runID,
-			executionID,
-			key,
+			title,
+			getString(entry, "runId"),
 			requires,
-			formatMillis(createdAt),
-		})
+			formatMillis(createdAt(id)),
+		}
+		if inputsListAll {
+			row = append(row, inputState(entry))
+		}
+		rows = append(rows, row)
 	}
 
-	printTable([]string{"ID", "Run", "Execution", "Key", "Requires", "Created"}, rows)
+	headers := []string{"ID", "Title", "Run", "Requires", "Created"}
+	if inputsListAll {
+		headers = append(headers, "State")
+	}
+	printTable(headers, rows)
 	return nil
 }
 

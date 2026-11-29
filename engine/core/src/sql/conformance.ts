@@ -207,6 +207,20 @@ export const cases: Case[] = [
     },
   },
   {
+    name: "an index on a value within JSON gives rows in its order",
+    run(sql) {
+      sql.run("CREATE TABLE t (a INTEGER, j TEXT)");
+      sql.run("CREATE INDEX t_at ON t (a, json_extract(j, '$.at')) WHERE j IS NOT NULL");
+      sql.run(`INSERT INTO t VALUES (1, '{"at":2}'), (1, NULL), (1, '{"at":3}'), (2, '{"at":9}')`);
+      const query = `SELECT json_extract(t.j, '$.at') AS at FROM t
+        WHERE t.a = ? AND t.j IS NOT NULL ORDER BY json_extract(t.j, '$.at') DESC`;
+      equal(sql.all(query, 1), [{ at: 3 }, { at: 2 }]);
+      const plan = sql.all<{ detail: string }>(`EXPLAIN QUERY PLAN ${query}`, 1);
+      equal(plan.some((step) => step.detail.includes("t_at")), true);
+      equal(plan.some((step) => step.detail.includes("TEMP B-TREE")), false);
+    },
+  },
+  {
     name: "refuses more than 100 bound parameters",
     run(sql) {
       const params = new Array<number>(101).fill(1);
