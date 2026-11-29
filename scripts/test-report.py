@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Run the test suites, and report on them by feature and by layer.
 
-    test-report.py run [--out DIR] [--suite NAME ...] [--coverage]
+    test-report.py run [--out DIR] [--suite NAME ...] [--coverage] [--race]
     test-report.py build [--out DIR]
 
 `run` builds the CLI into DIR, runs each selected suite with a machine-readable
@@ -9,6 +9,7 @@ reporter, keeps going past a suite that fails, and builds the report. It exits
 non-zero if any suite failed. With `--coverage` it also collects engine
 coverage (V8, reported with c8) and CLI coverage (Go), each from the
 component's own tests and, separately, from the end-to-end suite.
+With `--race` the CLI's tests run with Go's race detector.
 
 `build` only builds the report from the results already in DIR: `report.html`,
 self-contained, and `summary.md`, for a CI job summary.
@@ -59,9 +60,11 @@ FEATURES = [
     ("Checkpoints", r"(^|/)checkpoint"),
     (
         "Execution",
-        r"(^|/)(executions?|timeouts?|select|argument_binding|memo|runs|submit|values?"
-        r"|traceback|requests|core_execution|orchestration_(children|state))$"
-        r"|^pool/(pool|handler)$",
+        (
+            r"(^|/)(executions?|timeouts?|select|argument_binding|memo|runs|submit|values?"
+            r"|traceback|requests|core_execution|orchestration_(children|state))$"
+            r"|^pool/(pool|handler)$"
+        ),
     ),
     ("Caching and retries", r"(^|/)(caching|cache|retries|retry)$"),
     (
@@ -99,8 +102,10 @@ FEATURES = [
     ("The Python adapter, end to end", r"^adapter_python$"),
     (
         "CLI setup and versions",
-        r"^coflux/(config|engine|engine_native|cli|helpers|logger|setup)$"
-        r"|^api/(client|client_errors)$|^version/|^enginetest/",
+        (
+            r"^coflux/(config|engine|engine_native|cli|helpers|logger|setup)$"
+            r"|^api/(client|client_errors)$|^version/|^enginetest/"
+        ),
     ),
 ]
 
@@ -498,32 +503,33 @@ def find_sleeps(tests_dir):
             continue
         rel = _rel(path)
 
-        def visit(node, prefix):
+        def visit(node, prefix, rel=rel):
             for child in ast.iter_child_nodes(node):
                 if isinstance(child, ast.ClassDef):
                     visit(child, [*prefix, child.name])
-                elif isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                    if child.name.startswith("test"):
-                        sleeps = []
-                        for call in ast.walk(child):
-                            if not isinstance(call, ast.Call) or not call.args:
-                                continue
-                            func = call.func
-                            name = (
-                                func.attr
-                                if isinstance(func, ast.Attribute)
-                                else getattr(func, "id", None)
-                            )
-                            arg = call.args[0]
-                            if (
-                                name == "sleep"
-                                and isinstance(arg, ast.Constant)
-                                and isinstance(arg.value, (int, float))
-                                and arg.value >= SLEEP_THRESHOLD
-                            ):
-                                sleeps.append((call.lineno, float(arg.value)))
-                        if sleeps:
-                            found["::".join([rel, *prefix, child.name])] = sleeps
+                elif isinstance(
+                    child, (ast.FunctionDef, ast.AsyncFunctionDef)
+                ) and child.name.startswith("test"):
+                    sleeps = []
+                    for call in ast.walk(child):
+                        if not isinstance(call, ast.Call) or not call.args:
+                            continue
+                        func = call.func
+                        name = (
+                            func.attr
+                            if isinstance(func, ast.Attribute)
+                            else getattr(func, "id", None)
+                        )
+                        arg = call.args[0]
+                        if (
+                            name == "sleep"
+                            and isinstance(arg, ast.Constant)
+                            and isinstance(arg.value, (int, float))
+                            and arg.value >= SLEEP_THRESHOLD
+                        ):
+                            sleeps.append((call.lineno, float(arg.value)))
+                    if sleeps:
+                        found["::".join([rel, *prefix, child.name])] = sleeps
 
         visit(tree, [])
     return found
@@ -792,7 +798,7 @@ def render_test(t):
 
 def render_feature(feature, tests, layers):
     mine = [t for t in tests if t["feature"] == feature]
-    n, failed, skipped = counts(mine)
+    n, failed, _skipped = counts(mine)
     by_layer = collections.defaultdict(list)
     for t in mine:
         by_layer[t["layer"]].append(t)
@@ -869,8 +875,10 @@ def render_coverage(name, data):
     first, rest = ordered[:20], ordered[20:]
     out = [
         f'<div class="stats">{cards}</div>',
-        '<p class="legend"><span><i class="o"></i>covered by its own tests</span>'
-        '<span><i class="e"></i>covered only from end to end</span><span><i class="n"></i>covered by neither</span></p>',
+        (
+            '<p class="legend"><span><i class="o"></i>covered by its own tests</span>'
+            '<span><i class="e"></i>covered only from end to end</span><span><i class="n"></i>covered by neither</span></p>'
+        ),
         f'<div class="scroll"><table>{head}<tbody>{"".join(row(f, r) for f, r in first)}</tbody></table></div>',
     ]
     if rest:
@@ -899,7 +907,7 @@ def render_html(tests, present, coverage, sleeps, runs):
                 )
             continue
         group = [t for t in tests if t["layer"] == layer]
-        gn, gf, gs = counts(group)
+        gn, gf, _gs = counts(group)
         took = f", {fmt_time(run['seconds'])}" if run.get("seconds") else ""
         state = f"{gf} failed" if gf else "all passed"
         suite_items.append(f"<li><b>{esc(label)}</b> {gn} tests, {state}{took}</li>")
@@ -927,8 +935,10 @@ def render_html(tests, present, coverage, sleeps, runs):
         head,
         failed_list,
         "<h2>Where each feature is tested</h2>",
-        '<p class="lede">Tests per feature and layer. ✕ counts failures and ○ skips. '
-        "A feature is found from its test file's name.</p>",
+        (
+            '<p class="lede">Tests per feature and layer. ✕ counts failures and ○ skips. '
+            "A feature is found from its test file's name.</p>"
+        ),
         render_matrix(tests, features, layers),
         "<h2>What each feature does</h2>",
         '<p class="lede">Every test as one line, by layer and file.</p>',
@@ -1098,6 +1108,7 @@ def _run(name, command, cwd, log, env=None, stdout=None):
                 env={**os.environ, **(env or {})},
                 stdout=stdout or log_file,
                 stderr=log_file if stdout else subprocess.STDOUT,
+                check=False,
             ).returncode
         except FileNotFoundError as error:
             log_file.write(f"{error}\n")
@@ -1184,7 +1195,7 @@ def run(args):
 
     if "cli" in suites:
         _remove(out / "cli.json", cov / "cli-unit.cov")
-        command = ["go", "test", "-json"]
+        command = ["go", "test", "-json", *(["-race"] if args.race else [])]
         if args.coverage:
             cov.mkdir(parents=True, exist_ok=True)
             command += [
@@ -1386,6 +1397,9 @@ def main():
     )
     p_run.add_argument(
         "--coverage", action="store_true", help="collect engine and CLI coverage"
+    )
+    p_run.add_argument(
+        "--race", action="store_true", help="run the CLI's tests with the race detector"
     )
     p_run.add_argument(
         "--python", default=sys.executable, help="interpreter for the end-to-end suite"

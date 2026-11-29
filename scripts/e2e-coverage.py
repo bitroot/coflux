@@ -148,6 +148,7 @@ def run_one(test_id, data, binary, python, tmp_root, timeout, fingerprint):
             env={**os.environ, "COFLUX_BIN": str(wrapper), "GOCOVERDIR": str(covdir)},
             capture_output=True,
             text=True,
+            check=False,
         )
         seconds = time.monotonic() - started
         profile = scratch / "go.cov"
@@ -155,6 +156,7 @@ def run_one(test_id, data, binary, python, tmp_root, timeout, fingerprint):
             ["go", "tool", "covdata", "textfmt", f"-i={covdir}", f"-o={profile}"],
             cwd=CLI,
             capture_output=True,
+            check=False,
         )
         blocks = read_profile(profile, _module()) if profile.exists() else {}
         (directory / "blocks.txt").write_text(
@@ -199,6 +201,7 @@ def collect(args):
             cwd=CLI,
             capture_output=True,
             text=True,
+            check=False,
         )
         if unit.returncode != 0:
             print(unit.stdout[-2000:] + unit.stderr[-2000:], file=sys.stderr)
@@ -223,6 +226,7 @@ def collect(args):
         env={**os.environ, "COFLUX_BIN": str(binary)},
         capture_output=True,
         text=True,
+        check=False,
     )
     ids = [line.strip() for line in listing.stdout.splitlines() if "::" in line]
     if not ids:
