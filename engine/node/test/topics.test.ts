@@ -73,6 +73,7 @@ function watch(harness: Harness, workspace: string) {
     `workspaces/${workspace}/queue`,
     `workspaces/${workspace}/modules`,
     `workspaces/${workspace}/workflows/test/ok`,
+    `workspaces/${workspace}/runs`,
     `workspaces/${workspace}/manifests`,
     `workspaces/${workspace}/sessions`,
     `workspaces/${workspace}/executions`,
@@ -107,6 +108,11 @@ test("the workspace topics, kept up to date, match what they'd be built as afres
   assert.ok(topics["queue"][root].assignedAt);
   assert.deepEqual(topics["modules"].test.workflows.ok.activeRuns, { [run]: "running" });
   assert.equal(topics["ok"].runs[run].active, "running");
+  assert.deepEqual(topics["runs"][run], {
+    ...topics["ok"].runs[run],
+    module: "test",
+    target: "ok",
+  });
 
   // One child waits for the slot, the other for the first.
   const child = harness.child("a", 1, root, "child", []);
@@ -123,6 +129,8 @@ test("the workspace topics, kept up to date, match what they'd be built as afres
   assert.ok(topics["queue"][child].assignedAt);
   assert.equal(topics["ok"].runs[run].outcome, "completed");
   assert.equal(topics["ok"].runs[run].active, "running");
+  assert.equal(topics["runs"][run].outcome, "completed");
+  assert.equal(topics["runs"][run].active, "running");
 
   harness.finish("a", child, 42);
   topics = check("once the child's done");
@@ -235,4 +243,59 @@ test("a workflow shows its fifty most recent runs", () => {
   runs.push(harness.submit(workspace).runId);
   assert.deepEqual(held(), harness.get(path));
   assert.deepEqual(Object.keys(held().runs).sort(), runs.slice(2).sort());
+});
+
+test("a workspace shows its hundred most recent runs, whatever they're of", () => {
+  const { harness, workspace } = setup();
+  const path = `workspaces/${workspace}/runs`;
+  const held = harness.subscribe("t", 1, path);
+  assert.deepEqual(held(), {});
+  const runs: string[] = [];
+  for (let i = 0; i < 101; i++) {
+    harness.now += 1;
+    runs.push(harness.submit(workspace, i % 2 ? "odd" : "even").runId);
+  }
+  assert.deepEqual(held(), harness.get(path));
+  assert.deepEqual(Object.keys(held()).sort(), runs.slice(1).sort());
+  assert.equal(held()[runs[1]!].target, "odd");
+  assert.equal(held()[runs[2]!].target, "even");
+  assert.equal(held()[runs[2]!].active, "queued");
+});
+
+test("a run's outcome is that of the last attempt at its first step in its own workspace", () => {
+  const { harness, workspace } = setup();
+  const { id: derived } = harness.post("create_workspace", { name: "derived", baseId: workspace });
+  harness.worker("a", workspace);
+  const listed = harness.subscribe("t", 1, `workspaces/${workspace}/runs`);
+  const { runId: run, stepId, executionId: first } = harness.submit(workspace);
+  // (Which isn't there to be subscribed to until it's run)
+  const workflow = harness.subscribe("t", 2, `workspaces/${workspace}/workflows/test/ok`);
+  const stands = () => {
+    const { outcome, active } = listed()[run];
+    assert.deepEqual({ outcome, active }, { outcome: workflow().runs[run].outcome, active: workflow().runs[run].active });
+    return [outcome, active];
+  };
+  harness.message("a", "put_error", [first, ["Boom", "failed", []]]);
+  harness.message("a", "notify_terminated", [[first]]);
+  assert.deepEqual(stands(), ["errored", null]);
+
+  // Another workspace's re-run is its own.
+  harness.post("rerun_step", { workspaceId: derived, stepId });
+  assert.deepEqual(stands(), ["errored", null]);
+
+  const { executionId: second } = harness.post("rerun_step", { workspaceId: workspace, stepId });
+  assert.deepEqual(stands(), [null, "running"]);
+  harness.finish("a", second);
+  assert.deepEqual(stands(), ["completed", null]);
+});
+
+test("a workspace's runs are those started in it, not in one it inherits from", () => {
+  const { harness, workspace } = setup();
+  const { id: derived } = harness.post("create_workspace", { name: "derived", baseId: workspace });
+  const base = harness.subscribe("t", 1, `workspaces/${workspace}/runs`);
+  const own = harness.subscribe("t", 2, `workspaces/${derived}/runs`);
+  const { runId: run } = harness.submit(workspace);
+  assert.deepEqual(Object.keys(base()), [run]);
+  assert.deepEqual(own(), {});
+  assert.deepEqual(harness.get("workspaces/nowhere/runs"), { error: "not_found" });
 });
