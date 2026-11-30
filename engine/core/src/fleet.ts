@@ -409,6 +409,7 @@ interface WorkerRow {
   expires_at: number | null;
   signalled_at: number | null;
   stop_requested_at: number | null;
+  detail: string | null;
   created_at: number;
 }
 
@@ -427,7 +428,7 @@ export function loadFleet(state: State): void {
   }
   for (const row of state.sql.all<WorkerRow>(
     `SELECT id, external_id, workspace_id, pool, session_id, ${WORKER_STATE} AS state, data,
-       launcher, expires_at, signalled_at, stop_requested_at, created_at
+       launcher, expires_at, signalled_at, stop_requested_at, detail, created_at
      FROM workers w WHERE deactivated_at IS NULL`,
   )) {
     const session = row.session_id === null ? undefined : state.sessions.get(row.session_id);
@@ -451,6 +452,7 @@ export function loadFleet(state: State): void {
       pollingSince: null,
       pollFailures: 0,
       firstPollFailureAt: null,
+      detail: row.detail,
     };
     state.fleet.set(worker.id, worker);
     state.workerIds.set(worker.externalId, worker.id);
@@ -613,6 +615,7 @@ function launch(state: State, pool: Pool): void {
     pollingSince: null,
     pollFailures: 0,
     firstPollFailureAt: null,
+    detail: null,
   };
   session.workerId = id;
   state.fleet.set(id, worker);
@@ -858,6 +861,12 @@ export function polled(state: State, externalId: string, result: PollResult): vo
   if (result.status === "running") {
     worker.pollFailures = 0;
     worker.firstPollFailureAt = null;
+    const detail = result.detail ?? null;
+    if (detail !== worker.detail) {
+      worker.detail = detail;
+      state.sql.run("UPDATE workers SET detail = ? WHERE id = ?", detail, worker.id);
+      state.touchWorkers(worker.workspaceId, worker.pool);
+    }
   } else if (result.status === "exited") {
     // The launcher may only now know that the launch itself failed, which
     // counts against the pool as it would have at launch. So does a worker
@@ -1127,6 +1136,7 @@ interface TopicRow {
   deactivated_at: number | null;
   error: string | null;
   logs: string | null;
+  detail: string | null;
   session: string | null;
   executions: number | null;
 }
@@ -1137,7 +1147,7 @@ export function workersValue(state: State, workspaceId: number, pool: string): O
   const value: Obj = {};
   for (const row of state.sql.all<TopicRow>(
     `SELECT w.id, w.external_id, ${WORKER_STATE} AS state, w.created_at, w.started_at,
-       w.start_error, w.stopping_at, w.stop_error, w.deactivated_at, w.error, w.logs,
+       w.start_error, w.stopping_at, w.stop_error, w.deactivated_at, w.error, w.logs, w.detail,
        s.external_id AS session, s.executions
      FROM workers w LEFT JOIN sessions s ON s.id = w.session_id
      WHERE w.workspace_id = ? AND w.pool = ?
@@ -1165,6 +1175,7 @@ export function workersValue(state: State, workspaceId: number, pool: string): O
       sessionId: row.session,
       connected: session?.conn != null,
       executions: session?.executions ?? row.executions ?? 0,
+      detail: row.detail,
     };
   }
   return value;

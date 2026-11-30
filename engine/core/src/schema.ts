@@ -622,4 +622,10 @@ export const migrations: readonly string[] = [
   CREATE INDEX inputs_unanswered ON inputs (workspace_id, created_at)
     WHERE response IS NULL;
   `,
+  `
+  -- What a worker's launcher last said it's waiting on (a pod that can't be
+  -- scheduled), from a poll. Written when it changes, and kept once the
+  -- worker's gone, for why one that never connected didn't.
+  ALTER TABLE workers ADD COLUMN detail TEXT;
+  `,
 ];

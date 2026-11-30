@@ -869,6 +869,7 @@ test("the pools topics show each pool's configuration and state, and a pool's wo
         sessionId: "nfCffmqY5yyV",
         connected: false,
         executions: 0,
+        detail: null,
       },
     },
   });

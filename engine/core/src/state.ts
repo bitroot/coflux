@@ -149,6 +149,8 @@ export interface Worker {
   pollingSince: number | null;
   pollFailures: number;
   firstPollFailureAt: number | null;
+  // SQL: what its launcher last said it's waiting on, from a poll.
+  detail: string | null;
 }
 
 // How a pool's launches have gone, as in `pools.launches`.

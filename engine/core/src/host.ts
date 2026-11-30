@@ -132,9 +132,11 @@ export type LaunchResult =
   | { ok: false; error: string; detail?: string | null };
 
 // A worker that has exited says why, with null for a clean exit, and the tail
-// of its output. A launcher that couldn't find out says why not.
+// of its output. One still running can say what it's waiting on, if anything
+// (a pod that can't be scheduled), as `detail`. A launcher that couldn't find
+// out says why not.
 export type PollResult =
-  | { status: "running" }
+  | { status: "running"; detail?: string | null }
   | { status: "exited"; error: string | null; logs: string | null }
   | { status: "failed"; reason: string };
 

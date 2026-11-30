@@ -122,7 +122,13 @@ export class EcsLauncher implements WorkerLauncher {
     if (task) {
       // Anything but stopped (provisioning, pending, running, or on its way to
       // stopped) hasn't finished yet.
-      if (task["lastStatus"] !== "STOPPED") return { status: "running" };
+      if (task["lastStatus"] !== "STOPPED") {
+        // Until it's running, what it's waiting on (provisioning, pending).
+        const status = task["lastStatus"];
+        return typeof status === "string" && status !== "RUNNING"
+          ? { status: "running", detail: status }
+          : { status: "running" };
+      }
       const error = stopError(task, containerName);
       const logs = error ? await this.failureLogs(task, containerName, connection) : null;
       return { status: "exited", error, logs };

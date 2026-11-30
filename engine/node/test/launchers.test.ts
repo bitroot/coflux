@@ -244,6 +244,63 @@ test("a Kubernetes job is created from the pool, and read back for how its pod e
   });
 });
 
+test("a pod that can't be scheduled is running and says why, and one that's evicted says it was", async () => {
+  let job: unknown = { status: {} };
+  let pod: unknown = {
+    metadata: { name: "pod-1" },
+    status: {
+      phase: "Pending",
+      conditions: [
+        {
+          type: "PodScheduled",
+          status: "False",
+          reason: "Unschedulable",
+          message: "0/1 nodes are available: 1 node(s) had untolerated taint {node.kubernetes.io/disk-pressure: }.",
+        },
+      ],
+    },
+  };
+  const { http } = stub(async (request) => {
+    if (request.url.includes("/jobs/")) return { status: 200, body: JSON.stringify(job) };
+    return { status: 200, body: JSON.stringify({ items: [pod] }) };
+  });
+  const k8s = new KubernetesLauncher(http);
+  const launcher = { type: "kubernetes", image: "worker:1", apiServer: "https://k8s.example.com/" };
+  const data = { jobName: "coflux-p-abc", namespace: "work" };
+  assert.deepEqual(await k8s.poll(data, launcher), {
+    status: "running",
+    detail:
+      "Unschedulable: 0/1 nodes are available: 1 node(s) had untolerated taint {node.kubernetes.io/disk-pressure: }.",
+  });
+  pod = {
+    metadata: { name: "pod-1" },
+    status: {
+      phase: "Pending",
+      conditions: [{ type: "PodScheduled", status: "True" }],
+      containerStatuses: [{ state: { waiting: { reason: "ContainerCreating" } } }],
+    },
+  };
+  assert.deepEqual(await k8s.poll(data, launcher), { status: "running", detail: "ContainerCreating" });
+  pod = { metadata: { name: "pod-1" }, status: { phase: "Running" } };
+  assert.deepEqual(await k8s.poll(data, launcher), { status: "running" });
+  // An evicted pod's job only says its backoff limit was exceeded.
+  job = { status: { conditions: [{ type: "Failed", status: "True", reason: "BackoffLimitExceeded" }] } };
+  pod = {
+    metadata: { name: "pod-1" },
+    status: {
+      phase: "Failed",
+      reason: "Evicted",
+      message: "The node was low on resource: ephemeral-storage.",
+      containerStatuses: [{ state: { terminated: { reason: "ContainerStatusUnknown", exitCode: 137 } } }],
+    },
+  };
+  assert.deepEqual(await k8s.poll(data, launcher), {
+    status: "exited",
+    error: "pod_evicted",
+    logs: "The node was low on resource: ephemeral-storage.",
+  });
+});
+
 test("a cluster that needs trust `fetch` can't give fails to launch, without a request", async () => {
   const k8s = new KubernetesLauncher(fetchClient);
   const pool = { type: "kubernetes", image: "worker:1", apiServer: "https://127.0.0.1:1" };

@@ -253,6 +253,9 @@ export class KubernetesLauncher implements WorkerLauncher {
     if (has("Complete")) return { status: "exited", error: null, logs: null };
     const pod = await this.pod(cluster, namespace, jobName);
     if (has("Failed")) {
+      // An evicted pod's containers never say so: only the pod does.
+      const evicted = pod && podStatus(pod)["reason"] === "Evicted";
+      if (evicted) return { status: "exited", error: "pod_evicted", logs: podMessage(pod) };
       const terminated = pod && terminatedReason(pod);
       const error = terminated ?? failureReason(conditions);
       const logs = pod ? await this.podLog(cluster, namespace, pod) : null;
@@ -262,7 +265,8 @@ export class KubernetesLauncher implements WorkerLauncher {
     // reports (an image that can't be pulled, a bad config).
     const waiting = pod && terminalWaiting(pod);
     if (waiting) return { status: "exited", error: podError(waiting.reason), logs: waiting.message };
-    return { status: "running" };
+    const detail = pod ? pendingDetail(pod) : "no pod yet";
+    return detail ? { status: "running", detail } : { status: "running" };
   }
 
   private async pod(cluster: Cluster, namespace: string, jobName: string): Promise<Obj | null> {
@@ -300,9 +304,39 @@ export class KubernetesLauncher implements WorkerLauncher {
 
 const nonEmpty = (value: unknown) => Array.isArray(value) && value.length > 0;
 
+const podStatus = (pod: Obj): Obj => (isObject(pod["status"]) ? pod["status"] : {});
+
+function podMessage(pod: Obj): string | null {
+  const message = podStatus(pod)["message"];
+  return typeof message === "string" && message !== "" ? message : null;
+}
+
 function containerStatuses(pod: Obj): Obj[] {
-  const status = isObject(pod["status"]) ? pod["status"] : {};
+  const status = podStatus(pod);
   return (Array.isArray(status["containerStatuses"]) ? status["containerStatuses"] : []) as Obj[];
+}
+
+// What a pod that isn't running yet is waiting on: to be scheduled, or for its
+// container, which may be pulling an image, or backing off one it couldn't.
+// Null for one that's running.
+function pendingDetail(pod: Obj): string | null {
+  const status = podStatus(pod);
+  if (status["phase"] !== "Pending") return null;
+  const conditions = (Array.isArray(status["conditions"]) ? status["conditions"] : []) as Obj[];
+  const scheduled = conditions.find((c) => c["type"] === "PodScheduled");
+  if (scheduled && scheduled["status"] !== "True") {
+    const reason = typeof scheduled["reason"] === "string" ? scheduled["reason"] : "Unscheduled";
+    const message = typeof scheduled["message"] === "string" ? scheduled["message"] : "";
+    return message ? `${reason}: ${message}` : reason;
+  }
+  for (const container of containerStatuses(pod)) {
+    const state = isObject(container["state"]) ? container["state"] : {};
+    const waiting = state["waiting"];
+    if (!isObject(waiting) || typeof waiting["reason"] !== "string") continue;
+    const message = typeof waiting["message"] === "string" ? waiting["message"] : "";
+    return message ? `${waiting["reason"]}: ${message}` : waiting["reason"];
+  }
+  return "Pending";
 }
 
 function terminatedReason(pod: Obj): string | null {

@@ -421,7 +421,11 @@ test("an ECS task is running until it's stopped, and one ECS no longer remembers
   const described = (body: unknown) => ({ DescribeTasks: () => [200, body] as Reply });
   const cases: [string, Answers, unknown][] = [
     ["running", {}, { status: "running" }],
-    ["provisioning", described({ tasks: [{ lastStatus: "PROVISIONING" }] }), { status: "running" }],
+    [
+      "provisioning",
+      described({ tasks: [{ lastStatus: "PROVISIONING" }] }),
+      { status: "running", detail: "PROVISIONING" },
+    ],
     ["aged out", described({ tasks: [], failures: [{ reason: "MISSING" }] }), { status: "exited", error: null, logs: null }],
     ["not described", described({ tasks: [], failures: [{ reason: "OTHER" }] }), { status: "failed", reason: "describe_failed:OTHER" }],
     ["nothing said", described({}), { status: "failed", reason: "unexpected_response" }],

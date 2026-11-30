@@ -873,6 +873,22 @@ test("a worker found to have failed is shown with what its launcher said, and no
   assert.equal(worker.stoppedAt, null);
 });
 
+test("what a worker's launcher says it's waiting on is shown, across losing memory, until it's running", () => {
+  const { harness, workspace } = fleet();
+  harness.submit(workspace);
+  const [launch] = calls(harness, "launch");
+  harness.engine.launched(launch.worker, { ok: true, data: {} });
+  calls(harness, "poll");
+  harness.engine.polled(launch.worker, { status: "running", detail: "Unschedulable: no nodes" });
+  assert.equal(poolWorkers(harness, workspace)[0].detail, "Unschedulable: no nodes");
+  harness.restart();
+  assert.equal(poolWorkers(harness, workspace)[0].detail, "Unschedulable: no nodes");
+  harness.advance(0);
+  assert.equal(calls(harness, "poll").length, 1);
+  harness.engine.polled(launch.worker, { status: "running" });
+  assert.equal(poolWorkers(harness, workspace)[0].detail, null);
+});
+
 test("a stop its launcher refuses is shown, and asked for again after a while", () => {
   const { harness, workspace } = fleet();
   const { executionId } = harness.submit(workspace);
