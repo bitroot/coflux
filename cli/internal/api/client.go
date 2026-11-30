@@ -357,6 +357,28 @@ func (c *Client) DisablePool(ctx context.Context, workspaceID, poolName string) 
 	return err
 }
 
+// DrainWorker drains one of a pool's workers: it's given no more work, and
+// is asked to stop once it's finished what it's running.
+func (c *Client) DrainWorker(ctx context.Context, workspaceID, poolName, workerID string) error {
+	return c.changeWorker(ctx, "/api/drain_worker", workspaceID, poolName, workerID)
+}
+
+// UndrainWorker puts a drained worker back into service, which the engine
+// refuses (`stopping`) once the worker has been asked to stop.
+func (c *Client) UndrainWorker(ctx context.Context, workspaceID, poolName, workerID string) error {
+	return c.changeWorker(ctx, "/api/undrain_worker", workspaceID, poolName, workerID)
+}
+
+func (c *Client) changeWorker(ctx context.Context, path, workspaceID, poolName, workerID string) error {
+	body := map[string]any{
+		"workspaceId": workspaceID,
+		"poolName":    poolName,
+		"workerId":    workerID,
+	}
+	_, err := c.post(ctx, path, body, nil)
+	return err
+}
+
 // PoolCheck is what checking a pool found: whether its launcher could launch
 // a worker, with the error a launch would fail with if not, what the launcher
 // said, and anything the engine could see was wrong without asking it.

@@ -11,6 +11,7 @@ Enhancements:
 - Adds role assumption to the ECS launcher (`roleArn`, `roleExternalId`), and the tail of a failed ECS worker's logs.
 - Adds pool checks (`check_pool`, and `coflux pools check`): the pool's launcher is asked whether it could launch a worker, without launching one, and says why not with the error a launch would have. A Kubernetes pool's job is created as a dry run. A host answers a check as a `check` need, from `prefetch`.
 - Keeps what the Kubernetes API server said about a launch it refused, as the failure's detail.
+- Adds `coflux pools drain` and `coflux pools undrain`, for one of a pool's workers.
 - Asks a worker to stop over its own connection before asking its launcher.
 - Holds a pool back briefly when a launch is throttled, rather than counting it as a failure.
 - Adds project holds (`COFLUX_HOLD`): running work finishes, nothing new starts, and new runs are refused with `403 held`.
@@ -29,6 +30,7 @@ Changes:
 - Chooses a project by its host alone. The `X-Project` header and `?project=` parameter are no longer read.
 - Follows logs and metrics over a WebSocket rather than server-sent events. `coflux logs --follow` from an earlier CLI doesn't work against this engine.
 - Renames the pool fields `serverHost` and `serverSecure` to `engineHost` and `engineSecure`. The old names are still accepted.
+- Renames `stop_worker` and `resume_worker` to `drain_worker` and `undrain_worker`, which is what they do. The old names are still accepted. Either can name the worker's pool (`poolName`), which it then has to be in, and a worker that has already been asked to stop can't be undrained (`409 stopping`).
 - Sets secrets for workspace patterns (`workspaces`, replacing `scope`), the nearest pattern winning. Setting one needs access to every pattern given.
 - Gives workspace patterns one meaning everywhere: `name`, `name/*` (at any depth), or `*`.
 - Checks requests before acting on them, refusing a missing or wrongly typed field with `400 bad_request`.

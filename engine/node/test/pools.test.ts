@@ -286,9 +286,9 @@ test("each change to a worker's state is kept, with why it was made", () => {
   )!;
   const change = (name: string) =>
     harness.post(name, { workspaceId: workspace, workerId: externalId });
-  change("stop_worker");
-  change("stop_worker");
-  change("resume_worker");
+  change("drain_worker");
+  change("drain_worker");
+  change("undrain_worker");
   harness.restart();
   assert.equal(poolWorkers(harness, workspace)[0].state, "active");
   harness.finish("w", first);
@@ -305,6 +305,37 @@ test("each change to a worker's state is kept, with why it was made", () => {
       [3, 2, "spent"],
     ],
   );
+});
+
+test("a worker is drained and undrained by the names those had before too, and only as its own pool's if one's named", () => {
+  const { harness, workspace } = fleet();
+  const first = harness.submit(workspace).executionId as string;
+  const [launch] = calls(harness, "launch");
+  harness.engine.launched(launch.worker, { ok: true, data: {} });
+  connectLaunched(harness, "w", workspace, launch);
+  assert.deepEqual(harness.executes("w"), [first]);
+  const { externalId } = harness.sql.get<{ externalId: string }>(
+    "SELECT external_id AS externalId FROM workers",
+  )!;
+  const change = (name: string, poolName?: string) =>
+    harness.request(name, { workspaceId: workspace, workerId: externalId, ...(poolName ? { poolName } : {}) });
+  const state = () => poolWorkers(harness, workspace)[0].state;
+  assert.deepEqual(change("drain_worker", "other"), { status: 404, body: { error: "not_found" } });
+  assert.equal(state(), "active");
+  assert.equal(change("drain_worker", "p").status, 204);
+  assert.equal(state(), "draining");
+  assert.equal(change("resume_worker").status, 204);
+  assert.equal(state(), "active");
+  assert.equal(change("stop_worker").status, 204);
+  assert.equal(state(), "draining");
+  // Once it's done, it's asked to leave, which can't be taken back.
+  harness.finish("w", first);
+  assert.equal(sentTo(harness, "w", "stop").length, 1);
+  assert.deepEqual(change("undrain_worker"), {
+    status: 409,
+    body: { error: "stopping", details: { message: "The worker has already been asked to stop" } },
+  });
+  assert.equal(state(), "draining");
 });
 
 test("work sent to a worker that will be ended is capped to finish before then", () => {

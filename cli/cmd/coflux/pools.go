@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -36,6 +37,8 @@ func init() {
 	poolsCmd.AddCommand(poolsDisableCmd)
 	poolsCmd.AddCommand(poolsEnableCmd)
 	poolsCmd.AddCommand(poolsCheckCmd)
+	poolsCmd.AddCommand(poolsDrainCmd)
+	poolsCmd.AddCommand(poolsUndrainCmd)
 	poolsCmd.AddCommand(poolsExportCmd)
 	poolsCmd.AddCommand(poolsImportCmd)
 }
@@ -1119,6 +1122,66 @@ func runPoolsEnable(cmd *cobra.Command, args []string) error {
 	}
 
 	fmt.Printf("Enabled pool '%s'.\n", name)
+	return nil
+}
+
+// pools drain, pools undrain
+var poolsDrainCmd = &cobra.Command{
+	Use:   "drain <pool> <worker-id>",
+	Short: "Drain one of a pool's workers",
+	Long: `Drain one of a pool's workers: it's given no more work, and once it has finished
+what it's running, it's asked to stop. The pool launches another worker if
+there's work waiting for one.
+
+Until the worker has been asked to stop, 'pools undrain' puts it back into service.
+Worker IDs are listed by 'pools launches'.`,
+	Args: cobra.ExactArgs(2),
+	RunE: func(cmd *cobra.Command, args []string) error {
+		return runPoolsChangeWorker(cmd, args, (*api.Client).DrainWorker, "Draining")
+	},
+}
+
+var poolsUndrainCmd = &cobra.Command{
+	Use:   "undrain <pool> <worker-id>",
+	Short: "Put a drained worker back into service",
+	Long: `Put a drained worker back into service, so that it takes work again.
+
+A worker that has already been asked to stop (having finished what it was
+running) can't be undrained.`,
+	Args: cobra.ExactArgs(2),
+	RunE: func(cmd *cobra.Command, args []string) error {
+		return runPoolsChangeWorker(cmd, args, (*api.Client).UndrainWorker, "Undrained")
+	},
+}
+
+func runPoolsChangeWorker(
+	cmd *cobra.Command,
+	args []string,
+	change func(*api.Client, context.Context, string, string, string) error,
+	done string,
+) error {
+	pool, worker := args[0], args[1]
+
+	workspace, err := requireWorkspace()
+	if err != nil {
+		return err
+	}
+
+	client, err := newClient()
+	if err != nil {
+		return err
+	}
+
+	workspaceID, err := resolveWorkspaceID(cmd.Context(), client, workspace)
+	if err != nil {
+		return err
+	}
+
+	if err := change(client, cmd.Context(), workspaceID, pool, worker); err != nil {
+		return err
+	}
+
+	fmt.Printf("%s worker '%s' of pool '%s'.\n", done, worker, pool)
 	return nil
 }
 

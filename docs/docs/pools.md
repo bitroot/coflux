@@ -411,6 +411,10 @@ coflux pools launches mypool
 # Watch launches in real-time
 coflux pools launches mypool --watch
 
+# Drain one worker (no new work; stops once it's finished), and undo that
+coflux pools drain mypool <worker-id>
+coflux pools undrain mypool <worker-id>
+
 # Disable a pool (drains workers, stops new assignments)
 coflux pools disable mypool
 
@@ -420,6 +424,21 @@ coflux pools enable mypool
 # Delete a pool
 coflux pools delete mypool
 ```
+
+### Draining workers
+
+A worker that's draining is given no more work, and once it has finished what
+it's running, it's asked to stop. The engine drains workers itself when they've
+been idle for the pool's `idleTimeoutMs`, have run their `maxExecutions`, or are
+about to be ended by their launcher (a Lambda invocation's timeout). Disabling
+or deleting a pool drains all of its workers, and stops those that haven't
+connected straight away.
+
+`coflux pools drain` drains a single worker, to retire one without affecting
+the rest of the pool; the pool launches another if there's work waiting.
+`coflux pools undrain` puts it back into service, which is only possible until
+it has been asked to stop. A worker in a disabled pool can't be undrained: the
+pool drains it again.
 
 ### Checking a pool
 

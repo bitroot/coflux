@@ -307,6 +307,47 @@ func TestPoolsDeleteDisableAndEnable(t *testing.T) {
 	}
 }
 
+func TestPoolsDrainAndUndrainAWorker(t *testing.T) {
+	want := map[string]any{"workspaceId": capturedWorkspace, "poolName": "gpu", "workerId": "Wrun"}
+	tests := []struct {
+		command  string
+		endpoint string
+		wantOut  string
+	}{
+		{"drain", "/api/drain_worker", "Draining worker 'Wrun' of pool 'gpu'.\n"},
+		{"undrain", "/api/undrain_worker", "Undrained worker 'Wrun' of pool 'gpu'.\n"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.command, func(t *testing.T) {
+			engine := capturedEngine(t)
+			engine.Handle("POST", tt.endpoint, enginetest.Response{Status: http.StatusNoContent})
+			if got := mustRunCLI(t, engine, "pools", tt.command, "gpu", "Wrun"); got != tt.wantOut {
+				t.Errorf("output = %q", got)
+			}
+			if body := engine.Only("POST", tt.endpoint).JSON(t); !reflect.DeepEqual(body, want) {
+				t.Errorf("request = %v, want %v", body, want)
+			}
+
+			engine = capturedEngine(t)
+			engine.Fail("POST", tt.endpoint, http.StatusNotFound, fixture(t, "error_not_found"))
+			if run := runCLI(t, engine, "pools", tt.command, "gpu", "Wrun"); run.err == nil || run.err.Error() != "not_found" {
+				t.Errorf("err = %v", run.err)
+			}
+		})
+	}
+
+	// A worker that's been asked to stop can't be undrained, and says why.
+	engine := capturedEngine(t)
+	engine.Fail("POST", "/api/undrain_worker", http.StatusConflict, map[string]any{
+		"error":   "stopping",
+		"details": map[string]any{"message": "The worker has already been asked to stop"},
+	})
+	run := runCLI(t, engine, "pools", "undrain", "gpu", "Wrun")
+	if run.err == nil || !strings.HasPrefix(run.err.Error(), "stopping") || !strings.Contains(run.err.Error(), "already been asked to stop") {
+		t.Errorf("err = %v", run.err)
+	}
+}
+
 func TestPoolsCheckSaysWhatTheLauncherFoundAndWarns(t *testing.T) {
 	engine := capturedEngine(t)
 	engine.Reply("POST", "/api/check_pool", map[string]any{

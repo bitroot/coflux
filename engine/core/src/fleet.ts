@@ -1228,17 +1228,23 @@ export function fleetDeadline(state: State): number {
 }
 
 // Asked for through the API: a worker drained as though it had gone idle, or
-// put back into service.
+// undrained, put back into service. One that's already been asked to leave
+// can't be: nothing takes that back. Not found for one there isn't, or that
+// isn't the pool's named.
 export function changeWorker(
   state: State,
   workspaceId: number,
   externalId: string,
   value: WorkerState,
-): boolean {
+  pool?: string,
+): "ok" | "not_found" | "stopping" {
   const worker = findWorker(state, externalId);
-  if (!worker || worker.workspaceId !== workspaceId) return false;
+  if (!worker || worker.workspaceId !== workspaceId) return "not_found";
+  if (pool !== undefined && worker.pool !== pool) return "not_found";
+  const stopping = worker.signalledAt !== null || worker.stopRequested || worker.stopping;
+  if (value === "active" && stopping) return "stopping";
   setWorkerState(state, worker, value, "requested");
-  return true;
+  return "ok";
 }
 
 // What sessions say about the workers they belong to.

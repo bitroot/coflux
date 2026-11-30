@@ -138,14 +138,19 @@ function createSession(state: State, body: Body): HttpResponse {
 }
 
 // Draining a worker as though it had gone idle, or putting it back.
+// A pool, if one's named, has to be the worker's.
 function changeWorkerState(state: State, body: Body, value: "active" | "draining"): HttpResponse {
   const workspace = workspaceId(state, body["workspaceId"]);
   if (workspace === undefined || typeof body["workerId"] !== "string") {
     return failure(404, "not_found");
   }
-  return changeWorker(state, workspace, body["workerId"], value)
-    ? { status: 204 }
-    : failure(404, "not_found");
+  const pool = typeof body["poolName"] === "string" ? body["poolName"] : undefined;
+  const result = changeWorker(state, workspace, body["workerId"], value, pool);
+  if (result === "not_found") return failure(404, "not_found");
+  if (result === "stopping") {
+    return failure(409, "stopping", { message: "The worker has already been asked to stop" });
+  }
+  return { status: 204 };
 }
 
 // A JSON dict is told apart from the values the adapter encodes, as it is on the
@@ -591,6 +596,7 @@ const INPUTS = new Set(["get_input", "respond_input", "dismiss_input"]);
 
 const WORKSPACE = { workspaceId: string() };
 const WORKER = { ...WORKSPACE, workerId: string() };
+const WORKER_OPTIONAL = { poolName: string() };
 
 // What each operation has to be sent, and may be, as far as their shapes go.
 // What's only checked against what's there, like names and paths, is left to the
@@ -605,8 +611,10 @@ const FIELDS: { [operation: string]: [{ [field: string]: Check }, { [field: stri
   archive_module: [{ ...WORKSPACE, moduleName: string() }],
   create_asset: [WORKSPACE],
   create_session: [WORKSPACE, { provides: tags, accepts: tags }],
-  stop_worker: [WORKER],
-  resume_worker: [WORKER],
+  drain_worker: [WORKER, WORKER_OPTIONAL],
+  undrain_worker: [WORKER, WORKER_OPTIONAL],
+  stop_worker: [WORKER, WORKER_OPTIONAL],
+  resume_worker: [WORKER, WORKER_OPTIONAL],
   submit_workflow: [
     { ...WORKSPACE, module: string(), target: string(), arguments: array },
     {
@@ -710,8 +718,12 @@ export function operation(
       return createAsset(state, body);
     case "create_session":
       return createSession(state, body);
+    // Also by the names they had before, which Studio still uses with older
+    // engines.
+    case "drain_worker":
     case "stop_worker":
       return changeWorkerState(state, body, "draining");
+    case "undrain_worker":
     case "resume_worker":
       return changeWorkerState(state, body, "active");
     case "submit_workflow":
