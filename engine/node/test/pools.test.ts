@@ -350,24 +350,30 @@ test("a worker that connects and never says what it can run is broken, and count
   assert.equal(calls(harness, "launch").length, 1);
 });
 
-test("a deleted pool's worker is still polled and stopped through the launcher it was launched with", () => {
+test("a deleted pool's worker is stopped at once, though it never connected, through the launcher it was launched with", () => {
   const { harness, workspace } = fleet();
   harness.submit(workspace);
   const [launch] = calls(harness, "launch");
   harness.engine.launched(launch.worker, { ok: true, data: { pid: 1 } });
   calls(harness, "poll");
   harness.post("update_pool", { workspaceId: workspace, poolName: "p", pool: null });
+  const stops = calls(harness, "stop");
+  assert.equal(stops.length, 1);
+  assert.equal(stops[0].launcher.directory, "/tmp");
+  const state = harness.sql.get<{ reason: string }>("SELECT reason FROM worker_states")!;
+  assert.equal(state.reason, "removed");
+  harness.engine.stopped(launch.worker, { ok: true });
   harness.restart();
   harness.advance(0);
   const polls = calls(harness, "poll");
   assert.equal(polls.length, 1);
   assert.equal(polls[0].launcher.directory, "/tmp");
-  harness.advance(600_000, { hibernating: true });
-  const worker = harness.sql.get<{ error: string | null }>("SELECT error FROM workers")!;
-  assert.equal(worker.error, null);
-  const stops = calls(harness, "stop");
-  assert.ok(stops.length > 0, "a worker that never connected is stopped");
-  assert.equal(stops[0].launcher.directory, "/tmp");
+  harness.engine.polled(launch.worker, { status: "exited", error: null, logs: null });
+  const worker = harness.sql.get<{ error: string | null; deactivated_at: number | null }>(
+    "SELECT error, deactivated_at FROM workers",
+  )!;
+  assert.ok(worker.deactivated_at);
+  assert.equal(worker.error, null, "stopped as it was asked to be");
 });
 
 test("a launched worker that never connects is given up on as such, with what its launcher said it was waiting on, and counts against its pool", () => {
@@ -408,6 +414,33 @@ test("a worker given up on for never connecting is still told apart after losing
   harness.engine.polled(launch.worker, { status: "exited", error: "exit_code:143", logs: null });
   const worker = poolWorkers(harness, workspace).find((w) => w.deactivatedAt !== null)!;
   assert.equal(worker.error, "not_connected", "whatever the stop made of its exit");
+});
+
+test("disabling a pool stops its workers that haven't started at once, and the rest once they're idle, and gives them nothing more", () => {
+  const { harness, workspace } = fleet({ launchPolicy: "demand" });
+  const first = harness.submit(workspace).executionId as string;
+  harness.submit(workspace);
+  const launches = calls(harness, "launch");
+  assert.equal(launches.length, 2);
+  for (const [i, launch] of launches.entries()) harness.engine.launched(launch.worker, { ok: true, data: { n: i } });
+  connectLaunched(harness, "w", workspace, launches[0]);
+  assert.deepEqual(harness.executes("w"), [first]);
+  assert.equal(harness.request("disable_pool", { workspaceId: workspace, poolName: "p" }).status, 204);
+  const stops = calls(harness, "stop");
+  assert.deepEqual(
+    stops.map((s) => s.data),
+    [{ n: 1 }],
+    "the one that never connected",
+  );
+  assert.equal(sentTo(harness, "w", "stop").length, 0, "busy");
+  harness.finish("w", first);
+  assert.equal(sentTo(harness, "w", "stop").length, 1, "idle");
+  assert.deepEqual(harness.executes("w"), [first], "and given nothing more");
+  const reasons = harness.sql.all<{ reason: string }>("SELECT reason FROM worker_states");
+  assert.deepEqual(
+    reasons.map((r) => r.reason),
+    ["disabled", "disabled"],
+  );
 });
 
 // Configuration

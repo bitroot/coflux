@@ -43,6 +43,7 @@ Changes:
 - Checks a pool patch against the launcher it leaves, so every setting of a launcher's type can be patched, and a required one can't be unset. A setting that isn't one of the type's is refused (`unknown_field`) rather than dropped.
 - Shows what a pool worker's launcher says it's waiting on, as `detail` in the pool topic: a Kubernetes pod that can't be scheduled or is creating its container, or an ECS task that's provisioning. An evicted Kubernetes pod fails as `pod_evicted`.
 - Fails a pool worker that never connects (`not_connected`) or goes before saying what it can run (`disconnected`), backing its pool off, rather than showing it as stopped.
+- Stops a disabled or deleted pool's workers once they're idle, and those that haven't connected straight away. A deleted pool's workers are given no more work.
 
 ## 0.12.0
 

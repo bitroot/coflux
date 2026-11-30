@@ -341,7 +341,7 @@ export function workerTakes(state: State, session: Session, queued: Queued, now:
   if (!worker || worker.state !== "active" || worker.data === null) return false;
   if (worker.expiresAt !== null && worker.expiresAt - now < MIN_REMAINING_MS) return false;
   const pool = poolOf(state, worker);
-  if (!pool) return true;
+  if (!pool) return false;
   return !pool.disabled && !spent(pool, session) && withinMaxDuration(pool, queued.options.timeoutMs);
 }
 
@@ -741,7 +741,7 @@ function deactivate(state: State, worker: Worker, error: string | null, logs: st
 // The pass
 
 // Why a worker's state changed: someone asked, or else why the engine drained it.
-type StateReason = "requested" | "idle" | "expiring" | "spent";
+type StateReason = "requested" | "idle" | "expiring" | "spent" | "disabled" | "removed";
 
 // Appended, as each change to a worker's state is (see the schema).
 function setWorkerState(
@@ -775,21 +775,28 @@ function nextPollAt(worker: Worker, session: Session | undefined): number {
   return worker.lastPollAt + (session?.conn ? CONNECTED_POLL_MS : DISCONNECTED_POLL_MS);
 }
 
-// When an active worker is due to be drained: once it's about to be ended,
-// and, once it's ready, as soon as it's idle and spent, or idle for its
-// pool's timeout.
+// When an active worker is due to be drained: once it's about to be ended;
+// as soon as it's idle, ready or not, if its pool has been disabled or
+// removed; and, once it's ready, as soon as it's idle and spent, or idle for
+// its pool's timeout.
 function drainAt(state: State, worker: Worker, session: Session | undefined): number {
   if (worker.state !== "active" || worker.data === null || !session) return Infinity;
   const end = worker.expiresAt === null ? Infinity : worker.expiresAt - EXPIRY_MARGIN_MS;
-  if (!ready(session) || session.running.size > 0) return end;
-  if (spent(poolOf(state, worker), session)) return -Infinity;
+  if (session.running.size > 0) return end;
+  const pool = poolOf(state, worker);
+  if (!pool || pool.disabled) return -Infinity;
+  if (!ready(session)) return end;
+  if (spent(pool, session)) return -Infinity;
   return Math.min(end, session.idleAt + idleTimeoutMs(state, worker));
 }
 
 // Which of `drainAt`'s reasons it is, once it's due.
 function drainReason(state: State, worker: Worker, session: Session, now: number): StateReason {
   if (expiring(worker, now)) return "expiring";
-  return spent(poolOf(state, worker), session) ? "spent" : "idle";
+  const pool = poolOf(state, worker);
+  if (!pool) return "removed";
+  if (pool.disabled) return "disabled";
+  return spent(pool, session) ? "spent" : "idle";
 }
 
 // When a stop is next due, if one could be: a worker that's lost its session
