@@ -99,10 +99,10 @@ func runPoolsList(cmd *cobra.Command, args []string) error {
 		}
 		provides := encodeProvides(pool["provides"])
 		accepts := encodeProvides(pool["accepts"])
-		rows = append(rows, []string{name, launcher, modules, provides, accepts})
+		rows = append(rows, []string{name, getString(pool, "state"), launcher, modules, provides, accepts})
 	}
 
-	printTable([]string{"Name", "Launcher", "Modules", "Provides", "Accepts"}, rows)
+	printTable([]string{"Name", "State", "Launcher", "Modules", "Provides", "Accepts"}, rows)
 	return nil
 }
 
@@ -139,6 +139,10 @@ func runPoolsGet(cmd *cobra.Command, args []string) error {
 
 	if isOutput("json") {
 		return outputJSON(pool)
+	}
+
+	if state := getString(pool, "state"); state != "" {
+		fmt.Printf("State: %s\n", state)
 	}
 
 	// Modules (none means the pool hosts everything its workers find)

@@ -26,15 +26,16 @@ func TestPoolsListShowsEachPool(t *testing.T) {
 	pools["cpu"] = map[string]any{
 		"launcher": map[string]any{"type": "process"},
 		"provides": map[string]any{"zone": []any{"b"}, "arch": []any{"arm", "x86"}},
+		"state":    "disabled",
 	}
 	engine.Topic("workspaces/"+capturedWorkspace+"/pools", pools)
 
 	got := lines(mustRunCLI(t, engine, "pools", "list"))
-	// By name, with each pool's tags in order.
+	// By name, with whether each is disabled, and its tags in order.
 	want := []string{
-		"Name  Launcher  Modules  Provides             Accepts",
-		"cpu   process   (all)    arch:arm,x86 zone:b",
-		"gpu   docker    test     gpu:A100",
+		"Name  State     Launcher  Modules  Provides             Accepts",
+		"cpu   disabled  process   (all)    arch:arm,x86 zone:b",
+		"gpu   active    docker    test     gpu:A100",
 	}
 	if !slices.Equal(got, want) {
 		t.Errorf("output:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
@@ -61,7 +62,8 @@ func TestPoolsListAsJSONIsTheTopic(t *testing.T) {
 func TestPoolsGetShowsThePoolsConfiguration(t *testing.T) {
 	engine := poolsEngine(t)
 	got := mustRunCLI(t, engine, "pools", "get", "gpu")
-	want := "Modules: test\n" +
+	want := "State: active\n" +
+		"Modules: test\n" +
 		"Provides: gpu:A100\n" +
 		"Idle timeout: 5m\n" +
 		"Launcher: docker\n" +
