@@ -279,6 +279,16 @@ def pools_launches(name, host=None, workspace="default"):
     return json.loads(result.stdout)
 
 
+def pools_check(name, host=None, workspace="default"):
+    """What checking a pool found, whether or not it could launch, which the
+    command exits with an error for."""
+    try:
+        result = _coflux("pools", "check", name, host=host, workspace=workspace)
+    except subprocess.CalledProcessError as error:
+        return json.loads(error.stdout)
+    return json.loads(result.stdout)
+
+
 def pools_export(host=None, workspace="default"):
     result = _coflux("pools", "export", host=host, workspace=workspace, output=None)
     return result.stdout

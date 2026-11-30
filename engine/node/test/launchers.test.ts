@@ -301,6 +301,27 @@ test("a pod that can't be scheduled is running and says why, and one that's evic
   });
 });
 
+test("a Kubernetes pool is checked by creating its job as a dry run, which says why it would be refused", async () => {
+  let answer = { status: 201, body: '{"metadata": {"name": "coflux-p-abc"}}' };
+  const { http, requests } = stub(async () => answer);
+  const k8s = new KubernetesLauncher(http);
+  const launcher = { type: "kubernetes", image: "worker:1", namespace: "work", apiServer: "https://k8s.example.com" };
+  const request = { pool: "p", launcher, env: { COFLUX_HOST: "engine.example.com" }, args: ["test"] };
+  assert.deepEqual(await k8s.check(request), {
+    ok: true,
+    detail: "Job for image worker:1 accepted in namespace work (dry run)",
+  });
+  const [created] = requests;
+  assert.equal(created!.method, "POST");
+  assert.equal(created!.url, "https://k8s.example.com/apis/batch/v1/namespaces/work/jobs?dryRun=All");
+  const container = JSON.parse(created!.body!).spec.template.spec.containers[0];
+  assert.deepEqual(container.args, ["test"]);
+  assert.deepEqual(container.env, [{ name: "COFLUX_HOST", value: "engine.example.com" }]);
+  const message = 'jobs.batch is forbidden: User "coflux" cannot create resource "jobs" in the namespace "work"';
+  answer = { status: 403, body: JSON.stringify({ kind: "Status", message }) };
+  assert.deepEqual(await k8s.check(request), { ok: false, error: "launch_forbidden", detail: message });
+});
+
 test("a cluster that needs trust `fetch` can't give fails to launch, without a request", async () => {
   const k8s = new KubernetesLauncher(fetchClient);
   const pool = { type: "kubernetes", image: "worker:1", apiServer: "https://127.0.0.1:1" };
@@ -364,6 +385,24 @@ test("a process that fails is reported with its exit code and output", async () 
     status: "exited",
     error: "exit_code:3",
     logs: "no adapter: abc test\n",
+  });
+});
+
+test("a process pool is checked for its directory and the CLI it runs", async () => {
+  const cli = fakeCli("exit 0");
+  const check = (launcher: ProcessLauncher, directory: string) =>
+    launcher.check({ pool: "p", launcher: { type: "process", directory }, env: {}, args: ["test"] });
+  const launcher = new ProcessLauncher(cli, tmpdir());
+  assert.deepEqual(await check(launcher, tmpdir()), { ok: true, detail: `Runs ${cli} worker test in ${tmpdir()}` });
+  assert.deepEqual(await check(launcher, "/nonexistent"), {
+    ok: false,
+    error: "launch_process_failed",
+    detail: "There's no directory /nonexistent",
+  });
+  assert.deepEqual(await check(new ProcessLauncher("/nonexistent/coflux", tmpdir()), tmpdir()), {
+    ok: false,
+    error: "launch_process_failed",
+    detail: "The CLI /nonexistent/coflux can't be run",
   });
 });
 
@@ -448,6 +487,48 @@ test("a Docker worker is a container made and started on the socket, and read ba
     const failed = await docker.launch({ worker: "w", pool: "p", launcher, env: {}, args: [] });
     assert.equal(failed.ok, false);
     assert.deepEqual(requests.map((r) => r.method).slice(-1), ["DELETE"]);
+  } finally {
+    server.close();
+  }
+});
+
+test("a Docker pool is checked for its image, which a launch won't pull, and the entrypoint its workers need", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "coflux-docker-"));
+  const socketPath = join(dir, "docker.sock");
+  const images: { [name: string]: unknown } = {
+    "registry.example.com/team/worker:1": { Id: "sha256:0123456789abcdef0123", Config: { Entrypoint: ["coflux", "worker"] } },
+    "python:3.12": { Id: "sha256:fedcba9876543210fedc", Config: { Entrypoint: null, Cmd: ["python3"] } },
+  };
+  const server = createServer((request, response) => {
+    const name = /^\/v1\.47\/images\/(.+)\/json$/.exec(request.url!)?.[1];
+    const image = name === undefined ? undefined : images[name];
+    if (image) response.writeHead(200).end(JSON.stringify(image));
+    else response.writeHead(404).end('{"message": "No such image"}');
+  });
+  await new Promise<void>((resolve) => server.listen(socketPath, resolve));
+  try {
+    const docker = new DockerLauncher();
+    const check = (image: string, dockerHost = `unix://${socketPath}`) =>
+      docker.check({ pool: "p", launcher: { type: "docker", image, dockerHost }, env: {}, args: ["test"] });
+    assert.deepEqual(await check("registry.example.com/team/worker:1"), {
+      ok: true,
+      detail: "Image registry.example.com/team/worker:1 (0123456789ab), running coflux worker, network host",
+    });
+    assert.deepEqual(await check("python:3.12"), {
+      ok: false,
+      error: "image_no_entrypoint",
+      detail: "The image has no entrypoint, so it would run `test` as its command",
+    });
+    assert.deepEqual(await check("worker:2"), {
+      ok: false,
+      error: "launch_image_not_found",
+      detail: "The Docker host has no image worker:2",
+    });
+    assert.deepEqual(await check("worker:1", `unix://${join(dir, "missing.sock")}`), {
+      ok: false,
+      error: "launch_request_failed",
+      detail: "The Docker daemon couldn't be reached",
+    });
   } finally {
     server.close();
   }

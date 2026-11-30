@@ -10,6 +10,7 @@ import {
 import { dirname, join } from "node:path";
 import type { Duplex } from "node:stream";
 import {
+  type CheckResult,
   type Connection,
   type Effect,
   Engine,
@@ -285,6 +286,18 @@ class Project {
     this.callback(() => this.engine.coldLoaded(key, body));
   }
 
+  async check(need: Extract<Need, { type: "check" }>): Promise<void> {
+    const { key, ...request } = need;
+    const launcher = this.launchers.get(request.launcher.type);
+    const result: CheckResult = launcher
+      ? await launcher.check(request).catch((error: unknown) => {
+          console.error(error);
+          return { ok: false as const, error: "check_crashed" };
+        })
+      : { ok: false, error: "launch_unsupported" };
+    this.callback(() => this.engine.checked(key, result));
+  }
+
   // Logs and metrics, in a database of their own, opened when first used.
   get telemetry(): ProjectTelemetry {
     this.telemetryStore ??= new ProjectTelemetry(
@@ -447,7 +460,7 @@ function migrateFromElixir(id: string, dir: string, telemetry: TelemetryConfig):
   }
 }
 
-type Fetcher = Pick<Project, "engine" | "coldGet">;
+type Fetcher = Pick<Project, "engine" | "coldGet" | "check">;
 
 // Whatever the engine needs fetched before it can answer, such as Studio's keys
 // or archived runs. What one round fetches can show what the next needs.
@@ -462,6 +475,7 @@ async function prefetch(project: Fetcher, request: HttpRequest): Promise<void> {
 
 async function fetchNeed(project: Fetcher, need: Need): Promise<void> {
   if (need.type === "cold") return project.coldGet(need.key);
+  if (need.type === "check") return project.check(need);
   const { engine } = project;
   try {
     const response = await fetch(need.url, { signal: AbortSignal.timeout(10_000) });
@@ -518,7 +532,7 @@ export function start(config: ServerConfig): Promise<{ server: Server; stop(): v
         engineConfig(id),
       );
       const probe = toRequest(request, "");
-      await prefetch({ engine, coldGet: async () => {} }, probe);
+      await prefetch({ engine, coldGet: async () => {}, check: async () => {} }, probe);
       const admitted =
         upgrade && !feedOf(probe.path)
           ? probe.path !== "/worker" && engine.upgrade(probe).ok

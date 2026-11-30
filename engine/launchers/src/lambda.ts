@@ -27,6 +27,8 @@ import {
   unauthorized,
 } from "./aws.ts";
 import type {
+  CheckRequest,
+  CheckResult,
   HttpResponse,
   LaunchData,
   LaunchRequest,
@@ -109,6 +111,47 @@ export class LambdaLauncher implements WorkerLauncher {
       }
       const data = await this.invoke(connection, launcher, env, args, timeoutMs, onExit);
       return { ok: true, data, launchedAt: data.launchedAt, expiresAt: data.expiresAt };
+    } catch (error) {
+      const { code, detail } = error instanceof LaunchFailure ? error : launchError(failureOf(error));
+      return { ok: false, error: code, detail };
+    }
+  }
+
+  // The function's configuration, read afresh: that it's there, ready to be
+  // invoked, and has a timeout a worker can do something with.
+  async check({ launcher }: CheckRequest): Promise<CheckResult> {
+    try {
+      const connection = await this.connect(launcher);
+      const response = await this.aws.rest(
+        connection,
+        "lambda",
+        "GET",
+        functionPath(launcher, "configuration"),
+        { query: qualifier(launcher) },
+      );
+      const configuration = parseJson(response.body);
+      const seconds = configuration["Timeout"];
+      if (!Number.isInteger(seconds) || (seconds as number) <= 0) throw new LaunchFailure("launch_api_error");
+      if ((seconds as number) * 1000 < MIN_TIMEOUT_MS) {
+        throw new LaunchFailure(
+          "launch_function_timeout_too_short",
+          `The function's timeout is ${seconds}s; a worker needs at least ${MIN_TIMEOUT_MS / 1000}s`,
+        );
+      }
+      const state = configuration["State"];
+      if (typeof state === "string" && state !== "Active") {
+        const reason = configuration["StateReason"];
+        throw new LaunchFailure(
+          "launch_function_not_ready",
+          `The function is ${state.toLowerCase()}${typeof reason === "string" ? `: ${reason}` : ""}`,
+        );
+      }
+      const name = configuration["FunctionArn"] ?? launcher["function"];
+      const memory = configuration["MemorySize"];
+      return {
+        ok: true,
+        detail: `Function ${name}, timeout ${seconds}s${Number.isInteger(memory) ? `, memory ${memory} MB` : ""}`,
+      };
     } catch (error) {
       const { code, detail } = error instanceof LaunchFailure ? error : launchError(failureOf(error));
       return { ok: false, error: code, detail };

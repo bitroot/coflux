@@ -3,6 +3,8 @@
 
 import { request } from "node:http";
 import type {
+  CheckRequest,
+  CheckResult,
   LaunchData,
   LaunchRequest,
   LaunchResult,
@@ -149,6 +151,39 @@ export class DockerLauncher implements WorkerLauncher {
       if (container !== null) await remove(target, container);
       return { ok: false, error: "launch_request_failed" };
     }
+  }
+
+  // The daemon, and the image, which a launch doesn't pull. A worker is given
+  // its arguments as the container's command, so an image without an
+  // entrypoint (to run `coflux worker`) would run them as a program.
+  async check({ launcher, args }: CheckRequest): Promise<CheckResult> {
+    const dockerHost = typeof launcher["dockerHost"] === "string" ? launcher["dockerHost"] : null;
+    const target = parseDockerHost(dockerHost);
+    if (!target) return { ok: false, error: "launch_bad_parameter", detail: `invalid dockerHost: ${dockerHost}` };
+    const image = launcher["image"] as string;
+    let inspected: Reply;
+    try {
+      inspected = await docker(target, "GET", `/images/${image}/json`);
+    } catch {
+      return { ok: false, error: "launch_request_failed", detail: "The Docker daemon couldn't be reached" };
+    }
+    if (inspected.status === 404) {
+      return { ok: false, error: "launch_image_not_found", detail: `The Docker host has no image ${image}` };
+    }
+    if (inspected.status !== 200) return { ok: false, error: `launch_status:${inspected.status}` };
+    const found = json(inspected);
+    const config = (found["Config"] ?? {}) as { [key: string]: unknown };
+    const entrypoint = config["Entrypoint"];
+    if (!Array.isArray(entrypoint) || entrypoint.length === 0) {
+      return {
+        ok: false,
+        error: "image_no_entrypoint",
+        detail: `The image has no entrypoint, so it would run \`${args.join(" ")}\` as its command`,
+      };
+    }
+    const id = typeof found["Id"] === "string" ? ` (${found["Id"].replace(/^sha256:/, "").slice(0, 12)})` : "";
+    const network = launcher["networkMode"] ?? DEFAULT_NETWORK_MODE;
+    return { ok: true, detail: `Image ${image}${id}, running ${entrypoint.join(" ")}, network ${network}` };
   }
 
   async poll(data: LaunchData): Promise<PollResult> {

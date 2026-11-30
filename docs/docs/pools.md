@@ -402,6 +402,9 @@ coflux pools get mypool
 # Update pool configuration
 coflux pools update mypool --set image=myorg/myapp:v2
 
+# Check that the pool can launch workers, without launching one
+coflux pools check mypool
+
 # View launched workers
 coflux pools launches mypool
 
@@ -417,6 +420,25 @@ coflux pools enable mypool
 # Delete a pool
 coflux pools delete mypool
 ```
+
+### Checking a pool
+
+`coflux pools check` asks the engine to find out whether a pool could launch a
+worker, without launching one. The engine resolves the pool's secrets, and asks
+its launcher what it can without starting anything:
+
+| Launcher | Checks |
+|----------|--------|
+| `process` | The directory exists, and the engine's CLI can be run |
+| `docker` | The Docker host is reachable, has the image (a launch doesn't pull it), and the image has an entrypoint |
+| `kubernetes` | The job is created as a dry run, which the cluster checks as it would a real one, permissions and admission included |
+| `ecs` | The credentials work, the task definition and its container exist, the cluster is active, and the pool has subnets if the task definition uses `awsvpc` networking |
+| `lambda` | The credentials work, the function exists and is active, and its timeout is long enough for a worker |
+
+A check that fails says why with the error a launch would have failed with,
+and the command exits with an error. It also warns of a pool that's disabled,
+and of one whose workers run elsewhere (ECS, Lambda, Kubernetes) but would
+connect to the engine at `localhost`.
 
 ### Exporting and importing
 

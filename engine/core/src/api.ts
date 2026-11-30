@@ -29,7 +29,7 @@ import {
 } from "./fields.ts";
 import { sha256 } from "./hash.ts";
 import { IDEMPOTENCY_WINDOW_MS, startForced } from "./cold.ts";
-import { changeWorker, openSession } from "./fleet.ts";
+import { changeWorker, openSession, poolCheck, takeCheck } from "./fleet.ts";
 import { closeInput, inputValue, readInput, respondInput } from "./inputs.ts";
 import { cancel, executionKey, rerun } from "./lifecycle.ts";
 import { saveManifest } from "./manifests.ts";
@@ -471,6 +471,23 @@ function poolOperation(state: State, name: string, body: Body, ifMatch: string |
       const error = createPool(state, workspace, poolName, pool.ok);
       return error ? poolFailure(error) : { status: 204 };
     }
+    // Answered from the check the host made before the request (see
+    // `prefetch`), or without one for a pool that couldn't get that far.
+    case "check_pool": {
+      if (!workspace) return failure(404, "not_found");
+      const check = poolCheck(state, workspace.id, poolName);
+      if (!check) return failure(404, "not_found");
+      const result = "result" in check ? check.result : takeCheck(state, check.key);
+      if (!result) {
+        return failure(503, "unavailable", { message: "The pool's launcher couldn't be asked" });
+      }
+      return json(200, {
+        ok: result.ok,
+        error: result.ok ? null : result.error,
+        detail: result.detail ?? null,
+        warnings: check.warnings,
+      });
+    }
     case "update_pool": {
       if (!("pool" in body)) return badRequest({ pool: "required" });
       const patch = parsePoolPatch(state, body["pool"]);
@@ -568,6 +585,7 @@ const POOLS = new Set([
   "get_pools",
   "enable_pool",
   "disable_pool",
+  "check_pool",
 ]);
 const INPUTS = new Set(["get_input", "respond_input", "dismiss_input"]);
 

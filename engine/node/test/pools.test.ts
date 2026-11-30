@@ -1064,3 +1064,64 @@ test("a worker that fails before it's ever ready counts against its pool, and on
   harness.submit(workspace);
   assert.equal(calls(harness, "launch").length, 1, "launched for at once");
 });
+
+// Checking
+
+test("a pool is checked by its launcher with what a launch would be, less a session, afresh each time, and launches nothing", () => {
+  const { harness, workspace, create, request } = pools();
+  create("p", { modules: ["test"], launcher: { ...PROCESS, env: { A: "1" } } });
+  harness.checker = () => ({ ok: true, detail: "Runs the CLI in /tmp" });
+  assert.deepEqual(request("check_pool", { poolName: "p" }), {
+    status: 200,
+    body: { ok: true, error: null, detail: "Runs the CLI in /tmp", warnings: [] },
+  });
+  const [need] = harness.checks;
+  assert.equal(need!.pool, "p");
+  assert.deepEqual(need!.launcher, { ...PROCESS, env: { A: "1" } });
+  assert.deepEqual(need!.args, ["test"]);
+  assert.equal(need!.env["A"], "1");
+  assert.equal(need!.env["COFLUX_HOST"], "localhost:7777");
+  assert.ok(!("COFLUX_SESSION" in need!.env), "nothing to connect with");
+  harness.checker = () => ({ ok: false, error: "launch_process_failed", detail: "There's no directory /tmp" });
+  assert.deepEqual(request("check_pool", { poolName: "p" }).body, {
+    ok: false,
+    error: "launch_process_failed",
+    detail: "There's no directory /tmp",
+    warnings: [],
+  });
+  assert.equal(harness.checks.length, 2, "asked again");
+  assert.deepEqual(harness.launcherCalls, []);
+  assert.deepEqual(harness.get(`workspaces/${workspace}/pools/p`).workers, {});
+});
+
+test("a pool that can't be launched for is said to be without asking its launcher, and one the host doesn't check is unavailable", () => {
+  const { harness, create, request } = pools();
+  create("bare", { modules: ["test"] });
+  assert.deepEqual(request("check_pool", { poolName: "bare" }).body, {
+    ok: false,
+    error: "launch_no_launcher",
+    detail: null,
+    warnings: [],
+  });
+  assert.deepEqual(harness.checks, []);
+  assert.deepEqual(request("check_pool", { poolName: "nope" }), { status: 404, body: { error: "not_found" } });
+  create("p", { modules: ["test"], launcher: PROCESS });
+  harness.checker = () => null;
+  const unanswered = request("check_pool", { poolName: "p" });
+  assert.equal(unanswered.status, 503);
+  assert.equal(unanswered.body.error, "unavailable");
+});
+
+test("a check warns of a disabled pool, and of remote workers told to connect to the engine's own machine", () => {
+  const { create, request } = pools(["process", "ecs"]);
+  const ecs = { type: "ecs", cluster: "c", taskDefinition: "t", region: "eu-west-1" };
+  create("remote", { modules: ["test"], launcher: ecs });
+  assert.deepEqual(request("check_pool", { poolName: "remote" }).body.warnings, [
+    { code: "engine_host_local", detail: "localhost:7777" },
+  ]);
+  create("reachable", { modules: ["test"], launcher: { ...ecs, engineHost: "engine.example.com" } });
+  assert.deepEqual(request("check_pool", { poolName: "reachable" }).body.warnings, []);
+  create("local", { modules: ["test"], launcher: PROCESS });
+  request("disable_pool", { poolName: "local" });
+  assert.deepEqual(request("check_pool", { poolName: "local" }).body.warnings, [{ code: "pool_disabled" }]);
+});

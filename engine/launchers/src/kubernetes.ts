@@ -8,6 +8,8 @@
 // and fails to launch on a host that knows of none.
 
 import {
+  type CheckRequest,
+  type CheckResult,
   type HttpClient,
   type HttpRequest,
   type LaunchData,
@@ -39,7 +41,11 @@ interface JobData {
 type Obj = { [key: string]: unknown };
 
 class ApiError extends Error {
-  constructor(readonly reason: string) {
+  constructor(
+    readonly reason: string,
+    // What the API server said, from the Status it answered with.
+    readonly detail: string | null = null,
+  ) {
     super(reason);
   }
 }
@@ -125,10 +131,18 @@ export class KubernetesLauncher implements WorkerLauncher {
       response = await this.http(request);
     } catch (error) {
       // A cluster the host can't trust as the pool says won't be reached at all.
-      throw new ApiError(error instanceof TlsUnsupported ? "tls_unsupported" : "request_failed");
+      if (error instanceof TlsUnsupported) throw new ApiError("tls_unsupported");
+      const why = error instanceof Error && error.message ? `: ${error.message}` : "";
+      throw new ApiError("request_failed", `${cluster.url} couldn't be reached${why}`);
     }
     const { status } = response;
     if (status >= 200 && status < 300) return response.body;
+    let message: unknown;
+    try {
+      message = parseJson(response.body)["message"];
+    } catch {
+      message = null;
+    }
     throw new ApiError(
       status === 404
         ? "not_found"
@@ -141,62 +155,12 @@ export class KubernetesLauncher implements WorkerLauncher {
               : status === 403
                 ? "forbidden"
                 : "api_error",
+      typeof message === "string" && message !== "" ? truncateBytes(message, LOG_MAX_BYTES) : null,
     );
   }
 
   async launch({ launcher, env, args, pool }: LaunchRequest): Promise<LaunchResult> {
-    const namespace = typeof launcher["namespace"] === "string" ? launcher["namespace"] : "default";
-    const jobName = generateJobName(pool);
-    const container: Obj = {
-      name: "worker",
-      image: launcher["image"],
-      args,
-      env: Object.entries(env).map(([name, value]) => ({ name, value })),
-    };
-    if (typeof launcher["imagePullPolicy"] === "string") {
-      container["imagePullPolicy"] = launcher["imagePullPolicy"];
-    }
-    const resources = resourceSpec(launcher["resources"]);
-    if (resources) container["resources"] = resources;
-    if (nonEmpty(launcher["volumeMounts"])) container["volumeMounts"] = launcher["volumeMounts"];
-
-    const podSpec: Obj = { restartPolicy: "Never", containers: [container] };
-    if (typeof launcher["serviceAccount"] === "string") {
-      podSpec["serviceAccountName"] = launcher["serviceAccount"];
-    }
-    if (isObject(launcher["nodeSelector"]) && Object.keys(launcher["nodeSelector"]).length > 0) {
-      podSpec["nodeSelector"] = launcher["nodeSelector"];
-    }
-    if (nonEmpty(launcher["tolerations"])) podSpec["tolerations"] = launcher["tolerations"];
-    if (nonEmpty(launcher["imagePullSecrets"])) {
-      podSpec["imagePullSecrets"] = (launcher["imagePullSecrets"] as string[]).map((name) => ({ name }));
-    }
-    if (nonEmpty(launcher["hostAliases"])) podSpec["hostAliases"] = launcher["hostAliases"];
-    if (nonEmpty(launcher["volumes"])) podSpec["volumes"] = launcher["volumes"];
-
-    const labels: Obj = {
-      "app.kubernetes.io/managed-by": "coflux",
-      "coflux.com/component": "worker",
-      ...(isObject(launcher["labels"]) ? launcher["labels"] : {}),
-    };
-    const annotations = isObject(launcher["annotations"]) ? launcher["annotations"] : {};
-    const podMetadata: Obj = { labels: { ...labels, "job-name": jobName } };
-    if (Object.keys(annotations).length > 0) podMetadata["annotations"] = annotations;
-
-    const jobSpec: Obj = {
-      backoffLimit: 0,
-      ttlSecondsAfterFinished: 300,
-      template: { metadata: podMetadata, spec: podSpec },
-    };
-    if (typeof launcher["activeDeadlineSeconds"] === "number") {
-      jobSpec["activeDeadlineSeconds"] = launcher["activeDeadlineSeconds"];
-    }
-    const job = {
-      apiVersion: "batch/v1",
-      kind: "Job",
-      metadata: { name: jobName, namespace, labels },
-      spec: jobSpec,
-    };
+    const { job, namespace } = jobFor(launcher, env, args, pool);
     try {
       const cluster = await this.cluster(launcher);
       const body = parseJson(
@@ -208,10 +172,21 @@ export class KubernetesLauncher implements WorkerLauncher {
       const data: JobData = { jobName: name, namespace };
       return { ok: true, data };
     } catch (error) {
-      const reason = error instanceof ApiError ? error.reason : "api_error";
-      const code = LAUNCH_ERRORS[reason] ?? "launch_api_error";
-      const detail = LAUNCH_DETAILS[reason];
-      return detail ? { ok: false, error: code, detail } : { ok: false, error: code };
+      return launchFailure(error);
+    }
+  }
+
+  // The job a launch would create, created as a dry run: the API server checks
+  // it as it would a real one, permissions and admission included, and keeps
+  // nothing.
+  async check({ launcher, env, args, pool }: CheckRequest): Promise<CheckResult> {
+    const { job, namespace } = jobFor(launcher, env, args, pool);
+    try {
+      const cluster = await this.cluster(launcher);
+      await this.request(cluster, "POST", `/apis/batch/v1/namespaces/${namespace}/jobs?dryRun=All`, job);
+      return { ok: true, detail: `Job for image ${launcher["image"]} accepted in namespace ${namespace} (dry run)` };
+    } catch (error) {
+      return launchFailure(error);
     }
   }
 
@@ -300,6 +275,77 @@ export class KubernetesLauncher implements WorkerLauncher {
       return null;
     }
   }
+}
+
+// The job a launch creates for a worker, and the namespace it's in.
+function jobFor(
+  launcher: Launcher,
+  env: { [name: string]: string },
+  args: string[],
+  pool: string,
+): { job: Obj; namespace: string } {
+  const namespace = typeof launcher["namespace"] === "string" ? launcher["namespace"] : "default";
+  const jobName = generateJobName(pool);
+  const container: Obj = {
+    name: "worker",
+    image: launcher["image"],
+    args,
+    env: Object.entries(env).map(([name, value]) => ({ name, value })),
+  };
+  if (typeof launcher["imagePullPolicy"] === "string") {
+    container["imagePullPolicy"] = launcher["imagePullPolicy"];
+  }
+  const resources = resourceSpec(launcher["resources"]);
+  if (resources) container["resources"] = resources;
+  if (nonEmpty(launcher["volumeMounts"])) container["volumeMounts"] = launcher["volumeMounts"];
+
+  const podSpec: Obj = { restartPolicy: "Never", containers: [container] };
+  if (typeof launcher["serviceAccount"] === "string") {
+    podSpec["serviceAccountName"] = launcher["serviceAccount"];
+  }
+  if (isObject(launcher["nodeSelector"]) && Object.keys(launcher["nodeSelector"]).length > 0) {
+    podSpec["nodeSelector"] = launcher["nodeSelector"];
+  }
+  if (nonEmpty(launcher["tolerations"])) podSpec["tolerations"] = launcher["tolerations"];
+  if (nonEmpty(launcher["imagePullSecrets"])) {
+    podSpec["imagePullSecrets"] = (launcher["imagePullSecrets"] as string[]).map((name) => ({ name }));
+  }
+  if (nonEmpty(launcher["hostAliases"])) podSpec["hostAliases"] = launcher["hostAliases"];
+  if (nonEmpty(launcher["volumes"])) podSpec["volumes"] = launcher["volumes"];
+
+  const labels: Obj = {
+    "app.kubernetes.io/managed-by": "coflux",
+    "coflux.com/component": "worker",
+    ...(isObject(launcher["labels"]) ? launcher["labels"] : {}),
+  };
+  const annotations = isObject(launcher["annotations"]) ? launcher["annotations"] : {};
+  const podMetadata: Obj = { labels: { ...labels, "job-name": jobName } };
+  if (Object.keys(annotations).length > 0) podMetadata["annotations"] = annotations;
+
+  const jobSpec: Obj = {
+    backoffLimit: 0,
+    ttlSecondsAfterFinished: 300,
+    template: { metadata: podMetadata, spec: podSpec },
+  };
+  if (typeof launcher["activeDeadlineSeconds"] === "number") {
+    jobSpec["activeDeadlineSeconds"] = launcher["activeDeadlineSeconds"];
+  }
+  const job = {
+    apiVersion: "batch/v1",
+    kind: "Job",
+    metadata: { name: jobName, namespace, labels },
+    spec: jobSpec,
+  };
+  return { job, namespace };
+}
+
+// A failed request as a launch's failure, with what the API server said
+// about it where there's nothing more particular to say.
+function launchFailure(error: unknown): { ok: false; error: string; detail?: string } {
+  const reason = error instanceof ApiError ? error.reason : "api_error";
+  const code = LAUNCH_ERRORS[reason] ?? "launch_api_error";
+  const detail = LAUNCH_DETAILS[reason] ?? (error instanceof ApiError ? error.detail : null);
+  return detail ? { ok: false, error: code, detail } : { ok: false, error: code };
 }
 
 const nonEmpty = (value: unknown) => Array.isArray(value) && value.length > 0;

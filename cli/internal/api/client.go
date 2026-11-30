@@ -357,6 +357,35 @@ func (c *Client) DisablePool(ctx context.Context, workspaceID, poolName string) 
 	return err
 }
 
+// PoolCheck is what checking a pool found: whether its launcher could launch
+// a worker, with the error a launch would fail with if not, what the launcher
+// said, and anything the engine could see was wrong without asking it.
+type PoolCheck struct {
+	OK       bool               `json:"ok"`
+	Error    string             `json:"error"`
+	Detail   string             `json:"detail"`
+	Warnings []PoolCheckWarning `json:"warnings"`
+}
+
+type PoolCheckWarning struct {
+	Code   string `json:"code"`
+	Detail string `json:"detail,omitempty"`
+}
+
+// CheckPool asks a pool's launcher whether it could launch a worker, without
+// launching one.
+func (c *Client) CheckPool(ctx context.Context, workspaceID, poolName string) (*PoolCheck, error) {
+	body := map[string]any{
+		"workspaceId": workspaceID,
+		"poolName":    poolName,
+	}
+	var result PoolCheck
+	if _, err := c.post(ctx, "/api/check_pool", body, &result); err != nil {
+		return nil, err
+	}
+	return &result, nil
+}
+
 // ErrConflict indicates the pool configuration has changed since the ETag was fetched.
 var ErrConflict = errors.New("conflict: pool configuration has changed, re-run to see updated plan")
 

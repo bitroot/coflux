@@ -4,7 +4,7 @@
 
 import type { Principal, StudioKeys } from "./auth.ts";
 import { Bundles } from "./cold.ts";
-import type { ConnId, Effect, Host } from "./host.ts";
+import type { CheckResult, ConnId, Effect, Host } from "./host.ts";
 import { withdraw } from "./limits.ts";
 import type { Producer, Subscription } from "./streams.ts";
 import type { Json, Topics } from "./topics.ts";
@@ -363,6 +363,9 @@ export class State {
   fleet = new Map<number, Worker>();
   workerIds = new Map<string, number>();
   nextLaunchAt: number | null = null;
+  // Pool checks the host has made, by key, until the request that asked for
+  // each has its result. Losing them only means checking again.
+  checks = new Map<string, { result: CheckResult; at: number }>();
 
   // Why the project is on hold, if it is. Not rebuilt: it's the host's to say.
   hold: Hold | null;

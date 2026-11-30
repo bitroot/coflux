@@ -11,6 +11,8 @@ export type {
 } from "./engine.ts";
 export type {
   Attachment,
+  CheckRequest,
+  CheckResult,
   ConnId,
   Connection,
   Effect,

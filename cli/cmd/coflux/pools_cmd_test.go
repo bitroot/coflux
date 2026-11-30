@@ -307,6 +307,73 @@ func TestPoolsDeleteDisableAndEnable(t *testing.T) {
 	}
 }
 
+func TestPoolsCheckSaysWhatTheLauncherFoundAndWarns(t *testing.T) {
+	engine := capturedEngine(t)
+	engine.Reply("POST", "/api/check_pool", map[string]any{
+		"ok":     true,
+		"error":  nil,
+		"detail": "Task definition worker:3, container worker, cluster coflux",
+		"warnings": []any{
+			map[string]any{"code": "engine_host_local", "detail": "localhost:7777"},
+			map[string]any{"code": "something_new"},
+		},
+	})
+	got := lines(plainText(mustRunCLI(t, engine, "pools", "check", "gpu")))
+	want := []string{
+		"✓ Pool 'gpu' can launch workers.",
+		"  Task definition worker:3, container worker, cluster coflux",
+		"! Workers will connect to localhost:7777, which they can't reach from where they run. Set the pool's engineHost.",
+		"! something_new",
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("output:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+	body := engine.Only("POST", "/api/check_pool").JSON(t)
+	if want := (map[string]any{"workspaceId": capturedWorkspace, "poolName": "gpu"}); !reflect.DeepEqual(body, want) {
+		t.Errorf("request = %v, want %v", body, want)
+	}
+}
+
+func TestPoolsCheckFailsWithTheErrorALaunchWouldHave(t *testing.T) {
+	engine := capturedEngine(t)
+	check := map[string]any{
+		"ok":       false,
+		"error":    "launch_cluster_not_found",
+		"detail":   nil,
+		"warnings": []any{map[string]any{"code": "pool_disabled"}},
+	}
+	engine.Reply("POST", "/api/check_pool", check)
+	// Exits with an error, having said what it was.
+	run := runCLI(t, engine, "pools", "check", "gpu")
+	if run.err != exitStatus(1) {
+		t.Errorf("err = %v", run.err)
+	}
+	want := []string{
+		"✗ Pool 'gpu' can't launch workers: launch_cluster_not_found",
+		"! The pool is disabled, so it won't launch anything.",
+	}
+	if got := lines(plainText(run.stdout)); !slices.Equal(got, want) {
+		t.Errorf("output:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+
+	engine = capturedEngine(t)
+	engine.Reply("POST", "/api/check_pool", check)
+	run = runCLI(t, engine, "pools", "check", "gpu", "-o", "json")
+	var got map[string]any
+	if err := json.Unmarshal([]byte(run.stdout), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got["ok"] != false || got["error"] != "launch_cluster_not_found" || run.err != exitStatus(1) {
+		t.Errorf("output = %v, err = %v", got, run.err)
+	}
+
+	engine = capturedEngine(t)
+	engine.Fail("POST", "/api/check_pool", http.StatusNotFound, fixture(t, "error_not_found"))
+	if run := runCLI(t, engine, "pools", "check", "gpu"); run.err == nil || run.err.Error() != "not_found" {
+		t.Errorf("err = %v", run.err)
+	}
+}
+
 func launchesEngine(t *testing.T) *enginetest.Engine {
 	engine := capturedEngine(t)
 	engine.Topic("workspaces/"+capturedWorkspace+"/pools/gpu", map[string]any{

@@ -9,6 +9,8 @@ Enhancements:
 - Adds a Lambda launcher (`lambda`).
 - Adds pool launch policies and limits: `launchPolicy`, `maxWorkers`, `maxExecutions` and `maxDuration`.
 - Adds role assumption to the ECS launcher (`roleArn`, `roleExternalId`), and the tail of a failed ECS worker's logs.
+- Adds pool checks (`check_pool`, and `coflux pools check`): the pool's launcher is asked whether it could launch a worker, without launching one, and says why not with the error a launch would have. A Kubernetes pool's job is created as a dry run. A host answers a check as a `check` need, from `prefetch`.
+- Keeps what the Kubernetes API server said about a launch it refused, as the failure's detail.
 - Asks a worker to stop over its own connection before asking its launcher.
 - Holds a pool back briefly when a launch is throttled, rather than counting it as a failure.
 - Adds project holds (`COFLUX_HOLD`): running work finishes, nothing new starts, and new runs are refused with `403 held`.

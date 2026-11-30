@@ -220,6 +220,28 @@ class TestPoolLifecycle:
         cli.pools_delete("test-pool", host=host)
         assert "test-pool" not in cli.pools_list(host=host)
 
+    def test_check(self, pool_env):
+        """A pool's check asks its launcher whether it could launch a worker,
+        without launching one, and one that couldn't fails as a launch would."""
+        host = pool_env["host"]
+        _create_pool(pool_env, "test-pool", adapter=_adapter(pool_env), modules=["test"])
+        check = cli.pools_check("test-pool", host=host)
+        assert check["ok"] is True, check
+        assert check["detail"]
+        assert cli.pools_launches("test-pool", host=host) == {}
+
+        if pool_env["launcher"] == "process":
+            cli.pools_create(
+                "broken", type="process", process_dir="/nonexistent", host=host
+            )
+            error = "launch_process_failed"
+        else:
+            _create_pool(pool_env, "broken", sets=["cluster=missing"])
+            error = "launch_cluster_not_found"
+        check = cli.pools_check("broken", host=host)
+        assert check["ok"] is False
+        assert check["error"] == error
+
 
 class TestLaunchedWorkers:
     def test_auto_launch_worker(self, pool_env):

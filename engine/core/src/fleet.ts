@@ -10,7 +10,14 @@
 // when a stop is due again, is only in memory: losing that costs a poll or a
 // stop asked twice, which launchers take in their stride.
 
-import type { Launcher, LaunchResult, PollResult, StopResult } from "./host.ts";
+import type {
+  CheckRequest,
+  CheckResult,
+  Launcher,
+  LaunchResult,
+  PollResult,
+  StopResult,
+} from "./host.ts";
 import { type Principal, principalJson } from "./auth.ts";
 import { abandon } from "./lifecycle.ts";
 import { POOLS, readDefinition } from "./pools.ts";
@@ -564,16 +571,20 @@ function awsCredentials(value: string): Launcher["credentials"] | null {
     : { accessKeyId, secretAccessKey };
 }
 
+// Where a pool's workers connect to.
+const engineHostOf = (state: State, launcher: Obj | Launcher): string =>
+  typeof launcher["engineHost"] === "string"
+    ? launcher["engineHost"]
+    : (state.config.engineHost ?? "localhost:7777");
+
 // What a launched worker needs to connect, plus the pool's own environment.
-function launchEnv(state: State, workspace: string, token: string, launcher: Launcher) {
+// Without a token for one that's only being checked.
+function launchEnv(state: State, workspace: string, token: string | null, launcher: Launcher) {
   const env: { [name: string]: string } = {
-    COFLUX_HOST:
-      typeof launcher["engineHost"] === "string"
-        ? launcher["engineHost"]
-        : (state.config.engineHost ?? "localhost:7777"),
+    COFLUX_HOST: engineHostOf(state, launcher),
     COFLUX_WORKSPACE: workspace,
-    COFLUX_SESSION: token,
   };
+  if (token !== null) env["COFLUX_SESSION"] = token;
   if (state.config.project) env["COFLUX_PROJECT"] = state.config.project;
   if (Array.isArray(launcher["adapter"])) {
     env["COFLUX_WORKER_ADAPTER"] = (launcher["adapter"] as string[]).join(",");
@@ -736,6 +747,80 @@ function deactivate(state: State, worker: Worker, error: string | null, logs: st
     state.removeSession(session);
   }
   state.touchWorkers(worker.workspaceId, worker.pool);
+}
+
+// Checking
+
+// How long a check's result is kept for the request that asked for it, which
+// makes it straight away, unless it's lost.
+const CHECK_TTL_MS = 60_000;
+
+// Launchers that run workers somewhere else, which can't reach an engine on
+// this machine's loopback address.
+const REMOTE_LAUNCHERS = new Set(["ecs", "lambda", "kubernetes"]);
+
+// What the engine can see is wrong with a pool without asking its launcher.
+export type CheckWarning = { code: string; detail?: string };
+
+// Checking a pool: the launch its launcher is asked about, under a key for its
+// result, or the result already, for one that can't get as far as asking.
+export type PoolCheck = { warnings: CheckWarning[] } & (
+  | { key: string; request: CheckRequest }
+  | { result: CheckResult }
+);
+
+// Undefined for a pool there isn't. The key changes with the pool, so that a
+// result is only for the pool as it was checked.
+export function poolCheck(state: State, workspaceId: number, name: string): PoolCheck | undefined {
+  const pool = state.pools.get(workspaceId)?.get(name);
+  if (!pool) return undefined;
+  const warnings = checkWarnings(state, pool);
+  const resolved = resolveLauncher(state, workspaceId, launcherOf(pool));
+  if ("error" in resolved) {
+    return { warnings, result: { ok: false, error: resolved.error, detail: resolved.detail || null } };
+  }
+  const workspace = workspaceName(state, workspaceId) ?? "";
+  const key = `${workspaceId}\0${name}\0${sha256(JSON.stringify(pool.definition))}`;
+  return {
+    warnings,
+    key,
+    request: {
+      pool: name,
+      launcher: resolved.ok,
+      env: launchEnv(state, workspace, null, resolved.ok),
+      args: workerArgs(pool),
+    },
+  };
+}
+
+function checkWarnings(state: State, pool: Pool): CheckWarning[] {
+  const warnings: CheckWarning[] = [];
+  if (pool.disabled) warnings.push({ code: "pool_disabled" });
+  const launcher = launcherOf(pool);
+  const type = launcher?.["type"];
+  if (launcher && typeof type === "string" && REMOTE_LAUNCHERS.has(type)) {
+    const host = engineHostOf(state, launcher);
+    if (/^(localhost|127\.|\[::1\])/i.test(host)) {
+      warnings.push({ code: "engine_host_local", detail: host });
+    }
+  }
+  return warnings;
+}
+
+// The host has made a check.
+export function checked(state: State, key: string, result: CheckResult): void {
+  const now = state.now();
+  for (const [other, { at }] of state.checks) {
+    if (now - at > CHECK_TTL_MS) state.checks.delete(other);
+  }
+  state.checks.set(key, { result, at: now });
+}
+
+// A check's result, for the request that asked for it, which has it once.
+export function takeCheck(state: State, key: string): CheckResult | undefined {
+  const entry = state.checks.get(key);
+  state.checks.delete(key);
+  return entry?.result;
 }
 
 // The pass

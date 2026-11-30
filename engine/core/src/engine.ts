@@ -1,5 +1,6 @@
 import { type HttpRequest, type HttpResponse, failure, json, operation } from "./api.ts";
 import {
+  type Access,
   type Principal,
   authenticate,
   coversAny,
@@ -23,15 +24,26 @@ import { isObject } from "./fields.ts";
 import { decodeBase64Url, sha256 } from "./hash.ts";
 import {
   activated,
+  checked,
   fleetDeadline,
   launched,
   loadFleet,
+  poolCheck,
   polled,
   runFleet,
   stopped,
   workerExited,
 } from "./fleet.ts";
-import type { Attachment, ConnId, Host, LaunchResult, PollResult, StopResult } from "./host.ts";
+import type {
+  Attachment,
+  CheckRequest,
+  CheckResult,
+  ConnId,
+  Host,
+  LaunchResult,
+  PollResult,
+  StopResult,
+} from "./host.ts";
 import {
   abandon,
   admit,
@@ -72,8 +84,13 @@ import { liveWorkspace, loadWorkspaces, WORKSPACES, type WorkspaceRow } from "./
 export type { EngineConfig, Hold, HttpRequest, HttpResponse, Limits };
 
 // What the host has to fetch before making a request: a URL, given to
-// `fetched`, or an object from cold storage, given to `coldLoaded`.
-export type Need = { type: "url"; url: string } | { type: "cold"; key: string };
+// `fetched`; an object from cold storage, given to `coldLoaded`; or a check of
+// a pool's launcher, made with what a launch would be (less a session) and
+// given to `checked`.
+export type Need =
+  | { type: "url"; url: string }
+  | { type: "cold"; key: string }
+  | ({ type: "check"; key: string } & CheckRequest);
 
 export type Upgrade =
   | { ok: true; protocol: string | null; attachment: Attachment }
@@ -826,19 +843,28 @@ export class Engine {
   }
 
   // What the engine needs fetched before it can answer this request, since it
-  // can't wait for anything: Studio's keys, or archived runs the request names.
-  // The host fetches each, gives the results to `fetched` and `coldLoaded`, and
-  // asks again, until nothing's needed. Then it makes the request as usual. A
-  // request is only let have what it needs from cold storage once the keys it
-  // might need to be authenticated are in.
+  // can't wait for anything: Studio's keys, archived runs the request names, or
+  // a check of the pool it asks about. The host fetches each, gives the results
+  // to `fetched`, `coldLoaded` and `checked`, and asks again, until nothing's
+  // needed. Then it makes the request as usual. A request is only let have
+  // anything once the keys it might need to be authenticated are in.
   prefetch(request: HttpRequest): Need[] {
     const { state } = this;
     const bearer =
       bearerToken(request) ?? socketToken(request.headers["sec-websocket-protocol"]);
     const url = studioKeysUrl(state, bearer);
     if (url !== null) return [{ type: "url", url }];
-    if (!authenticate(state, bearer, request.headers["host"])) return [];
-    return coldNeeds(state, requestRuns(request)).unloaded.map((key) => ({ type: "cold", key }));
+    const access = authenticate(state, bearer, request.headers["host"]);
+    if (!access) return [];
+    const cold: Need[] = coldNeeds(state, requestRuns(request)).unloaded.map((key) => ({
+      type: "cold",
+      key,
+    }));
+    return [...cold, ...checkNeeds(state, request, access)];
+  }
+
+  checked(key: string, result: CheckResult): void {
+    checked(this.state, key, result);
   }
 
   // Whether an archived run the request names isn't loaded. If one isn't, it's
@@ -939,7 +965,28 @@ export class Engine {
 const WAKE_RETRY_MIN_MS = 1000;
 const WAKE_RETRY_MAX_MS = 60_000;
 
-const READ_ONLY = new Set(["get_input", "get_catalog", "get_catalog_versions", "get_pools"]);
+const READ_ONLY = new Set([
+  "get_input",
+  "get_catalog",
+  "get_catalog_versions",
+  "get_pools",
+  "check_pool",
+]);
+
+// A pool check is answered from what its launcher said, which only the host
+// can ask, so it's asked for here, for a pool the caller may see that has no
+// result waiting. One that can't get as far as asking is answered without.
+function checkNeeds(state: State, request: HttpRequest, access: Access): Need[] {
+  if (request.method !== "POST" || request.path !== "/api/check_pool") return [];
+  if (access.type === "session") return [];
+  const body = parseBody(request.body);
+  const workspace = body && liveWorkspace(state, body["workspaceId"]);
+  if (!workspace || !coversAny(access.workspaces, workspace.name)) return [];
+  const name = body["poolName"];
+  const check = typeof name === "string" ? poolCheck(state, workspace.id, name) : undefined;
+  if (!check || !("key" in check) || state.checks.has(check.key)) return [];
+  return [{ type: "check", key: check.key, ...check.request }];
+}
 
 // A request's body is a JSON object, or it's malformed.
 function parseBody(text: string): Record<string, never> | null {

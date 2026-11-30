@@ -35,6 +35,7 @@ func init() {
 	poolsCmd.AddCommand(poolsLaunchesCmd)
 	poolsCmd.AddCommand(poolsDisableCmd)
 	poolsCmd.AddCommand(poolsEnableCmd)
+	poolsCmd.AddCommand(poolsCheckCmd)
 	poolsCmd.AddCommand(poolsExportCmd)
 	poolsCmd.AddCommand(poolsImportCmd)
 }
@@ -1119,6 +1120,96 @@ func runPoolsEnable(cmd *cobra.Command, args []string) error {
 
 	fmt.Printf("Enabled pool '%s'.\n", name)
 	return nil
+}
+
+// pools check
+var poolsCheckCmd = &cobra.Command{
+	Use:   "check <name>",
+	Short: "Check that a pool can launch workers",
+	Long: `Check that a pool can launch workers, without launching one.
+
+The engine asks the pool's launcher only what it can without starting anything:
+that its secrets resolve and its credentials work, and that the task definition,
+function, image or directory it names is there. A Kubernetes pool's job is
+created as a dry run, which the cluster checks as it would a real one.
+
+Exits with an error if a launch would fail.`,
+	Args: cobra.ExactArgs(1),
+	RunE: runPoolsCheck,
+}
+
+// What the engine's check warnings mean. Anything not listed is printed by
+// its code.
+var poolCheckWarnings = map[string]string{
+	"pool_disabled":     "The pool is disabled, so it won't launch anything.",
+	"engine_host_local": "Workers will connect to %s, which they can't reach from where they run. Set the pool's engineHost.",
+}
+
+func runPoolsCheck(cmd *cobra.Command, args []string) error {
+	name := args[0]
+
+	workspace, err := requireWorkspace()
+	if err != nil {
+		return err
+	}
+
+	client, err := newClient()
+	if err != nil {
+		return err
+	}
+
+	workspaceID, err := resolveWorkspaceID(cmd.Context(), client, workspace)
+	if err != nil {
+		return err
+	}
+
+	check, err := client.CheckPool(cmd.Context(), workspaceID, name)
+	if err != nil {
+		return err
+	}
+
+	if isOutput("json") {
+		if err := outputJSON(check); err != nil {
+			return err
+		}
+	} else {
+		for _, line := range poolCheckLines(name, check) {
+			fmt.Println(line)
+		}
+	}
+	// What was wrong has been said, in the output.
+	if !check.OK {
+		return exitStatus(1)
+	}
+	return nil
+}
+
+func poolCheckLines(name string, check *api.PoolCheck) []string {
+	var lines []string
+	if check.OK {
+		lines = append(lines, fmt.Sprintf("%s✓%s Pool '%s' can launch workers.", colorGreen, colorReset, name))
+	} else {
+		lines = append(lines, fmt.Sprintf("%s✗%s Pool '%s' can't launch workers: %s", colorRed, colorReset, name, check.Error))
+	}
+	if check.Detail != "" {
+		for _, line := range strings.Split(check.Detail, "\n") {
+			lines = append(lines, "  "+line)
+		}
+	}
+	for _, warning := range check.Warnings {
+		text, ok := poolCheckWarnings[warning.Code]
+		switch {
+		case !ok:
+			text = warning.Code
+			if warning.Detail != "" {
+				text += ": " + warning.Detail
+			}
+		case strings.Contains(text, "%s"):
+			text = fmt.Sprintf(text, warning.Detail)
+		}
+		lines = append(lines, fmt.Sprintf("%s!%s %s", colorYellow, colorReset, text))
+	}
+	return lines
 }
 
 // pools export

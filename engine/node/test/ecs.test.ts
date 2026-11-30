@@ -482,3 +482,89 @@ test("an ECS task's stop is read for whether it failed, and how", async () => {
     }
   }
 });
+
+test("an ECS pool is checked against its task definition and cluster, without running a task", async () => {
+  const definition = (fields: { [key: string]: unknown } = {}): Reply => [
+    200,
+    {
+      taskDefinition: {
+        family: "worker-task",
+        revision: 3,
+        networkMode: "awsvpc",
+        containerDefinitions: [{ name: "worker" }],
+        ...fields,
+      },
+    },
+  ];
+  const active: Reply = [200, { clusters: [{ status: "ACTIVE" }], failures: [] }];
+  const cases: [string, Answers, { [key: string]: unknown }, unknown][] = [
+    [
+      "ready",
+      { DescribeTaskDefinition: () => definition(), DescribeClusters: () => active },
+      { subnets: ["subnet-1"] },
+      { ok: true, detail: "Task definition worker-task:3, container worker, cluster test-cluster" },
+    ],
+    [
+      "describing the cluster isn't allowed",
+      {
+        DescribeTaskDefinition: () => definition(),
+        DescribeClusters: () => [400, { __type: "AccessDeniedException", message: "No." }],
+      },
+      { subnets: ["subnet-1"] },
+      { ok: true, detail: "Task definition worker-task:3, container worker, cluster test-cluster" },
+    ],
+    [
+      "awsvpc without subnets",
+      { DescribeTaskDefinition: () => definition(), DescribeClusters: () => active },
+      {},
+      {
+        ok: false,
+        error: "launch_invalid",
+        detail: "The task definition uses awsvpc networking, so the pool needs subnets",
+      },
+    ],
+    [
+      "no such container",
+      { DescribeTaskDefinition: () => definition({ networkMode: "bridge" }), DescribeClusters: () => active },
+      { containerName: "app" },
+      { ok: false, error: "launch_no_container", detail: "The task definition has no container named app" },
+    ],
+    [
+      "no such task definition",
+      {
+        DescribeTaskDefinition: () => [400, { __type: "ClientException", message: "Unable to describe task definition." }],
+      },
+      {},
+      { ok: false, error: "launch_task_definition_not_found", detail: "Unable to describe task definition." },
+    ],
+    [
+      "no such cluster",
+      {
+        DescribeTaskDefinition: () => definition(),
+        DescribeClusters: () => [200, { clusters: [], failures: [{ reason: "MISSING" }] }],
+      },
+      { subnets: ["subnet-1"] },
+      { ok: false, error: "launch_cluster_not_found", detail: null },
+    ],
+    [
+      "inactive cluster",
+      {
+        DescribeTaskDefinition: () => definition(),
+        DescribeClusters: () => [200, { clusters: [{ status: "INACTIVE" }], failures: [] }],
+      },
+      { subnets: ["subnet-1"] },
+      { ok: false, error: "launch_cluster_inactive", detail: "The cluster is inactive" },
+    ],
+  ];
+  for (const [name, answers, fields, expected] of cases) {
+    const ecs = await ecsServer(answers);
+    try {
+      const launcher = { ...CLUSTER, endpoint: ecs.endpoint, ...fields } as Launcher;
+      const result = await hostEcs().check({ pool: "p", launcher, env: {}, args: ["test"] });
+      assert.deepEqual(result, expected, name);
+      assert.equal(ecs.of("RunTask").length, 0, name);
+    } finally {
+      await ecs.close();
+    }
+  }
+});

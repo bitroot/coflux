@@ -15,11 +15,13 @@
 // doesn't leave them reconnecting to nothing.
 
 import { type ChildProcess, execFile, spawn } from "node:child_process";
-import { closeSync, mkdirSync, openSync, rmSync } from "node:fs";
-import { open } from "node:fs/promises";
+import { closeSync, constants as fs, mkdirSync, openSync, rmSync } from "node:fs";
+import { access, open, stat } from "node:fs/promises";
 import { constants } from "node:os";
 import { join } from "node:path";
 import type {
+  CheckRequest,
+  CheckResult,
   LaunchData,
   LaunchRequest,
   LaunchResult,
@@ -66,6 +68,26 @@ export class ProcessLauncher implements WorkerLauncher {
     // Where workers' output goes.
     private readonly logDir: string,
   ) {}
+
+  // What a worker would be started in, and with.
+  async check({ launcher, args }: CheckRequest): Promise<CheckResult> {
+    const directory = launcher["directory"] as string;
+    const isDirectory = await stat(directory).then(
+      (s) => s.isDirectory(),
+      () => false,
+    );
+    if (!isDirectory) {
+      return { ok: false, error: "launch_process_failed", detail: `There's no directory ${directory}` };
+    }
+    const runnable = await access(this.cliPath, fs.X_OK).then(
+      () => true,
+      () => false,
+    );
+    if (!runnable) {
+      return { ok: false, error: "launch_process_failed", detail: `The CLI ${this.cliPath} can't be run` };
+    }
+    return { ok: true, detail: `Runs ${this.cliPath} worker ${args.join(" ")} in ${directory}` };
+  }
 
   async launch({ worker, launcher, env, args, onExit }: LaunchRequest): Promise<LaunchResult> {
     const log = join(this.logDir, `${worker}.log`);

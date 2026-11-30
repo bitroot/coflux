@@ -131,6 +131,24 @@ export type LaunchResult =
   | { ok: true; data: LaunchData; launchedAt?: number; expiresAt?: number | null }
   | { ok: false; error: string; detail?: string | null };
 
+// What a pool's launcher is checked with: its config with its secrets' values,
+// and the environment and arguments a worker would be launched with, less a
+// session to connect with.
+export interface CheckRequest {
+  pool: string;
+  launcher: Launcher;
+  env: { [name: string]: string };
+  args: string[];
+}
+
+// What a launcher found, asked whether it could launch for a pool without
+// launching: that it could, with what it would launch (the image, the task
+// definition) as `detail`, or the error a launch would fail with, coded as one
+// would be.
+export type CheckResult =
+  | { ok: true; detail?: string | null }
+  | { ok: false; error: string; detail?: string | null };
+
 // A worker that has exited says why, with null for a clean exit, and the tail
 // of its output. One still running can say what it's waiting on, if anything
 // (a pod that can't be scheduled), as `detail`. A launcher that couldn't find
