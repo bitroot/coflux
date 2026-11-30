@@ -413,7 +413,10 @@ test("a pool that can't be is refused, saying which field is wrong, and isn't ma
     [{ idleTimeoutMs: -1, launcher: PROCESS }, { "pool.idleTimeoutMs": "invalid" }],
     [{ launcher: { ...PROCESS, env: { COFLUX_HOST: "x" } } }, { "pool.launcher.env": "reserved" }],
     [{ launcher: { ...PROCESS, concurrency: 0 } }, { "pool.launcher.concurrency": "out_of_range" }],
-    [{ launcher: { type: "docker", image: "i" } }, { "pool.launcher": "invalid" }],
+    // A type this engine doesn't launch with, and one there's no such thing as.
+    [{ launcher: { type: "docker", image: "i" } }, { "pool.launcher.type": "unsupported" }],
+    [{ launcher: { type: "podman", image: "i" } }, { "pool.launcher.type": "unknown_value" }],
+    [{ launcher: { directory: "/tmp" } }, { "pool.launcher.type": "required" }],
     [{ launcher: { type: "process" } }, { "pool.launcher.directory": "required" }],
     [
       { launcher: { ...ecs, launchType: "EC2", capacityProvider: "FARGATE_SPOT" } },
@@ -474,7 +477,7 @@ test("a patch to a launcher keeps what it doesn't name, merges environments by k
   });
   assert.deepEqual(update("p", { launcher: { type: "kubernetes" } }), {
     status: 400,
-    body: { error: "bad_request", details: { "pool.launcher": "invalid" } },
+    body: { error: "bad_request", details: { "pool.launcher.type": "unsupported" } },
   });
   assert.deepEqual(update("p", { launcher: { concurrency: 0 } }), {
     status: 400,
@@ -558,7 +561,7 @@ test("a workspace's pools are replaced together, keeping whether each is disable
   });
   assert.deepEqual(
     request("update_pools", { pools: { d: { launcher: { type: "kubernetes", image: "i", tokenSecret: "s" } } } }),
-    { status: 400, body: { error: "bad_request", details: { "pools.d.launcher": "invalid" } } },
+    { status: 400, body: { error: "bad_request", details: { "pools.d.launcher.type": "unsupported" } } },
   );
   assert.deepEqual(request("update_pools", { pools: { "not a name": { launcher: PROCESS } } }).body, {
     error: "bad_request",

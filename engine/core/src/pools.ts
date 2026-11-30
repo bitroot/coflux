@@ -207,12 +207,21 @@ export function readDefinition(json: string): Obj {
 // Flags that are only kept when they're set.
 const TRUE_ONLY = new Set(["insecure", "assignPublicIp"]);
 
+// A launcher type, which has to be one this engine is configured to launch
+// with: a type it knows of can still be one it can't use where it runs.
+function parseType(state: State, value: Json | undefined): Parsed<string> {
+  if (value === undefined || value === null) return { error: "required" };
+  if (typeof value !== "string" || !LAUNCHER_TYPES.includes(value)) return { error: "unknown_value" };
+  if (!(state.config.launcherTypes ?? []).includes(value)) return { error: "unsupported" };
+  return { ok: value };
+}
+
 function parseLauncher(state: State, value: Json): Parsed<Obj | null> {
   if (value === null) return { ok: null };
   if (!isObj(value)) return { error: "invalid" };
-  const type = value["type"] as string;
-  const allowed = state.config.launcherTypes ?? [];
-  if (!LAUNCHER_TYPES.includes(type) || !allowed.includes(type)) return { error: "invalid" };
+  const parsedType = parseType(state, value["type"]);
+  if ("error" in parsedType) return { error: { type: parsedType.error } };
+  const type = parsedType.ok;
   const input = renameLegacy({ ...value });
   // A lone ID is accepted where a list is expected, so `--set subnets=subnet-1`
   // works without JSON.
@@ -363,11 +372,9 @@ function parseLauncherPatch(state: State, given: Json): Parsed<Json> {
   const value = renameLegacy(given);
   const patch: Obj = {};
   if ("type" in value) {
-    const type = value["type"] as string;
-    if (!LAUNCHER_TYPES.includes(type) || !(state.config.launcherTypes ?? []).includes(type)) {
-      return { error: "invalid" };
-    }
-    patch["type"] = type;
+    const type = parseType(state, value["type"]);
+    if ("error" in type) return { error: { type: type.error } };
+    patch["type"] = type.ok;
   }
   for (const [field, valid] of Object.entries(LAUNCHER_PATCH)) {
     if (!(field in value)) continue;

@@ -39,6 +39,7 @@ Changes:
 - Sets a pool worker's `stoppedAt` when its launcher confirms it has gone, and adds `stoppingAt` and `stopError`.
 - Sends a browser that opens the engine's root to Studio.
 - Gives the engine's version in a `version_mismatch` error as `engine`, as well as `server`.
+- Refuses a pool's launcher type for what's wrong with it, at `launcher.type`: `required`, `unknown_value`, or `unsupported` for a type the engine isn't configured to launch with, rather than `invalid` at `launcher`.
 
 ## 0.12.0
 
