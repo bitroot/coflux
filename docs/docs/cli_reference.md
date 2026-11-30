@@ -28,6 +28,19 @@ coflux submit <module/target> [arguments...]
 
 Arguments are passed as JSON strings.
 
+It waits for the run: in a terminal showing its steps as they go, and otherwise printing the run's ID. The exit code says whether the run succeeded. With `-o json` it prints the run's, step's and execution's IDs, as with `--no-wait`, and once the run has one, its `result`, as `runs result -o json` gives it:
+
+```json
+{
+  "runId": "RRRC",
+  "stepId": "RRRC:1",
+  "executionId": "RRRC:1:1",
+  "result": { "type": "value", "value": { "type": "raw", "data": ["0@host", "1@host"], "references": [] } }
+}
+```
+
+The execution is the one the result came from, which is a later attempt if the step was retried. The whole run is `runs inspect -o json`.
+
 | Flag | Description |
 |------|-------------|
 | `--no-wait` | Submit and exit without waiting for completion |
@@ -43,6 +56,7 @@ Arguments are passed as JSON strings.
 coflux submit myapp/process '"arg1"' '42'
 coflux submit --no-wait myapp/long_job '"data"'
 coflux submit --requires gpu:A100 --memo myapp/train '"config"'
+coflux submit -o json myapp/process '"arg1"' | jq .result.value
 ```
 
 ## `coflux runs`

@@ -10,6 +10,9 @@ Enhancements:
 - Shows who started each session in `sessions list`.
 - Shows a project that's on hold in `coflux queue`.
 - Adds `--all` to `inputs list`, for a workspace's recent inputs that aren't pending.
+- Adds `pools check`, which asks a pool's launcher whether it could launch a worker, without launching one, and exits with an error if it couldn't.
+- Adds `pools drain` and `pools undrain`, for one of a pool's workers.
+- Shows whether each pool is disabled in `pools list` and `pools get`.
 
 Changes:
 
@@ -26,6 +29,8 @@ Changes:
 - Waits for a batch of logs or metrics that's being sent when a worker stops.
 - Orders what `coflux logs` prints by time.
 - Sends no heartbeats from a worker with nothing running, and aborts executions the engine no longer lists as the worker's after a reconnect.
+- Shows `coflux queue` once, rather than watching it, when its output isn't a terminal.
+- Prints the IDs `submit --no-wait -o json` does with `submit -o json`, and the run's `result`, as `runs result -o json` gives it, rather than the whole run (which `runs inspect -o json` gives).
 
 Fixes:
 
