@@ -58,6 +58,24 @@ func TestQueueSaysWhenItIsEmpty(t *testing.T) {
 	}
 }
 
+// Output that isn't a terminal (here, captured) gets a snapshot, as a script
+// would want, rather than a watch that never ends.
+func TestQueueOutsideATerminalIsShownOnce(t *testing.T) {
+	engine := capturedEngine(t)
+	engine.Topic("workspaces/"+capturedWorkspace+"/queue", map[string]any{})
+	engine.Topic("workspaces/"+capturedWorkspace+"/sessions", map[string]any{})
+	done := make(chan string, 1)
+	go func() { done <- mustRunCLI(t, engine, "queue") }()
+	select {
+	case got := <-done:
+		if got != "Queue is empty.\n" {
+			t.Errorf("output = %q", got)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("still watching")
+	}
+}
+
 func TestQueueAsJSONIsTheTopic(t *testing.T) {
 	engine := capturedEngine(t)
 	engine.Topic("workspaces/"+capturedWorkspace+"/queue", fixture(t, "queue"))

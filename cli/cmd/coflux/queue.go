@@ -3,11 +3,13 @@ package main
 import (
 	"context"
 	"fmt"
+	"os"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
+	"golang.org/x/term"
 )
 
 var queueNoWatch bool
@@ -15,11 +17,15 @@ var queueNoWatch bool
 var queueCmd = &cobra.Command{
 	Use:   "queue",
 	Short: "Show the execution queue",
-	RunE:  runQueue,
+	Long: `Show the execution queue.
+
+In a terminal, the queue is watched as it changes. Otherwise (piped, or in a
+script) it's shown once.`,
+	RunE: runQueue,
 }
 
 func init() {
-	queueCmd.Flags().BoolVar(&queueNoWatch, "no-watch", false, "Show queue snapshot and exit")
+	queueCmd.Flags().BoolVar(&queueNoWatch, "no-watch", false, "Show queue snapshot and exit, even in a terminal")
 }
 
 type queueEntry struct {
@@ -300,7 +306,9 @@ func runQueue(cmd *cobra.Command, args []string) error {
 		return outputJSON(data)
 	}
 
-	if queueNoWatch {
+	// Watching redraws in place, which only makes sense on a terminal, and
+	// never ends, which a script waiting on it can't do anything about.
+	if queueNoWatch || !term.IsTerminal(int(os.Stdout.Fd())) {
 		data, err := client.CaptureTopic(cmd.Context(), "workspaces/"+workspaceID+"/queue")
 		if err != nil {
 			return err

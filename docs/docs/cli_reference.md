@@ -281,4 +281,4 @@ List active sessions (`--watch` to watch for changes).
 
 ## `coflux queue`
 
-Show the execution queue. The dependencies column lists what each queued or suspended execution is waiting on: other executions, inputs, or stream items. Use `--no-watch` for a snapshot, and `-o json` to dump the raw topic.
+Show the execution queue. The dependencies column lists what each queued or suspended execution is waiting on: other executions, inputs, or stream items. In a terminal it's watched as it changes; otherwise (piped, or in a script) it's shown once. Use `--no-watch` for a snapshot in a terminal too, and `-o json` to dump the raw topic.
