@@ -151,6 +151,9 @@ export interface Worker {
   firstPollFailureAt: number | null;
   // SQL: what its launcher last said it's waiting on, from a poll.
   detail: string | null;
+  // Why it's being given up on, when its session expired before it was ever
+  // ready, for a launcher that then reports it as having exited cleanly.
+  lostError: string | null;
 }
 
 // How a pool's launches have gone, as in `pools.launches`.

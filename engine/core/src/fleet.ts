@@ -453,10 +453,26 @@ export function loadFleet(state: State): void {
       pollFailures: 0,
       firstPollFailureAt: null,
       detail: row.detail,
+      lostError:
+        row.session_id !== null && !session && row.data !== null
+          ? lostReason(state, row.session_id)
+          : null,
     };
     state.fleet.set(worker.id, worker);
     state.workerIds.set(worker.externalId, worker.id);
   }
+}
+
+// Why a worker whose session has expired is given up on, if it never got as
+// far as being ready: it never connected, or went before saying what it can
+// run. Null for one that was ready, which is stopped as any other would be.
+function lostReason(state: State, sessionId: number): string | null {
+  const row = state.sql.get<{ activated_at: number | null; targets: string | null }>(
+    "SELECT activated_at, targets FROM sessions WHERE id = ?",
+    sessionId,
+  );
+  if (!row || row.targets !== null) return null;
+  return row.activated_at === null ? "not_connected" : "disconnected";
 }
 
 // Launching
@@ -616,6 +632,7 @@ function launch(state: State, pool: Pool): void {
     pollFailures: 0,
     firstPollFailureAt: null,
     detail: null,
+    lostError: null,
   };
   session.workerId = id;
   state.fleet.set(id, worker);
@@ -801,6 +818,13 @@ export function runFleet(state: State): boolean {
 function sweep(state: State, worker: Worker, now: number): void {
   let session = sessionOf(state, worker);
   if (!session && worker.sessionId !== null) {
+    // A worker that never became ready (one that couldn't reach the engine,
+    // or was never scheduled) counts against its pool, as a failed launch
+    // would, and is stopped as a failure, however cleanly it then exits.
+    if (worker.data !== null) {
+      worker.lostError = lostReason(state, worker.sessionId);
+      if (worker.lostError) recordFailure(state, poolOf(state, worker));
+    }
     worker.sessionId = null;
     state.touchWorkers(worker.workspaceId, worker.pool);
   }
@@ -877,7 +901,14 @@ export function polled(state: State, externalId: string, result: PollResult): vo
     if (result.error?.startsWith("launch_") || (result.error !== null && unready)) {
       recordFailure(state, poolOf(state, worker));
     }
-    deactivate(state, worker, result.error, result.logs);
+    // One given up on for never becoming ready was stopped for it, so its
+    // exit is whatever the stop made it, and what it was last waiting on says
+    // more.
+    if (worker.lostError !== null && (result.error === null || worker.stopRequested)) {
+      deactivate(state, worker, worker.lostError, result.logs ?? worker.detail);
+    } else {
+      deactivate(state, worker, result.error, result.logs);
+    }
   } else {
     pollFailed(state, worker);
   }

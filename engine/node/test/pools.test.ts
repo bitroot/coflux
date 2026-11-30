@@ -370,6 +370,46 @@ test("a deleted pool's worker is still polled and stopped through the launcher i
   assert.equal(stops[0].launcher.directory, "/tmp");
 });
 
+test("a launched worker that never connects is given up on as such, with what its launcher said it was waiting on, and counts against its pool", () => {
+  const { harness, workspace } = fleet();
+  harness.submit(workspace);
+  const [launch] = calls(harness, "launch");
+  harness.engine.launched(launch.worker, { ok: true, data: { pid: 1 } });
+  calls(harness, "poll");
+  harness.engine.polled(launch.worker, { status: "running", detail: "Unschedulable: no nodes" });
+  assert.equal(poolWorkers(harness, workspace)[0].detail, "Unschedulable: no nodes");
+  harness.advance(600_000, { hibernating: true });
+  const [stop] = calls(harness, "stop");
+  assert.ok(stop, "stopped once its activation timeout has passed");
+  assert.equal(calls(harness, "launch").length, 0, "backing off");
+  harness.engine.stopped(launch.worker, { ok: true });
+  calls(harness, "poll");
+  harness.advance(5_000, { hibernating: true });
+  assert.equal(calls(harness, "poll").length, 1);
+  harness.engine.polled(launch.worker, { status: "exited", error: null, logs: null });
+  const worker = poolWorkers(harness, workspace).find((w) => w.deactivatedAt !== null)!;
+  assert.equal(worker.error, "not_connected", "though it exited cleanly when it was stopped");
+  assert.equal(worker.logs, "Unschedulable: no nodes");
+  assert.equal(worker.stoppedAt, null, "a failure, not a stop");
+  assert.equal(calls(harness, "launch").length, 1, "launched again once the backoff is over");
+});
+
+test("a worker given up on for never connecting is still told apart after losing memory", () => {
+  const { harness, workspace } = fleet();
+  harness.submit(workspace);
+  const [launch] = calls(harness, "launch");
+  harness.engine.launched(launch.worker, { ok: true, data: { pid: 1 } });
+  harness.advance(600_000, { hibernating: true });
+  calls(harness, "stop");
+  harness.engine.stopped(launch.worker, { ok: true });
+  harness.restart();
+  harness.advance(0);
+  calls(harness, "poll");
+  harness.engine.polled(launch.worker, { status: "exited", error: "exit_code:143", logs: null });
+  const worker = poolWorkers(harness, workspace).find((w) => w.deactivatedAt !== null)!;
+  assert.equal(worker.error, "not_connected", "whatever the stop made of its exit");
+});
+
 // Configuration
 
 test("a pool can't be made twice, and one that isn't there can't be changed, enabled or disabled", () => {
