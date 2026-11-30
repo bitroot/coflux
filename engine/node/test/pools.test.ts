@@ -413,10 +413,12 @@ test("a pool that can't be is refused, saying which field is wrong, and isn't ma
     [{ idleTimeoutMs: -1, launcher: PROCESS }, { "pool.idleTimeoutMs": "invalid" }],
     [{ launcher: { ...PROCESS, env: { COFLUX_HOST: "x" } } }, { "pool.launcher.env": "reserved" }],
     [{ launcher: { ...PROCESS, concurrency: 0 } }, { "pool.launcher.concurrency": "out_of_range" }],
-    // A type this engine doesn't launch with, and one there's no such thing as.
+    // A type this engine doesn't launch with, one there's no such thing as, and
+    // a setting that isn't one of the type's.
     [{ launcher: { type: "docker", image: "i" } }, { "pool.launcher.type": "unsupported" }],
     [{ launcher: { type: "podman", image: "i" } }, { "pool.launcher.type": "unknown_value" }],
     [{ launcher: { directory: "/tmp" } }, { "pool.launcher.type": "required" }],
+    [{ launcher: { ...PROCESS, image: "i" } }, { "pool.launcher.image": "unknown_field" }],
     [{ launcher: { type: "process" } }, { "pool.launcher.directory": "required" }],
     [
       { launcher: { ...ecs, launchType: "EC2", capacityProvider: "FARGATE_SPOT" } },
@@ -481,9 +483,39 @@ test("a patch to a launcher keeps what it doesn't name, merges environments by k
   });
   assert.deepEqual(update("p", { launcher: { concurrency: 0 } }), {
     status: 400,
-    body: { error: "bad_request", details: { "pool.launcher.concurrency": "invalid" } },
+    body: { error: "bad_request", details: { "pool.launcher.concurrency": "out_of_range" } },
   });
   assert.deepEqual(read("p").launcher, { ...PROCESS, concurrency: 8 });
+});
+
+test("a patch can set any of its launcher type's settings, and is checked as the launcher it leaves", () => {
+  const { create, update, read } = pools(["kubernetes"]);
+  const k8s = { type: "kubernetes", image: "worker:1" };
+  assert.equal(create("p", { modules: ["test"], launcher: k8s }).status, 204);
+  const settings = {
+    labels: { team: "a" },
+    annotations: { note: "b" },
+    activeDeadlineSeconds: 3600,
+    volumes: [{ name: "data", emptyDir: {} }],
+    volumeMounts: [{ name: "data", mountPath: "/data" }],
+  };
+  assert.equal(update("p", { launcher: settings }).status, 204);
+  assert.deepEqual(read("p").launcher, { ...k8s, ...settings });
+  const refused = (details: Record<string, string>) => ({ status: 400, body: { error: "bad_request", details } });
+  assert.deepEqual(update("p", { launcher: { image: null } }), refused({ "pool.launcher.image": "required" }));
+  assert.deepEqual(
+    update("p", { launcher: { directory: "/tmp" } }),
+    refused({ "pool.launcher.directory": "unknown_field" }),
+  );
+  assert.deepEqual(
+    update("p", { launcher: { imagePulPolicy: "Never" } }),
+    refused({ "pool.launcher.imagePulPolicy": "unknown_field" }),
+  );
+  assert.deepEqual(update("p", { launcher: { image: "x".repeat(201) } }), refused({ "pool.launcher.image": "too_long" }));
+  assert.deepEqual(update("p", { launcher: { labels: { team: 1 } } }), refused({ "pool.launcher.labels": "invalid" }));
+  assert.deepEqual(read("p").launcher, { ...k8s, ...settings }, "left as it was");
+  assert.equal(update("p", { launcher: { labels: null } }).status, 204);
+  assert.ok(!("labels" in read("p").launcher));
 });
 
 test("an ECS pool takes a lone subnet or security group where it takes a list, and keeps assignPublicIp only when it's set", () => {

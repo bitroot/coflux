@@ -223,6 +223,14 @@ function parseLauncher(state: State, value: Json): Parsed<Obj | null> {
   if ("error" in parsedType) return { error: { type: parsedType.error } };
   const type = parsedType.ok;
   const input = renameLegacy({ ...value });
+  // A setting that isn't one for this type (a misspelling, typically) is
+  // refused rather than dropped, so that it isn't thought to have been set.
+  const specs = [...SPECS[type]!, ...COMMON];
+  for (const field of Object.keys(input)) {
+    if (field !== "type" && !specs.some(([name]) => name === field)) {
+      return { error: { [field]: "unknown_field" } };
+    }
+  }
   // A lone ID is accepted where a list is expected, so `--set subnets=subnet-1`
   // works without JSON.
   if (type === "ecs") {
@@ -231,7 +239,7 @@ function parseLauncher(state: State, value: Json): Parsed<Obj | null> {
     }
   }
   const launcher: Obj = { type };
-  for (const [field, check, required] of [...SPECS[type]!, ...COMMON]) {
+  for (const [field, check, required] of specs) {
     const given = input[field];
     if (given === undefined || given === null) {
       if (required) return { error: { [field]: "required" } };
@@ -317,77 +325,27 @@ export function parsePool(state: State, value: Json | undefined): Parsed<Obj> {
 // A patch: only the keys present, with null meaning unset.
 const UNSET = "\0unset";
 
-const LAUNCHER_PATCH: { [field: string]: (value: Json) => boolean } = {
-  image: (v) => typeof v === "string",
-  dockerHost: (v) => typeof v === "string",
-  networkMode: (v) => typeof v === "string",
-  directory: (v) => typeof v === "string",
-  namespace: (v) => typeof v === "string",
-  serviceAccount: (v) => typeof v === "string",
-  apiServer: (v) => typeof v === "string",
-  tokenSecret: validSecretName,
-  caCert: (v) => typeof v === "string",
-  insecure: (v) => typeof v === "boolean",
-  imagePullPolicy: (v) => PULL_POLICIES.includes(v as string),
-  nodeSelector: isObj,
-  tolerations: Array.isArray,
-  imagePullSecrets: Array.isArray,
-  hostAliases: Array.isArray,
-  resources: isObj,
-  cluster: (v) => typeof v === "string",
-  taskDefinition: (v) => typeof v === "string",
-  region: (v) => typeof v === "string",
-  containerName: (v) => typeof v === "string",
-  launchType: (v) => ECS_LAUNCH_TYPES.includes(v as string),
-  capacityProvider: (v) => typeof v === "string",
-  subnets: (v) => typeof v === "string" || isStringList(v, 16),
-  securityGroups: (v) => typeof v === "string" || isStringList(v, 5),
-  assignPublicIp: (v) => typeof v === "boolean",
-  platformVersion: (v) => typeof v === "string",
-  credentialsSecret: validSecretName,
-  roleArn: (v) => typeof v === "string" && IAM_ROLE_ARN.test(v),
-  roleExternalId: (v) => typeof v === "string" && EXTERNAL_ID.test(v),
-  endpoint: (v) => typeof v === "string",
-  function: (v) => typeof v === "string" && v !== "",
-  qualifier: (v) => typeof v === "string" && LAMBDA_QUALIFIER.test(v),
-  engineHost: (v) => typeof v === "string",
-  engineSecure: (v) => typeof v === "boolean",
-  adapter: (v) => Array.isArray(v) && v.length > 0 && v.every((a) => typeof a === "string"),
-  concurrency: (v) => Number.isInteger(v) && (v as number) >= 1,
-  env: (v) =>
-    isObj(v) &&
-    Object.entries(v).every(
-      ([k, val]) => (typeof val === "string" || val === null) && !k.startsWith("COFLUX_"),
-    ),
-  envSecrets: (v) =>
-    isObj(v) &&
-    Object.entries(v).every(
-      ([k, val]) => (val === null || validSecretName(val)) && !k.startsWith("COFLUX_"),
-    ),
-};
+// Every launcher setting, of any type. A patch's values are checked once
+// they're applied, against the type the launcher is then.
+const LAUNCHER_FIELDS = new Set([...Object.values(SPECS).flat(), ...COMMON].map(([field]) => field));
 
 function parseLauncherPatch(state: State, given: Json): Parsed<Json> {
   if (given === null) return { ok: null };
   if (!isObj(given)) return { error: "invalid" };
-  const value = renameLegacy(given);
   const patch: Obj = {};
-  if ("type" in value) {
-    const type = parseType(state, value["type"]);
-    if ("error" in type) return { error: { type: type.error } };
-    patch["type"] = type.ok;
-  }
-  for (const [field, valid] of Object.entries(LAUNCHER_PATCH)) {
-    if (!(field in value)) continue;
-    const given = value[field]!;
-    if (given === null) {
+  for (const [field, value] of Object.entries(renameLegacy(given))) {
+    if (field === "type") {
+      const type = parseType(state, value);
+      if ("error" in type) return { error: { type: type.error } };
+      patch["type"] = type.ok;
+    } else if (value === null) {
+      // Anything can be unset, even what's no longer a setting.
       patch[field] = UNSET;
-      continue;
+    } else if (!LAUNCHER_FIELDS.has(field)) {
+      return { error: { [field]: "unknown_field" } };
+    } else {
+      patch[field] = value;
     }
-    if (!valid(given)) return { error: { [field]: "invalid" } };
-    patch[field] =
-      (field === "subnets" || field === "securityGroups") && typeof given === "string"
-        ? [given]
-        : given;
   }
   return { ok: patch };
 }
@@ -566,7 +524,9 @@ function save(state: State, workspaceId: number, name: string, pool: Obj): void 
 
 type Workspace = { id: number; name: string };
 
-export type PoolError = { status: number; error: string; details?: Json };
+// A pool that can't be saved as it would be left, with what's wrong with it
+// as `invalid`, in the shape a parse gives.
+export type PoolError = { status: number; error: string; details?: Json } | { invalid: Json };
 
 const secretsNotFound = (names: string[]): PoolError => ({
   status: 400,
@@ -587,8 +547,8 @@ export function createPool(
   return null;
 }
 
-// The check is against the definition the patch leaves, not the patch: one that
-// names no secret can still leave the pool naming one that's gone.
+// The checks are against the definition the patch leaves, not the patch: one
+// that names no secret can still leave the pool naming one that's gone.
 export function updatePool(
   state: State,
   workspace: Workspace,
@@ -601,8 +561,13 @@ export function updatePool(
     deletePool(state, workspace.id, name);
     return null;
   }
-  const pool = applyPatch(readDefinition(row.definition), patch);
-  if (pool === "type_change") return { status: 409, error: "type_change" };
+  const patched = applyPatch(readDefinition(row.definition), patch);
+  if (patched === "type_change") return { status: 409, error: "type_change" };
+  // What the patch leaves is checked as a whole pool would be: a value is
+  // only valid for some types, and a required setting can't be unset.
+  const parsed = parsePool(state, patched);
+  if ("error" in parsed) return { invalid: parsed.error };
+  const pool = parsed.ok;
   const missing = missingSecrets(state, workspace.name, pool);
   if (missing.length > 0) return secretsNotFound(missing);
   if (canonical(pool) !== row.definition) save(state, workspace.id, name, pool);

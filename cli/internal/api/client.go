@@ -31,6 +31,7 @@ var reasonText = map[string]string{
 	"exclusive":     "cannot be combined with the other field given",
 	"reserved":      "uses a reserved name",
 	"unsupported":   "not available on this engine",
+	"unknown_field": "not a known setting",
 }
 
 // flattenDetails turns the engine's nested `details` into one line per

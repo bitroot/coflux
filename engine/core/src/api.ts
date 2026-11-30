@@ -424,7 +424,8 @@ function withWorkspace(
   return id === undefined ? failure(404, "not_found") : change(id);
 }
 
-const poolFailure = (e: PoolError) => failure(e.status, e.error, e.details);
+const poolFailure = (e: PoolError) =>
+  "invalid" in e ? badRequest(flatten("pool", e.invalid)) : failure(e.status, e.error, e.details);
 
 // A request's errors by field, with nested ones as dotted paths, so that a bad
 // region in a pool's launcher is `pool.launcher.region`.
