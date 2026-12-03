@@ -298,10 +298,15 @@ function parseTagSet(value: Json): Parsed<Json> {
   const valid = Object.entries(tags).every(
     ([key, values]) =>
       /^[a-z0-9_-]{1,20}$/i.test(key) &&
-      values.length <= 10 &&
-      values.every((v) => /^[a-z0-9_-]{1,30}$/i.test(v)),
+      (values === true ||
+        (values.length <= 10 && values.every((v) => /^[a-z0-9_-]{1,30}$/i.test(v)))),
   );
-  return valid ? { ok: tags as unknown as Json } : { error: "invalid" };
+  if (!valid) return { error: "invalid" };
+  // (A key with no values, as `false` gives, is no tag at all)
+  for (const [key, values] of Object.entries(tags)) {
+    if (values !== true && values.length === 0) delete tags[key];
+  }
+  return { ok: tags as unknown as Json };
 }
 
 const parseIdleTimeout = (value: Json): Parsed<Json> =>

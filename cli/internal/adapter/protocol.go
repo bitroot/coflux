@@ -2,6 +2,8 @@ package adapter
 
 import (
 	"encoding/json"
+
+	"github.com/bitroot/coflux/cli/internal/tags"
 )
 
 // DiscoveryManifest is the output of the discover command
@@ -11,23 +13,23 @@ type DiscoveryManifest struct {
 
 // TargetDefinition describes a discovered task or workflow
 type TargetDefinition struct {
-	Module      string              `json:"module"`
-	Name        string              `json:"name"`
-	Type        string              `json:"type"` // "task" or "workflow"
-	Parameters  []Parameter         `json:"parameters"`
-	Cache       *CacheConfig        `json:"cache,omitempty"`
-	Retries     *RetriesConfig      `json:"retries,omitempty"`
-	Defer       *DeferConfig        `json:"defer,omitempty"`
-	DelayMs     *float64            `json:"delay_ms,omitempty"`
-	WaitFor     any                 `json:"wait_for,omitempty"` // true or list of param indices
-	Memo        any                 `json:"memo,omitempty"`     // true or list of param indices
-	Requires    map[string][]string `json:"requires,omitempty"`
-	Recurrent   bool                `json:"recurrent,omitempty"`
-	TimeoutMs   int64               `json:"timeout_ms,omitempty"`
-	Streams     *StreamsConfig      `json:"streams,omitempty"`
-	Concurrency *ConcurrencyConfig  `json:"concurrency,omitempty"`
-	IsStub      bool                `json:"is_stub,omitempty"`
-	Instruction *string             `json:"instruction,omitempty"`
+	Module      string             `json:"module"`
+	Name        string             `json:"name"`
+	Type        string             `json:"type"` // "task" or "workflow"
+	Parameters  []Parameter        `json:"parameters"`
+	Cache       *CacheConfig       `json:"cache,omitempty"`
+	Retries     *RetriesConfig     `json:"retries,omitempty"`
+	Defer       *DeferConfig       `json:"defer,omitempty"`
+	DelayMs     *float64           `json:"delay_ms,omitempty"`
+	WaitFor     any                `json:"wait_for,omitempty"` // true or list of param indices
+	Memo        any                `json:"memo,omitempty"`     // true or list of param indices
+	Requires    tags.Set           `json:"requires,omitempty"`
+	Recurrent   bool               `json:"recurrent,omitempty"`
+	TimeoutMs   int64              `json:"timeout_ms,omitempty"`
+	Streams     *StreamsConfig     `json:"streams,omitempty"`
+	Concurrency *ConcurrencyConfig `json:"concurrency,omitempty"`
+	IsStub      bool               `json:"is_stub,omitempty"`
+	Instruction *string            `json:"instruction,omitempty"`
 }
 
 // StreamsConfig is the wire form of cf.Streams: default buffer + idle
@@ -181,23 +183,23 @@ type ErrorDetail struct {
 
 // SubmitExecutionParams for submit_execution request
 type SubmitExecutionParams struct {
-	ExecutionID string              `json:"execution_id"` // parent execution
-	Module      string              `json:"module"`
-	Target      string              `json:"target"`
-	Type        string              `json:"type,omitempty"` // "task" or "workflow" (default: "task")
-	Arguments   []Argument          `json:"arguments"`
-	WaitFor     any                 `json:"wait_for,omitempty"` // reference to wait for
-	GroupID     *int                `json:"group_id,omitempty"` // group to associate with
-	Cache       *CacheConfig        `json:"cache,omitempty"`
-	Defer       *DeferConfig        `json:"defer,omitempty"`
-	Memo        any                 `json:"memo,omitempty"` // true or list of param indices
-	DelayMs     *float64            `json:"delay_ms,omitempty"`
-	Retries     *RetriesConfig      `json:"retries,omitempty"`
-	Recurrent   bool                `json:"recurrent,omitempty"`
-	Requires    map[string][]string `json:"requires,omitempty"`
-	TimeoutMs   int64               `json:"timeout_ms,omitempty"`
-	Streams     *StreamsConfig      `json:"streams,omitempty"`
-	Concurrency *ConcurrencyConfig  `json:"concurrency,omitempty"`
+	ExecutionID string             `json:"execution_id"` // parent execution
+	Module      string             `json:"module"`
+	Target      string             `json:"target"`
+	Type        string             `json:"type,omitempty"` // "task" or "workflow" (default: "task")
+	Arguments   []Argument         `json:"arguments"`
+	WaitFor     any                `json:"wait_for,omitempty"` // reference to wait for
+	GroupID     *int               `json:"group_id,omitempty"` // group to associate with
+	Cache       *CacheConfig       `json:"cache,omitempty"`
+	Defer       *DeferConfig       `json:"defer,omitempty"`
+	Memo        any                `json:"memo,omitempty"` // true or list of param indices
+	DelayMs     *float64           `json:"delay_ms,omitempty"`
+	Retries     *RetriesConfig     `json:"retries,omitempty"`
+	Recurrent   bool               `json:"recurrent,omitempty"`
+	Requires    tags.Set           `json:"requires,omitempty"`
+	TimeoutMs   int64              `json:"timeout_ms,omitempty"`
+	Streams     *StreamsConfig     `json:"streams,omitempty"`
+	Concurrency *ConcurrencyConfig `json:"concurrency,omitempty"`
 }
 
 // SelectParams for select request
@@ -411,15 +413,15 @@ type UploadBlobParams struct {
 
 // SubmitInputParams for submit_input request
 type SubmitInputParams struct {
-	ExecutionID  string              `json:"execution_id"`
-	Template     string              `json:"template"`
-	Placeholders map[string]*Value   `json:"placeholders,omitempty"`
-	Schema       *string             `json:"schema,omitempty"` // JSON Schema as string
-	Key          *string             `json:"key,omitempty"`
-	Title        *string             `json:"title,omitempty"`
-	Actions      []string            `json:"actions,omitempty"` // [respond_label, dismiss_label]
-	Initial      any                 `json:"initial,omitempty"` // Plain JSON initial values
-	Requires     map[string][]string `json:"requires,omitempty"`
+	ExecutionID  string            `json:"execution_id"`
+	Template     string            `json:"template"`
+	Placeholders map[string]*Value `json:"placeholders,omitempty"`
+	Schema       *string           `json:"schema,omitempty"` // JSON Schema as string
+	Key          *string           `json:"key,omitempty"`
+	Title        *string           `json:"title,omitempty"`
+	Actions      []string          `json:"actions,omitempty"` // [respond_label, dismiss_label]
+	Initial      any               `json:"initial,omitempty"` // Plain JSON initial values
+	Requires     tags.Set          `json:"requires,omitempty"`
 }
 
 // ParseMessage parses a JSON message from the executor

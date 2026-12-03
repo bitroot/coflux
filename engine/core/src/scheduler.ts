@@ -6,26 +6,17 @@ import { assigned, cappedTimeoutMs, workerTakes } from "./fleet.ts";
 import { hold, holdBack } from "./limits.ts";
 import { started } from "./reuse.ts";
 import type { Queued, Session, State, StreamsConfig, Tags } from "./state.ts";
+import { canMeet } from "./tags.ts";
 import type { Json } from "./topics.ts";
 import { targetKey } from "./state.ts";
 import { hourOf } from "./usage.ts";
 import type { Stored } from "./values.ts";
 import { wireValue } from "./values.ts";
 
-function tagsMatch(have: Tags, want: Tags): boolean {
-  return Object.entries(want).every(([key, values]) =>
-    (have[key] ?? []).some((value) => values.includes(value)),
-  );
-}
-
 // Requirements are met by what a session provides or accepts, and a session that
 // accepts a tag takes only work that asks for it.
 function canRun(session: Session, requires: Tags): boolean {
-  const offers = { ...session.provides };
-  for (const [key, values] of Object.entries(session.accepts)) {
-    offers[key] = [...new Set([...(offers[key] ?? []), ...values])];
-  }
-  return tagsMatch(offers, requires) && tagsMatch(requires, session.accepts);
+  return canMeet(session.provides, session.accepts, requires);
 }
 
 export function sessionFor(state: State, queued: Queued): Session | null {

@@ -3,6 +3,7 @@
 Changes:
 
 - Renames `delay` and `timeout` to `delay_ms` and `timeout_ms` in the manifest and submission payloads. Decorator arguments are unchanged.
+- Sends `True` in `requires` as any value, rather than the value `"true"`, and `False` as no requirement (dropping one that's inherited), rather than the value `"false"`.
 
 ## 0.12.0
 

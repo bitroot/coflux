@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/bitroot/coflux/cli/internal/tags"
 	"github.com/spf13/cobra"
 	"golang.org/x/term"
 )
@@ -35,7 +36,7 @@ type queueEntry struct {
 	executeAfter float64
 	assignedAt   float64
 	dependencies []string
-	requires     map[string][]string
+	requires     tags.Set
 }
 
 func parseQueueEntries(data map[string]any) []queueEntry {
@@ -61,18 +62,7 @@ func parseQueueEntries(data map[string]any) []queueEntry {
 				}
 			}
 		}
-		if req, ok := e["requires"].(map[string]any); ok {
-			entry.requires = make(map[string][]string)
-			for k, v := range req {
-				if arr, ok := v.([]any); ok {
-					for _, val := range arr {
-						if sv, ok := val.(string); ok {
-							entry.requires[k] = append(entry.requires[k], sv)
-						}
-					}
-				}
-			}
-		}
+		entry.requires = tags.FromJSON(e["requires"])
 		entries = append(entries, entry)
 	}
 	sort.Slice(entries, func(i, j int) bool {
@@ -214,29 +204,8 @@ func sessionHasTarget(s sessionEntry, module, target string) bool {
 	return false
 }
 
-func sessionSatisfiesRequires(s sessionEntry, requires map[string][]string) bool {
-	for k, values := range requires {
-		provided, ok := s.provides[k]
-		if !ok {
-			return false
-		}
-		found := false
-		for _, v := range values {
-			for _, p := range provided {
-				if v == p {
-					found = true
-					break
-				}
-			}
-			if found {
-				break
-			}
-		}
-		if !found {
-			return false
-		}
-	}
-	return true
+func sessionSatisfiesRequires(s sessionEntry, requires tags.Set) bool {
+	return tags.CanMeet(s.provides, s.accepts, requires)
 }
 
 func queueStatusIndicator(status queueStatus) string {

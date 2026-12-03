@@ -66,7 +66,8 @@ export interface Held {
   failed: Set<string>;
 }
 
-export type Tags = { [key: string]: string[] };
+// A tag's values, or `true` for any value (see tags.ts).
+export type Tags = { [key: string]: string[] | true };
 
 export const WORKSPACE_ACTIVE = 0;
 export const WORKSPACE_PAUSED = 1;

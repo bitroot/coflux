@@ -160,7 +160,7 @@ func TestPoolsCreateSendsThePool(t *testing.T) {
 
 	got := mustRunCLI(t, engine, "pools", "create", "gpu", "--type", "docker",
 		"--set", "image=app:1", "--set", "concurrency=4", "--set", "env.A=1",
-		"--set", "idleTimeout=5m", "--modules", "test", "--provides", "gpu:A100", "--accepts", "team:ml")
+		"--set", "idleTimeout=5m", "--modules", "test", "--provides", "gpu:A100", "--provides", "fast", "--accepts", "team:ml")
 	if got != "Created pool 'gpu'.\n" {
 		t.Errorf("output = %q", got)
 	}
@@ -170,7 +170,7 @@ func TestPoolsCreateSendsThePool(t *testing.T) {
 		"poolName":    "gpu",
 		"pool": map[string]any{
 			"modules":       []any{"test"},
-			"provides":      map[string]any{"gpu": []any{"A100"}},
+			"provides":      map[string]any{"gpu": []any{"A100"}, "fast": true},
 			"accepts":       map[string]any{"team": []any{"ml"}},
 			"idleTimeoutMs": float64(300000),
 			"launcher":      map[string]any{"type": "docker", "image": "app:1", "concurrency": float64(4), "env": map[string]any{"A": float64(1)}},
@@ -630,6 +630,29 @@ env = {A = "1", B = "2"}
 		"    + maxWorkers: 3",
 		"    + maxExecutions: 10",
 		"    + maxDuration: 1h",
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("output:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+}
+
+func TestPoolsImportShowsATagWithAnyValue(t *testing.T) {
+	engine := importEngine(t)
+	got := lines(plainText(mustRunCLI(t, engine, "pools", "import", "--dry-run", "--only", "gpu", writeFile(t, `
+[gpu]
+modules = ["test"]
+provides = {gpu = true, old = false}
+idle_timeout = "5m"
+[gpu.launcher]
+type = "docker"
+image = "app:1"
+concurrency = 4
+env = {A = "1", B = "2"}
+`))))
+	want := []string{
+		"",
+		"  ~ gpu (update)",
+		"    ~ provides: {gpu=[A100]} -> {gpu=true}",
 	}
 	if !slices.Equal(got, want) {
 		t.Errorf("output:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))

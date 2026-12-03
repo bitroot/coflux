@@ -127,7 +127,7 @@ Start a worker. Modules can be given as arguments or as `worker.modules` in `cof
 | `--watch` | Watch for file changes and reload |
 | `--register` | Register modules with engine |
 | `--concurrency` | Max concurrent executions (default: CPU count + 4, max 32) |
-| `--provides` | Features worker provides (e.g., `gpu:A100`) |
+| `--provides` | Features worker provides (e.g., `gpu:A100`, or `gpu` for [any value](./pools.md#tags-with-any-value)) |
 | `--accepts` | Tags executions must have |
 | `--adapter` | Adapter command |
 | `--session` | Session ID (for pool-launched workers) |

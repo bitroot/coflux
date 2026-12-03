@@ -18,6 +18,7 @@ import (
 
 	"github.com/BurntSushi/toml"
 	"github.com/bitroot/coflux/cli/internal/api"
+	"github.com/bitroot/coflux/cli/internal/tags"
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
 )
@@ -1560,26 +1561,7 @@ func runPoolsImport(cmd *cobra.Command, args []string) error {
 // Helper functions
 
 func encodeProvides(provides any) string {
-	if provides == nil {
-		return ""
-	}
-	m, ok := provides.(map[string]any)
-	if !ok {
-		return ""
-	}
-	var parts []string
-	for _, k := range sortedKeys(m) {
-		if values, ok := m[k].([]any); ok {
-			var vals []string
-			for _, val := range values {
-				if s, ok := val.(string); ok {
-					vals = append(vals, s)
-				}
-			}
-			parts = append(parts, fmt.Sprintf("%s:%s", k, strings.Join(vals, ",")))
-		}
-	}
-	return strings.Join(parts, " ")
+	return tags.FromJSON(provides).Format()
 }
 
 func printEngineHost(launcher map[string]any) {
@@ -1605,25 +1587,8 @@ func printEngineHost(launcher map[string]any) {
 	}
 }
 
-func parseProvides(args []string) map[string][]string {
-	result := make(map[string][]string)
-	for _, arg := range args {
-		for _, part := range strings.Split(arg, ";") {
-			if part == "" {
-				continue
-			}
-			var key, values string
-			if k, v, ok := strings.Cut(part, ":"); ok {
-				key = k
-				values = v
-			} else {
-				key = part
-				values = "true"
-			}
-			result[key] = append(result[key], strings.Split(values, ",")...)
-		}
-	}
-	return result
+func parseProvides(args []string) tags.Set {
+	return tags.Parse(args)
 }
 
 // TOML <-> API conversion
@@ -1892,7 +1857,8 @@ func toStringSlice(v any) []string {
 	}
 }
 
-// toStringSliceMap converts TOML map values to map[string][]string
+// toStringSliceMap converts TOML map values to map[string][]string, except
+// that `true` (any value) is kept, and a `false` key is dropped
 func toStringSliceMap(v any) map[string]any {
 	m, ok := v.(map[string]any)
 	if !ok {
@@ -1900,6 +1866,12 @@ func toStringSliceMap(v any) map[string]any {
 	}
 	result := make(map[string]any)
 	for k, val := range m {
+		if b, ok := val.(bool); ok {
+			if b {
+				result[k] = true
+			}
+			continue
+		}
 		result[k] = toStringSlice(val)
 	}
 	return result
@@ -2277,19 +2249,8 @@ func formatMap(m map[string]any) string {
 	return "{" + strings.Join(parts, ", ") + "}"
 }
 
-func formatTagSet(tags map[string]any) string {
-	keys := sortedKeys(tags)
-	parts := make([]string, 0, len(keys))
-	for _, k := range keys {
-		if vals, ok := tags[k].([]any); ok {
-			var vs []string
-			for _, v := range vals {
-				vs = append(vs, fmt.Sprintf("%v", v))
-			}
-			parts = append(parts, k+":"+strings.Join(vs, ","))
-		}
-	}
-	return strings.Join(parts, " ")
+func formatTagSet(set map[string]any) string {
+	return tags.FromJSON(set).Format()
 }
 
 func getAnySlice(m map[string]any, key string) []any {

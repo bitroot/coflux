@@ -51,6 +51,7 @@ Changes:
 - Shows what a pool worker's launcher says it's waiting on, as `detail` in the pool topic: a Kubernetes pod that can't be scheduled or is creating its container, or an ECS task that's provisioning. An evicted Kubernetes pod fails as `pod_evicted`.
 - Fails a pool worker that never connects (`not_connected`) or goes before saying what it can run (`disconnected`), backing its pool off, rather than showing it as stopped.
 - Stops a disabled or deleted pool's workers once they're idle, and those that haven't connected straight away. A deleted pool's workers are given no more work.
+- Takes `true` as a tag's value to mean any value, rather than the string `"true"`. Required, it's met by the key with whatever value; provided, it meets only a requirement for any value; accepted, it takes work that requires the key with whatever value. Work that requires any value is taken by a pool that accepts particular ones. `false` drops a requirement, as an empty list does. A lone `"true"` in data from 0.12 becomes `true`.
 
 ## 0.12.0
 

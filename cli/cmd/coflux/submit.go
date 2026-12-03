@@ -5,6 +5,7 @@ import (
 	"os"
 	"time"
 
+	"github.com/bitroot/coflux/cli/internal/tags"
 	"github.com/spf13/cobra"
 	"golang.org/x/term"
 )
@@ -170,7 +171,7 @@ func runSubmit(cmd *cobra.Command, args []string) error {
 	if cmd.Flags().Changed("requires") {
 		options["requires"] = parseProvides(submitRequires)
 	} else if submitNoRequires {
-		options["requires"] = map[string][]string{}
+		options["requires"] = tags.Set{}
 	}
 	if submitMemo {
 		options["memo"] = true

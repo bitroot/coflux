@@ -275,7 +275,7 @@ These fields apply to all launcher types:
 | Field / Flag | Description |
 |--------------|-------------|
 | `--modules`, `-m` | Modules to host, comma-separated (see [Modules](#modules)). Leave unset to host everything |
-| `--provides` | Features that workers provide (e.g., `gpu:A100`) |
+| `--provides` | Features that workers provide (e.g., `gpu:A100`, or `gpu` for [any value](#tags-with-any-value)) |
 | `--accepts` | Tags that executions must have to be assigned to this pool |
 | `idleTimeout` | How long the pool keeps an idle worker before stopping it, as a duration (e.g. `30s`, `5m`; default: 5s). Worth raising for launchers with slow starts, such as ECS |
 | `launchPolicy` | `gradual` (default) or `demand` — see [Launch policies](#launch-policies) |
@@ -520,7 +520,19 @@ def train_model(data): ...
 
 The `requires` parameter accepts a dictionary where keys are feature names and values can be a specific value (`"A100"`), a list of acceptable values (`["A100", "H100"]`), or `True` to require the feature with any value.
 
-Setting `requires` on a `@workflow` applies to the entire run — child tasks are automatically routed to matching workers unless explicitly overridden per-task.
+Setting `requires` on a `@workflow` applies to the entire run — child tasks are automatically routed to matching workers unless explicitly overridden per-task. A task can drop a requirement it would inherit by setting it to `False` (e.g., `requires={"gpu": False}`).
+
+### Tags with any value
+
+A feature can be given without a value — a bare `gpu` on the command line, or `gpu = true` in a pools file. What that means depends on where it's given:
+
+| Given in | Meaning |
+|---|---|
+| `requires` (`True`) | Needs the feature, with any value: met by a pool providing `gpu:A100`, `gpu:H100` or a bare `gpu`. |
+| `provides` | Has the feature, without saying which: meets only a requirement for any value, not `gpu:A100`. |
+| `accepts` | Takes any work that requires the feature, whatever value it asks for. |
+
+A task that requires any value of a feature is also taken by a pool that accepts particular values of it — a task that needs some GPU can run on a pool that accepts `gpu:A100`.
 
 ### Accepts tags
 

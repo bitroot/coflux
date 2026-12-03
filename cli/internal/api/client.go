@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/bitroot/coflux/cli/internal/tags"
 	"github.com/bitroot/coflux/cli/internal/version"
 )
 
@@ -140,7 +141,7 @@ func NewClient(host string, secure bool, token string) *Client {
 }
 
 // CreateSession creates a new worker session
-func (c *Client) CreateSession(ctx context.Context, workspaceID string, provides map[string][]string, accepts map[string][]string) (string, error) {
+func (c *Client) CreateSession(ctx context.Context, workspaceID string, provides tags.Set, accepts tags.Set) (string, error) {
 	body := map[string]any{
 		"workspaceId": workspaceID,
 	}

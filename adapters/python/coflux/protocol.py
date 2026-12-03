@@ -196,7 +196,7 @@ def request_submit_execution(
     delay_ms: int | None = None,
     retries: dict[str, Any] | None = None,
     recurrent: bool = False,
-    requires: dict[str, list[str]] | None = None,
+    requires: dict[str, list[str] | bool] | None = None,
     timeout_ms: int = 0,
     streams: dict[str, Any] | None = None,
     concurrency: dict[str, Any] | None = None,
@@ -406,7 +406,7 @@ def submit_input(
     title: str | None = None,
     actions: tuple[str, str] | None = None,
     initial: Any = None,
-    requires: dict[str, list[str]] | None = None,
+    requires: dict[str, list[str] | bool] | None = None,
 ) -> int:
     """Submit an input request, returning a request ID.
 

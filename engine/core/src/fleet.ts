@@ -22,6 +22,7 @@ import { type Principal, principalJson } from "./auth.ts";
 import { abandon } from "./lifecycle.ts";
 import { POOLS, readDefinition } from "./pools.ts";
 import { resolveSecret } from "./secrets.ts";
+import { canMeet } from "./tags.ts";
 import { sha256, toHex } from "./hash.ts";
 import type { Launches, Pool, Queued, Session, State, Tags, Worker, WorkerState } from "./state.ts";
 import { workspaceName } from "./workspaces.ts";
@@ -193,20 +194,10 @@ function hostsModule(pool: Pool, module: string): boolean {
   );
 }
 
-function tagsMatch(have: Tags, want: Tags): boolean {
-  return Object.entries(want).every(([key, values]) =>
-    (have[key] ?? []).some((value) => values.includes(value)),
-  );
-}
-
 function poolMatches(pool: Pool, requires: Tags): boolean {
   const provides = (pool.definition["provides"] ?? {}) as Tags;
   const accepts = (pool.definition["accepts"] ?? {}) as Tags;
-  const offers: Tags = { ...provides };
-  for (const [key, values] of Object.entries(accepts)) {
-    offers[key] = [...new Set([...(offers[key] ?? []), ...values])];
-  }
-  return tagsMatch(offers, requires) && tagsMatch(requires, accepts);
+  return canMeet(provides, accepts, requires);
 }
 
 function saveLaunches(state: State, pool: Pool, launches: Launches): void {

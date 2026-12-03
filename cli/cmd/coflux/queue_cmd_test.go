@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/bitroot/coflux/cli/internal/tags"
 )
 
 // queueEntry is an entry of the queue topic, as the engine gives it.
@@ -92,7 +94,7 @@ func TestQueueStatus(t *testing.T) {
 	session := sessionEntry{
 		connected: true, concurrency: 2, executions: 1,
 		targetMap: map[string][]string{"m": {"t"}},
-		provides:  map[string][]string{"gpu": {"A100"}},
+		provides:  tags.Set{"gpu": {List: []string{"A100"}}},
 	}
 	tests := []struct {
 		name      string
@@ -104,9 +106,11 @@ func TestQueueStatus(t *testing.T) {
 		{"assigned", queueEntry{assignedAt: 1}, nil, "", queueStatusAssigned},
 		{"held back by a dependency, though paused", queueEntry{dependencies: []string{"x"}}, nil, "paused", queueStatusDependencies},
 		{"paused", queueEntry{}, nil, "paused", queueStatusPaused},
-		{"a session that can take it", queueEntry{module: "m", target: "t", requires: map[string][]string{"gpu": {"H100", "A100"}}}, []sessionEntry{session}, "", queueStatusUnknown},
+		{"a session that can take it", queueEntry{module: "m", target: "t", requires: tags.Set{"gpu": {List: []string{"H100", "A100"}}}}, []sessionEntry{session}, "", queueStatusUnknown},
+		{"a session with any value of what it requires", queueEntry{module: "m", target: "t", requires: tags.Set{"gpu": {Any: true}}}, []sessionEntry{session}, "", queueStatusUnknown},
 		{"no session with the target", queueEntry{module: "m", target: "other"}, []sessionEntry{session}, "", queueStatusNoSession},
-		{"no session providing what it requires", queueEntry{module: "m", target: "t", requires: map[string][]string{"gpu": {"H100"}}}, []sessionEntry{session}, "", queueStatusNoSession},
+		{"no session providing what it requires", queueEntry{module: "m", target: "t", requires: tags.Set{"gpu": {List: []string{"H100"}}}}, []sessionEntry{session}, "", queueStatusNoSession},
+		{"no session providing any value of what it requires", queueEntry{module: "m", target: "t", requires: tags.Set{"region": {Any: true}}}, []sessionEntry{session}, "", queueStatusNoSession},
 		{"the session is full", queueEntry{module: "m", target: "t"}, []sessionEntry{{connected: true, concurrency: 1, executions: 1, targetMap: session.targetMap}}, "", queueStatusNoSession},
 		{"the session is draining", queueEntry{module: "m", target: "t"}, []sessionEntry{{connected: true, workerState: "draining", targetMap: session.targetMap}}, "", queueStatusNoSession},
 		{"the session is gone", queueEntry{module: "m", target: "t"}, []sessionEntry{{targetMap: session.targetMap}}, "", queueStatusNoSession},
