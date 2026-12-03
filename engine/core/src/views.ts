@@ -290,6 +290,9 @@ function sessionsValue(state: State, workspace: string): Json | undefined {
     const worker = sessionWorker(state, session);
     value[session.externalId] = {
       connected: session.conn !== null,
+      // Whether it ever has, which tells one not yet connected from one that
+      // has gone.
+      activated: session.activated,
       executing: session.running.size,
       concurrency: session.concurrency,
       poolName: worker?.pool ?? null,

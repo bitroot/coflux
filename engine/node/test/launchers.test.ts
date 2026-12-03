@@ -345,7 +345,7 @@ test("a pool that names no API server fails to launch on a host that knows of no
   assert.deepEqual(await k8s.launch({ worker: "w", pool: "p", launcher, env: {}, args: [] }), {
     ok: false,
     error: "launch_cluster_missing",
-    detail: "the pool names no apiServer, and the engine knows of no cluster",
+    detail: "The pool names no apiServer, and the engine knows of no cluster",
   });
 });
 
@@ -404,6 +404,34 @@ test("a process pool is checked for its directory and the CLI it runs", async ()
     error: "launch_process_failed",
     detail: "The CLI /nonexistent/coflux can't be run",
   });
+});
+
+test("a process the engine stopped as it stopped is found to have been stopped once it starts again, and one killed otherwise to be lost", async () => {
+  const logs = mkdtempSync(join(tmpdir(), "coflux-logs-"));
+  const config = { type: "process", directory: tmpdir() };
+  const gone = (pid: number) => {
+    try {
+      process.kill(pid, 0);
+      return false;
+    } catch {
+      return true;
+    }
+  };
+  const before = new ProcessLauncher(fakeCli("exec sleep 30"), logs);
+  const stopped = await before.launch({ worker: "a", pool: "p", launcher: config, env: {}, args: [] });
+  const killed = await before.launch({ worker: "b", pool: "p", launcher: config, env: {}, args: [] });
+  assert.ok(stopped.ok && killed.ok);
+  const pid = (data: unknown) => (data as { osPid: number }).osPid;
+  // Gone before the engine stops, so not one it asked to.
+  process.kill(pid(killed.data), "SIGKILL");
+  await until(async () => gone(pid(killed.data)));
+  before.stopAll();
+  await until(async () => gone(pid(stopped.data)));
+
+  const after = new ProcessLauncher("coflux", logs);
+  assert.deepEqual(await after.poll(stopped.data), { status: "exited", error: null, logs: null });
+  const lost = await after.poll(killed.data);
+  assert.equal(lost.status === "exited" && lost.error, "process_lost");
 });
 
 test("a process from before a restart is told apart from one that took its pid, and can be stopped", async () => {

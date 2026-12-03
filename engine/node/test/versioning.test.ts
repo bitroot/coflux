@@ -37,6 +37,13 @@ test("a request that expects another API version is refused, with the engine's v
   assert.equal(discover({}).status, 200);
 });
 
+test("discovery says which launcher types pools can be made with here, none unless some are configured", () => {
+  const discover = (harness: Harness) =>
+    JSON.parse(harness.http({ method: "GET", path: "/api/discover", query: {}, headers: {}, body: "" }).body!);
+  assert.deepEqual(discover(setup({ launcherTypes: ["ecs", "lambda"] }).harness).launcherTypes, ["ecs", "lambda"]);
+  assert.deepEqual(discover(new Harness(false)).launcherTypes, []);
+});
+
 test("a socket that expects another API version is refused before it's opened", () => {
   const harness = new Harness(false, { version: "0.4.2", apiVersion: "0.4" });
   const upgrade = (path: string, version?: string) =>

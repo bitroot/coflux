@@ -256,8 +256,10 @@ func runPoolsGet(cmd *cobra.Command, args []string) error {
 		if version := getString(launcher, "platformVersion"); version != "" {
 			fmt.Printf("Platform version: %s\n", version)
 		}
-		if secret := getString(launcher, "credentialsSecret"); secret != "" {
-			fmt.Printf("Credentials secret: %s\n", secret)
+		if secrets, ok := launcher["credentialsSecrets"].(map[string]any); ok {
+			fmt.Printf("Credentials:\n")
+			fmt.Printf("  Access key ID: <%s>\n", secrets["accessKeyId"])
+			fmt.Printf("  Secret access key: <%s>\n", secrets["secretAccessKey"])
 		}
 		if roleArn := getString(launcher, "roleArn"); roleArn != "" {
 			fmt.Printf("Role ARN: %s\n", roleArn)
@@ -732,7 +734,7 @@ var launcherFields = map[string]bool{
 	"cluster": true, "taskDefinition": true, "region": true,
 	"containerName": true, "launchType": true, "capacityProvider": true,
 	"subnets": true, "securityGroups": true, "assignPublicIp": true,
-	"platformVersion": true, "credentialsSecret": true, "roleArn": true,
+	"platformVersion": true, "credentialsSecrets": true, "roleArn": true,
 	"roleExternalId": true, "endpoint": true,
 	"function": true, "qualifier": true,
 	"engineHost": true, "engineSecure": true, "adapter": true,
@@ -763,12 +765,13 @@ func renameLegacyLauncherFields(launcher map[string]any) {
 // mapSubkeyFields lists launcher fields that support dotted sub-key access
 // (e.g. labels.team=ml, annotations.prometheus.io/scrape=true).
 var mapSubkeyFields = map[string]bool{
-	"env":          true,
-	"envSecrets":   true,
-	"labels":       true,
-	"annotations":  true,
-	"nodeSelector": true,
-	"resources":    true,
+	"env":                true,
+	"envSecrets":         true,
+	"credentialsSecrets": true,
+	"labels":             true,
+	"annotations":        true,
+	"nodeSelector":       true,
+	"resources":          true,
 }
 
 // isValidFieldName checks if a field name (possibly with dotted prefix) is valid.
@@ -1710,7 +1713,7 @@ var camelToSnake = map[string]string{
 	"assignPublicIp":        "assign_public_ip",
 	"platformVersion":       "platform_version",
 	"tokenSecret":           "token_secret",
-	"credentialsSecret":     "credentials_secret",
+	"credentialsSecrets":    "credentials_secrets",
 	"roleArn":               "role_arn",
 	"roleExternalId":        "role_external_id",
 	"envSecrets":            "env_secrets",
@@ -1782,7 +1785,7 @@ func apiLauncherToTOML(launcher map[string]any) map[string]any {
 		if snakeKey, ok := camelToSnake[k]; ok {
 			key = snakeKey
 		}
-		if key == "env" || key == "env_secrets" {
+		if key == "env" || key == "env_secrets" || key == "credentials_secrets" {
 			if m, ok := v.(map[string]any); ok {
 				result[key] = inlineMap{m}
 				continue

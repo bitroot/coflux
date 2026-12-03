@@ -330,7 +330,7 @@ export function commonLaunchError(error: AwsError): { error: string; detail: str
     case "credentials_missing":
       return {
         error: "launch_credentials_missing",
-        detail: "the pool names no credentialsSecret, and the engine has no credentials of its own",
+        detail: "The pool names no credentialsSecrets, and the engine has no credentials of its own",
       };
     case "assume_role":
       return {

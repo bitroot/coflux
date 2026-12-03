@@ -78,8 +78,6 @@ The value is read from stdin, so it never appears on the command line or in
 shell history:
 
   printf '%s' "$API_KEY" | coflux secrets set api-key --workspaces '*'
-  aws configure export-credentials --profile sandbox |
-    coflux secrets set aws-sandbox --workspaces 'production/*'
 
 Or from an environment variable (--from-env) or a file (--from-file). A single
 trailing newline is dropped, so 'echo' works too.`,
@@ -105,13 +103,13 @@ func runSecretsSet(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
-	result, err := client.SetSecret(cmd.Context(), workspaces, name, value)
+	result, err := client.SetSecrets(cmd.Context(), workspaces, map[string]string{name: value})
 	if err != nil {
 		return err
 	}
 
 	for _, secret := range result.Secrets {
-		fmt.Printf("Set secret '%s' (version %d) for '%s'.\n", result.Name, secret.Version, secret.Workspaces)
+		fmt.Printf("Set secret '%s' (version %d) for '%s'.\n", secret.Name, secret.Version, secret.Workspaces)
 	}
 	return nil
 }

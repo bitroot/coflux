@@ -505,7 +505,7 @@ function resolveLauncher(state: State, workspaceId: number, config: Obj | null):
     if (found === "not_found") {
       return {
         error: "launch_secret_missing",
-        detail: `secret not found: ${name}`,
+        detail: `Secret not found: ${name}`,
         reason: `secret_missing:${name}`,
       };
     }
@@ -513,7 +513,7 @@ function resolveLauncher(state: State, workspaceId: number, config: Obj | null):
     if (found === "no_secret") {
       return {
         error: "launch_secret_missing",
-        detail: "secrets need COFLUX_SECRET to be configured",
+        detail: "Secrets need COFLUX_SECRET to be configured",
         reason: "no_secret",
       };
     }
@@ -524,13 +524,13 @@ function resolveLauncher(state: State, workspaceId: number, config: Obj | null):
     if (!("value" in found)) return found;
     launcher.token = found.value;
   }
-  if (typeof config["credentialsSecret"] === "string") {
-    const name = config["credentialsSecret"];
-    const found = read(name);
-    if (!("value" in found)) return found;
-    const credentials = awsCredentials(found.value);
-    if (!credentials) return invalidSecret(name);
-    launcher.credentials = credentials;
+  if (isObj(config["credentialsSecrets"])) {
+    const names = config["credentialsSecrets"];
+    const accessKeyId = read(names["accessKeyId"] as string);
+    if (!("value" in accessKeyId)) return accessKeyId;
+    const secretAccessKey = read(names["secretAccessKey"] as string);
+    if (!("value" in secretAccessKey)) return secretAccessKey;
+    launcher.credentials = { accessKeyId: accessKeyId.value, secretAccessKey: secretAccessKey.value };
   }
   if (isObj(config["envSecrets"])) {
     const env: { [name: string]: string } = { ...(isObj(config["env"]) ? config["env"] : {}) } as {
@@ -548,28 +548,9 @@ function resolveLauncher(state: State, workspaceId: number, config: Obj | null):
 
 const invalidSecret = (name: string): Resolved => ({
   error: "launch_secret_invalid",
-  detail: `secret can't be used: ${name}`,
+  detail: `Secret can't be used: ${name}`,
   reason: `secret_invalid:${name}`,
 });
-
-// AWS credentials as JSON, in the shape `aws configure export-credentials`
-// produces, or the same keys in camelCase.
-function awsCredentials(value: string): Launcher["credentials"] | null {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(value);
-  } catch {
-    return null;
-  }
-  if (!isObj(parsed)) return null;
-  const accessKeyId = parsed["AccessKeyId"] ?? parsed["accessKeyId"];
-  const secretAccessKey = parsed["SecretAccessKey"] ?? parsed["secretAccessKey"];
-  const sessionToken = parsed["SessionToken"] ?? parsed["sessionToken"];
-  if (typeof accessKeyId !== "string" || typeof secretAccessKey !== "string") return null;
-  return typeof sessionToken === "string" && sessionToken !== ""
-    ? { accessKeyId, secretAccessKey, sessionToken }
-    : { accessKeyId, secretAccessKey };
-}
 
 // Where a pool's workers connect to.
 const engineHostOf = (state: State, launcher: Obj | Launcher): string =>

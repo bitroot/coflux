@@ -641,7 +641,7 @@ test("a pool naming a secret its workspace doesn't have is refused when it's sav
   });
   const missing = (...secrets: string[]) => ({ status: 400, body: { error: "secrets_not_found", details: { secrets } } });
   assert.deepEqual(create("p", k8s("nope")), missing("nope"));
-  harness.post("set_secret", { name: "k8s-token", workspaces: ["default"], value: "bearer" });
+  harness.post("set_secrets", { workspaces: ["default"], values: { "k8s-token": "bearer" } });
   assert.equal(create("p", k8s("k8s-token")).status, 204);
   assert.deepEqual(update("p", { launcher: { envSecrets: { X: "missing" } } }), missing("missing"));
   harness.post("delete_secret", { name: "k8s-token", workspaces: ["default"] });
@@ -654,7 +654,7 @@ test("a secret serves the workspaces its scope names, whatever they inherit from
   const harness = new Harness(false, { launcherTypes: ["kubernetes"], secret: "engine-secret" });
   const { id: production } = harness.post("create_workspace", { name: "production" });
   const { id: joe } = harness.post("create_workspace", { name: "development/joe", baseId: production });
-  harness.post("set_secret", { name: "k8s-token", workspaces: ["development/*"], value: "bearer" });
+  harness.post("set_secrets", { workspaces: ["development/*"], values: { "k8s-token": "bearer" } });
   const launcher = { type: "kubernetes", image: "worker:1", tokenSecret: "k8s-token" };
   const create = (workspaceId: string) =>
     harness.request("create_pool", { workspaceId, poolName: "p", pool: { launcher } });

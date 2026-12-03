@@ -54,7 +54,8 @@ interface StringRules {
   prefixes?: string[];
 }
 
-type Check = (value: Json) => string | null;
+// A reason, or reasons by field for a setting that's an object.
+type Check = (value: Json) => Json | null;
 
 const string =
   (rules: StringRules = {}): Check =>
@@ -113,6 +114,24 @@ const envMap =
     return entries.some(([k]) => k.startsWith("COFLUX_")) ? "reserved" : null;
   };
 
+// AWS credentials, as the secrets that hold each part. The key ID is a secret
+// too, so that a key can be replaced by setting both at once (see
+// `setSecrets`), and a launch never pairs one key's ID with another's secret.
+const CREDENTIALS_PARTS = ["accessKeyId", "secretAccessKey"];
+
+const awsCredentials: Check = (value) => {
+  if (!isObj(value)) return "invalid";
+  for (const part of Object.keys(value)) {
+    if (!CREDENTIALS_PARTS.includes(part)) return { [part]: "unknown_field" };
+  }
+  for (const part of CREDENTIALS_PARTS) {
+    const given = value[part];
+    if (given === undefined || given === null) return { [part]: "required" };
+    if (!validSecretName(given)) return { [part]: "malformed" };
+  }
+  return null;
+};
+
 // [field, check, required]. Order is the order errors are reported in.
 type Spec = [string, Check, boolean?][];
 
@@ -154,7 +173,7 @@ const SPECS: { [type: string]: Spec } = {
     ["securityGroups", idList(5)],
     ["assignPublicIp", boolean],
     ["platformVersion", string({ max: 50 })],
-    ["credentialsSecret", string({ secretName: true })],
+    ["credentialsSecrets", awsCredentials],
     ["roleArn", string({ max: 2048, match: IAM_ROLE_ARN })],
     ["roleExternalId", string({ match: EXTERNAL_ID })],
     ["endpoint", string({ max: 500, prefixes: ["http://", "https://"] })],
@@ -163,7 +182,7 @@ const SPECS: { [type: string]: Spec } = {
     ["function", string({ nonEmpty: true, max: 170 }), true],
     ["region", string({ match: REGION }), true],
     ["qualifier", string({ match: LAMBDA_QUALIFIER })],
-    ["credentialsSecret", string({ secretName: true })],
+    ["credentialsSecrets", awsCredentials],
     ["roleArn", string({ max: 2048, match: IAM_ROLE_ARN })],
     ["roleExternalId", string({ match: EXTERNAL_ID })],
     ["endpoint", string({ max: 500, prefixes: ["http://", "https://"] })],
@@ -375,6 +394,8 @@ export function parsePoolPatch(state: State, value: Json | undefined): Parsed<Ob
   return { ok: patch };
 }
 
+const MERGED = new Set(["env", "envSecrets", "credentialsSecrets"]);
+
 function applyPatch(existing: Obj, patch: Obj): Obj | "type_change" {
   const pool: Obj = { ...existing };
   for (const [field, value] of Object.entries(patch)) {
@@ -393,12 +414,13 @@ function applyPatch(existing: Obj, patch: Obj): Obj | "type_change" {
   if (type !== undefined && current?.["type"] !== undefined && type !== current["type"]) {
     return "type_change";
   }
-  // The environment maps merge by key, so a patch can set or unset one variable.
+  // The maps merge by key, so a patch can set or unset one variable (or one
+  // part of the credentials).
   const launcher: Obj = { ...current };
   for (const [field, value] of Object.entries(launcherPatch as Obj)) {
     if (value === UNSET) {
       delete launcher[field];
-    } else if ((field === "env" || field === "envSecrets") && isObj(value)) {
+    } else if (MERGED.has(field) && isObj(value)) {
       const merged: Obj = { ...(isObj(launcher[field]) ? (launcher[field] as Obj) : {}) };
       for (const [k, v] of Object.entries(value)) {
         if (v === null) delete merged[k];
@@ -419,7 +441,7 @@ function missingSecrets(state: State, workspaceName: string, pool: Obj): string[
   const launcher = isObj(pool["launcher"]) ? pool["launcher"] : {};
   const names = [
     launcher["tokenSecret"],
-    launcher["credentialsSecret"],
+    ...Object.values(isObj(launcher["credentialsSecrets"]) ? launcher["credentialsSecrets"] : {}),
     ...Object.values(isObj(launcher["envSecrets"]) ? launcher["envSecrets"] : {}),
   ].filter((n): n is string => typeof n === "string");
   return [...new Set(names)].filter((name) => !secretExists(state, workspaceName, name));

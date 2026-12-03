@@ -930,6 +930,9 @@ export class Engine {
         api_version: state.config.apiVersion,
         access: { workspaces: access.workspaces },
         hold: state.hold,
+        // What a pool can be made with here, which is a matter of where the
+        // engine runs (Cloud only reaches launchers over HTTP).
+        launcherTypes: state.config.launcherTypes ?? [],
       });
     }
     if (name === "search" && request.method === "GET") {

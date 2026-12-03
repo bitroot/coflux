@@ -82,8 +82,8 @@ test("configuration changes are appended, and leave what was there as it was", (
   step("create_pool", { workspaceId: a, poolName: "p", pool });
 
   // A secret's earlier values are the exception: they're cleared.
-  step("set_secret", { name: "k", workspaces: ["a"], value: "one" });
-  step("set_secret", { name: "k", workspaces: ["a"], value: "two" });
+  step("set_secrets", { workspaces: ["a"], values: { "k": "one" } });
+  step("set_secrets", { workspaces: ["a"], values: { "k": "two" } });
   const values = () =>
     harness.sql
       .all<{ version: number; ciphertext: Uint8Array | null }>(
@@ -101,7 +101,7 @@ test("configuration changes are appended, and leave what was there as it was", (
     [3, false],
   ]);
   assert.deepEqual(get("secrets"), {});
-  step("set_secret", { name: "k", workspaces: ["a"], value: "three" });
+  step("set_secrets", { workspaces: ["a"], values: { "k": "three" } });
   assert.equal(get("secrets")["k@a"].version, 4);
 
   // Archiving keeps the name, and frees it for another.
@@ -240,7 +240,7 @@ test("a secret set before migration 16 still decrypts, and setting it again clea
       });
   assert.deepEqual(open(), [[3, "before"]]);
 
-  harness.post("set_secret", { name: "k", workspaces: ["*"], value: "after" });
+  harness.post("set_secrets", { workspaces: ["*"], values: { "k": "after" } });
   assert.deepEqual(open(), [[4, "after"]]);
   assert.equal(count(sql, "secret_versions"), 2);
   assert.equal(harness.get("secrets")["k@*"].version, 4);

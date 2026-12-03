@@ -376,7 +376,7 @@ test("an ECS launch that can't be made at all says why", async () => {
   assert.deepEqual(noCredentials, {
     ok: false,
     error: "launch_credentials_missing",
-    detail: "the pool names no credentialsSecret, and the engine has no credentials of its own",
+    detail: "The pool names no credentialsSecrets, and the engine has no credentials of its own",
   });
 });
 

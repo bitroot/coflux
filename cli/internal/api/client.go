@@ -527,21 +527,22 @@ func (c *Client) RevokeToken(ctx context.Context, externalID string) error {
 
 // Secrets API
 
-// SetSecretResult is what the engine says about the secrets it has set -
-// one entry per workspace pattern the value was stored for.
-type SetSecretResult struct {
-	Name    string `json:"name"`
+// SetSecretsResult is what the engine says about the secrets it has set -
+// one entry per secret and workspace pattern its value was stored for.
+type SetSecretsResult struct {
 	Secrets []struct {
+		Name       string `json:"name"`
 		Workspaces string `json:"workspaces"`
 		Version    int    `json:"version"`
 	} `json:"secrets"`
 }
 
-// SetSecret sets a secret's value for each of the given workspace patterns.
-func (c *Client) SetSecret(ctx context.Context, workspaces []string, name, value string) (*SetSecretResult, error) {
-	body := map[string]any{"name": name, "value": value, "workspaces": workspaces}
-	var result SetSecretResult
-	if _, err := c.post(ctx, "/api/set_secret", body, &result); err != nil {
+// SetSecrets sets secrets' values, by name, for each of the given workspace
+// patterns. They're set together, or none is.
+func (c *Client) SetSecrets(ctx context.Context, workspaces []string, values map[string]string) (*SetSecretsResult, error) {
+	body := map[string]any{"values": values, "workspaces": workspaces}
+	var result SetSecretsResult
+	if _, err := c.post(ctx, "/api/set_secrets", body, &result); err != nil {
 		return nil, err
 	}
 	return &result, nil

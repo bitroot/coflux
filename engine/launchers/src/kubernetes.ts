@@ -87,7 +87,7 @@ const LAUNCH_ERRORS: { [reason: string]: string } = {
 
 const LAUNCH_DETAILS: { [reason: string]: string } = {
   tls_unsupported: "caCert and insecure aren't supported by this engine",
-  cluster_missing: "the pool names no apiServer, and the engine knows of no cluster",
+  cluster_missing: "The pool names no apiServer, and the engine knows of no cluster",
 };
 
 export class KubernetesLauncher implements WorkerLauncher {

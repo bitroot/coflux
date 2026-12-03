@@ -17,7 +17,7 @@ coflux pools create mypool --type process \
 Each pool has a _launcher_ that determines how workers are started. The engine must be configured to allow the relevant launcher type (`COFLUX_LAUNCHER_TYPES`).
 
 :::note[Coflux Cloud]
-On Coflux Cloud, pools can use the Kubernetes, ECS and Lambda launchers (not Docker or process, which need a machine of the engine's own), and launched workers connect back to the project's own host unless `engineHost` says otherwise. The engine has no credentials of its own there, so an ECS or Lambda pool needs `credentialsSecret`, optionally with `roleArn` to assume a role with those credentials. A Kubernetes pool needs `apiServer`, and the API server needs a publicly trusted certificate: `caCert` and `insecure` aren't supported, and a launch with either fails as `launch_tls_unsupported`.
+On Coflux Cloud, pools can use the Kubernetes, ECS and Lambda launchers (not Docker or process, which need a machine of the engine's own), and launched workers connect back to the project's own host unless `engineHost` says otherwise. The engine has no credentials of its own there, so an ECS or Lambda pool needs `credentialsSecrets`, optionally with `roleArn` to assume a role with those credentials. A Kubernetes pool needs `apiServer`, and the API server needs a publicly trusted certificate: `caCert` and `insecure` aren't supported, and a launch with either fails as `launch_tls_unsupported`.
 :::
 
 #### Docker launcher
@@ -136,14 +136,19 @@ Workers connect out to the engine, so a task needs a route to it and
 nothing needs to reach the task: a public IP (`assignPublicIp`) in a
 public subnet, or a NAT gateway from a private one.
 
-Credentials come from the [secret](#secrets) named by `credentialsSecret`,
-whose value is JSON in the shape the AWS CLI produces, so a profile's
-credentials can be stored directly:
+Credentials come from the [secrets](#secrets) named by `credentialsSecrets`:
+one for the access key ID, and one for the secret access key.
 
 ```bash
-aws configure export-credentials --profile sandbox |\n  coflux secrets set aws-sandbox --workspaces 'production/*'
-coflux pools update mypool --set credentialsSecret=aws-sandbox
+coflux secrets set aws-key-id --from-env AWS_ACCESS_KEY_ID --workspaces 'production/*'
+coflux secrets set aws-secret-key --from-env AWS_SECRET_ACCESS_KEY --workspaces 'production/*'
+coflux pools update mypool \
+  --set credentialsSecrets.accessKeyId=aws-key-id \
+  --set credentialsSecrets.secretAccessKey=aws-secret-key
 ```
+
+The key ID is a secret too, so that both parts can be replaced together
+when the key is (see [Changing several together](#changing-several-together)).
 
 Without one, credentials come from the engine's surroundings the way the
 AWS SDKs look: `AWS_ACCESS_KEY_ID` and friends in its environment, a web
@@ -191,7 +196,7 @@ definition without a log configuration is worth giving one.
 | `securityGroups` | Security group IDs for the task |
 | `assignPublicIp` | Give the task a public IP |
 | `platformVersion` | Fargate platform version |
-| `credentialsSecret` | Name of the secret holding AWS credentials as JSON (`AccessKeyId`, `SecretAccessKey`, optional `SessionToken`) |
+| `credentialsSecrets` | Names of the secrets holding the access key ID (`accessKeyId`) and the secret access key (`secretAccessKey`) |
 | `roleArn` | IAM role to assume before calling ECS |
 | `roleExternalId` | External ID the role's trust policy expects, if any |
 | `endpoint` | ECS API endpoint override (e.g. a VPC endpoint) |
@@ -247,7 +252,7 @@ start and to do some work; a function with a shorter one isn't launched.
 Workers connect out to the engine, so the function needs a route to it: a
 function outside a VPC has one; one inside a VPC needs a NAT gateway.
 
-Credentials work as for ECS: `credentialsSecret`, or the engine's
+Credentials work as for ECS: `credentialsSecrets`, or the engine's
 surroundings, then `roleArn` if set. The identity calling Lambda needs
 `lambda:InvokeFunction` and `lambda:GetFunctionConfiguration` on the
 function. A failed invocation carries the tail of the function's log,
@@ -258,7 +263,7 @@ which Lambda returns with the response.
 | `function` | Function name or ARN |
 | `qualifier` | Version or alias to invoke (optional) |
 | `region` | AWS region |
-| `credentialsSecret` | Name of the secret holding AWS credentials as JSON (as for ECS) |
+| `credentialsSecrets` | Names of the secrets holding AWS credentials (as for ECS) |
 | `roleArn` | IAM role to assume before calling Lambda |
 | `roleExternalId` | External ID the role's trust policy expects, if any |
 | `endpoint` | Lambda API endpoint override (e.g. a VPC endpoint) |
@@ -381,6 +386,21 @@ which must be configured for secrets to be used.
 
 A pool that names a secret its workspace can't see is refused when it is
 created, updated, or imported.
+
+### Changing several together
+
+A launch reads the current value of each secret its pool names, so secrets
+that only work together, like a key's ID and its secret, should change
+together. Studio's _Set secrets_ dialog sets several at once (as does the API's
+`set_secrets`), and no launch sees some of them changed and not others.
+
+Often nothing needs to change at once. AWS allows two access keys per user,
+so a key can be replaced by creating the new one, setting both secrets, and
+then deactivating the old key, and a launch works at each step. Where a
+change can't overlap like that, such as secrets changing along with a
+pool's own settings, disable the pool first and enable it once everything
+has changed: nothing is launched while it's disabled (and its workers are
+drained).
 
 ### Who can read a secret
 

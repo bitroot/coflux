@@ -94,22 +94,23 @@ def _ecs_fields(fake):
         "taskDefinition=worker-task",
         "region=us-east-1",
         f"endpoint={fake.endpoint}",
-        "credentialsSecret=aws-test",
+        *_AWS_CREDENTIALS,
         'subnets=["subnet-1", "subnet-2"]',
         "securityGroups=sg-1",
         "assignPublicIp=true",
     ]
 
 
+_AWS_CREDENTIALS = [
+    "credentialsSecrets.accessKeyId=aws-test-id",
+    "credentialsSecrets.secretAccessKey=aws-test-key",
+]
+
+
 def _ecs_credentials(host):
-    """Set the secret that ``_ecs_fields`` names."""
-    # In the shape `aws configure export-credentials` produces.
-    cli.secrets_set(
-        "aws-test",
-        json.dumps({"AccessKeyId": "AKIATEST", "SecretAccessKey": "test-secret-key"}),
-        workspaces="*",
-        host=host,
-    )
+    """Set the secrets that ``_AWS_CREDENTIALS`` names."""
+    cli.secrets_set("aws-test-id", "AKIATEST", workspaces="*", host=host)
+    cli.secrets_set("aws-test-key", "test-secret-key", workspaces="*", host=host)
 
 
 def _create_pool(pool_env, pool_name, adapter=None, sets=(), **kwargs):
@@ -449,16 +450,11 @@ def _setup_lambda_pool(
         f"function={fake.function_name}",
         "region=us-east-1",
         f"endpoint={fake.endpoint}",
-        "credentialsSecret=aws-test",
+        *_AWS_CREDENTIALS,
         f"adapter={json.dumps(adapter)}",
         *sets,
     ]
-    cli.secrets_set(
-        "aws-test",
-        json.dumps({"AccessKeyId": "AKIATEST", "SecretAccessKey": "test-secret-key"}),
-        workspaces="*",
-        host=host,
-    )
+    _ecs_credentials(host)
 
     args = ["pools", "create", pool_name, "--type", "lambda"]
     for field in fields:

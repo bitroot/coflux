@@ -126,7 +126,7 @@ export class DockerLauncher implements WorkerLauncher {
   async launch({ launcher, env, args }: LaunchRequest): Promise<LaunchResult> {
     const dockerHost = typeof launcher["dockerHost"] === "string" ? launcher["dockerHost"] : null;
     const target = parseDockerHost(dockerHost);
-    if (!target) return { ok: false, error: "launch_bad_parameter", detail: `invalid dockerHost: ${dockerHost}` };
+    if (!target) return { ok: false, error: "launch_bad_parameter", detail: `Invalid dockerHost: ${dockerHost}` };
     let container: string | null = null;
     try {
       const created = await docker(target, "POST", "/containers/create", {
@@ -159,7 +159,7 @@ export class DockerLauncher implements WorkerLauncher {
   async check({ launcher, args }: CheckRequest): Promise<CheckResult> {
     const dockerHost = typeof launcher["dockerHost"] === "string" ? launcher["dockerHost"] : null;
     const target = parseDockerHost(dockerHost);
-    if (!target) return { ok: false, error: "launch_bad_parameter", detail: `invalid dockerHost: ${dockerHost}` };
+    if (!target) return { ok: false, error: "launch_bad_parameter", detail: `Invalid dockerHost: ${dockerHost}` };
     const image = launcher["image"] as string;
     let inspected: Reply;
     try {

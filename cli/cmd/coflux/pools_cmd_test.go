@@ -99,7 +99,7 @@ func TestPoolsGetShowsEveryLauncherSetting(t *testing.T) {
 			"tokenSecret": "tok", "function": "fn", "qualifier": "live", "cluster": "c",
 			"taskDefinition": "td", "region": "eu-west-2", "containerName": "worker",
 			"launchType": "FARGATE", "subnets": []any{"s1", "s2"}, "securityGroups": []any{"g1"},
-			"assignPublicIp": true, "platformVersion": "1.4", "credentialsSecret": "aws",
+			"assignPublicIp": true, "platformVersion": "1.4", "credentialsSecrets": map[string]any{"accessKeyId": "aws-id", "secretAccessKey": "aws-key"},
 			"roleArn": "arn:r", "roleExternalId": "x", "endpoint": "http://e",
 			"serverHost": "old.example.com", "engineSecure": true,
 			"adapter": []any{"python", "-m", "coflux"}, "envSecrets": map[string]any{"KEY": "api-key"},
@@ -131,7 +131,9 @@ func TestPoolsGetShowsEveryLauncherSetting(t *testing.T) {
 		"Security groups: g1\n" +
 		"Public IP: yes\n" +
 		"Platform version: 1.4\n" +
-		"Credentials secret: aws\n" +
+		"Credentials:\n" +
+		"  Access key ID: <aws-id>\n" +
+		"  Secret access key: <aws-key>\n" +
 		"Role ARN: arn:r\n" +
 		"Role external ID: x\n" +
 		"Endpoint: http://e\n" +
@@ -811,7 +813,7 @@ func TestTOMLConversionKeepsEveryPoolSetting(t *testing.T) {
 		"maxExecutions": float64(10),
 		"maxDurationMs": float64(3600000),
 		"launcher": map[string]any{
-			"type": "ecs", "taskDefinition": "td", "credentialsSecret": "aws",
+			"type": "ecs", "taskDefinition": "td", "credentialsSecrets": map[string]any{"accessKeyId": "aws-id", "secretAccessKey": "aws-key"},
 			"envSecrets": map[string]any{"KEY": "api-key"}, "concurrency": float64(8),
 		},
 	}
@@ -820,14 +822,14 @@ func TestTOMLConversionKeepsEveryPoolSetting(t *testing.T) {
 		t.Errorf("toml = %v", toml)
 	}
 	launcher := toml["launcher"].(map[string]any)
-	if launcher["task_definition"] != "td" || launcher["credentials_secret"] != "aws" || launcher["concurrency"] != int64(8) {
+	if launcher["task_definition"] != "td" || !reflect.DeepEqual(launcher["credentials_secrets"], inlineMap{map[string]any{"accessKeyId": "aws-id", "secretAccessKey": "aws-key"}}) || launcher["concurrency"] != int64(8) {
 		t.Errorf("launcher = %v", launcher)
 	}
 	back, err := tomlPoolToAPI(map[string]any{
 		"modules": []any{"a"}, "provides": map[string]any{"gpu": []any{"A100"}},
 		"accepts": map[string]any{"team": []any{"ml"}}, "idle_timeout": "5m", "launch_policy": "demand",
 		"max_workers": int64(3), "max_executions": int64(10), "max_duration": "1h",
-		"launcher": map[string]any{"type": "ecs", "task_definition": "td", "credentials_secret": "aws",
+		"launcher": map[string]any{"type": "ecs", "task_definition": "td", "credentials_secrets": map[string]any{"accessKeyId": "aws-id", "secretAccessKey": "aws-key"},
 			"env_secrets": map[string]any{"KEY": "api-key"}, "concurrency": int64(8)},
 	})
 	if err != nil {

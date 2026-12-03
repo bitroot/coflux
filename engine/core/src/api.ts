@@ -45,7 +45,7 @@ import {
   updatePool,
   validPoolName,
 } from "./pools.ts";
-import { deleteSecret, setSecret, validSecretName, validSecretValue } from "./secrets.ts";
+import { deleteSecret, setSecrets, validSecretName, validSecretValue } from "./secrets.ts";
 import type { State } from "./state.ts";
 import { QUEUE_GROUP } from "./state.ts";
 import { createToken, grants, parseScopes, revokeToken } from "./tokens.ts";
@@ -540,21 +540,33 @@ function adminOperation(state: State, name: string, body: Body, access: Access):
       if (result === "forbidden") return failure(403, "forbidden");
       return { status: 204 };
     }
-    case "set_secret": {
-      const errors: { [field: string]: string } = {};
-      const reason = (field: string) => (body[field] == null ? "required" : "invalid");
+    // Values by name, all for the same workspaces.
+    case "set_secrets": {
+      const errors: { [field: string]: Json } = {};
       const scopes = parseScopes(body["workspaces"]);
-      if (!validSecretName(body["name"])) errors["name"] = reason("name");
-      if (!validSecretValue(body["value"])) errors["value"] = reason("value");
-      if (!scopes) errors["workspaces"] = reason("workspaces");
+      if (!scopes) errors["workspaces"] = body["workspaces"] == null ? "required" : "invalid";
+      const values = body["values"];
+      if (values == null) {
+        errors["values"] = "required";
+      } else if (typeof values !== "object" || Array.isArray(values)) {
+        errors["values"] = "invalid";
+      } else if (Object.keys(values).length === 0) {
+        errors["values"] = "required";
+      } else {
+        const bad = Object.keys(values).find(
+          (name) => !validSecretName(name) || !validSecretValue(values[name]),
+        );
+        if (bad !== undefined) {
+          errors[`values.${bad}`] = validSecretName(bad) ? "invalid" : "malformed";
+        }
+      }
       if (Object.keys(errors).length > 0) return badRequest(errors);
-      const secretName = body["name"] as string;
-      const result = setSecret(state, access, scopes!, secretName, body["value"] as string);
+      const result = setSecrets(state, access, scopes!, values as { [name: string]: string });
       if (result === "forbidden") return failure(403, "forbidden");
       if (result === "no_secret") {
         return badRequest({ message: "Secrets require COFLUX_SECRET to be configured" });
       }
-      return json(200, { name: secretName, secrets: result });
+      return json(200, { secrets: result });
     }
     case "delete_secret": {
       const scopes = parseScopes(body["workspaces"]);
@@ -578,7 +590,7 @@ function adminOperation(state: State, name: string, body: Body, access: Access):
 const ADMIN = new Set([
   "create_token",
   "revoke_token",
-  "set_secret",
+  "set_secrets",
   "delete_secret",
   "rotate_epoch",
   "rotate_logs",

@@ -113,7 +113,7 @@ export type LaunchData = unknown;
 
 // A pool's launcher configuration, as the API gives it back (`type`, `image`,
 // `region`...), with the values of the secrets it names: `token` for
-// `tokenSecret`, `credentials` for `credentialsSecret`, and `envSecrets`
+// `tokenSecret`, `credentials` for `credentialsSecrets`, and `envSecrets`
 // merged into `env`.
 export interface Launcher {
   type: string;

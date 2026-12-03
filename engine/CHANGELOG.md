@@ -15,6 +15,8 @@ Enhancements:
 - Adds project holds (`COFLUX_HOLD`): running work finishes, nothing new starts, and new runs are refused with `403 held`.
 - Adds project limits (`COFLUX_MAX_RUN_STEPS`, `COFLUX_MAX_WORKERS`, `COFLUX_MAX_QUEUED`), refusing what's past one with `limit_exceeded`.
 - Records who started each worker session (`createdBy` in the sessions topic).
+- Says which launcher types pools can be made with (`launcherTypes`, from `discover`).
+- Says whether each session has ever connected (`activated` in the sessions topic), which tells a launched worker that hasn't yet from one that has gone.
 - Adds a topic of a workspace's executions by hour (`workspaces/<id>/executions`).
 - Adds a topic of a workspace's most recent runs, across its workflows (`workspaces/<id>/runs`).
 - Lists a workspace's recent inputs in its inputs topic (`workspaces/<id>/inputs`), besides those being waited on: the ones that have been answered, and the unanswered ones that nothing is waiting on. Each entry says which with `active` and `response`.
@@ -30,6 +32,8 @@ Changes:
 - Renames the pool fields `serverHost` and `serverSecure` to `engineHost` and `engineSecure`. The old names are still accepted.
 - Renames `stop_worker` and `resume_worker` to `drain_worker` and `undrain_worker`, which is what they do. The old names are still accepted. Either can name the worker's pool (`poolName`), which it then has to be in, and a worker that has already been asked to stop can't be undrained (`409 stopping`).
 - Sets secrets for workspace patterns (`workspaces`, replacing `scope`), the nearest pattern winning. Setting one needs access to every pattern given.
+- Sets several secrets in one request (`set_secrets`, replacing `set_secret`), so that values that change together, such as a key's ID and its secret, are never seen half changed.
+- Names a pool's AWS credentials as a secret for each part (`credentialsSecrets`, with `accessKeyId` and `secretAccessKey`), replacing `credentialsSecret` and its JSON value.
 - Gives workspace patterns one meaning everywhere: `name`, `name/*` (at any depth), or `*`.
 - Checks requests before acting on them, refusing a missing or wrongly typed field with `400 bad_request`.
 - Limits request bodies to 16 MiB, and closes a topic connection that falls more than 8 MiB behind.
@@ -37,6 +41,7 @@ Changes:
 - Requires a run's topics, and `cancel_execution`, to name a workspace the run belongs to.
 - Refuses input schema patterns that can take exponential time to match.
 - Keeps the engine's `COFLUX_*` variables from process-launched workers, and removes Docker-launched containers once they've exited.
+- Finds a process-launched worker that the engine stopped as it shut down to have been stopped, once it starts again, rather than lost (`process_lost`).
 - Gives a launched worker no work until its launch is confirmed.
 - Sets a pool worker's `stoppedAt` when its launcher confirms it has gone, and adds `stoppingAt` and `stopError`.
 - Sends a browser that opens the engine's root to Studio.

@@ -487,6 +487,7 @@ test("a session's entry shows its worker's targets by module, its tags, and how 
   assert.deepEqual(topic, {
     [id]: {
       connected: true,
+      activated: true,
       executing: 0,
       concurrency: 3,
       poolName: null,
@@ -596,7 +597,7 @@ function everything() {
   harness.now += 1;
   harness.post("publish_catalog", { workspaceId: workspace, path: "a/b", argument: json({ x: 2 }) });
   harness.post("create_token", { name: "reader", workspaces: ["default"] });
-  harness.post("set_secret", { name: "api-key", workspaces: ["default"], value: "hidden" });
+  harness.post("set_secrets", { workspaces: ["default"], values: { "api-key": "hidden" } });
   const { assetId } = harness.post("create_asset", {
     workspaceId: workspace,
     name: "data",
@@ -798,11 +799,12 @@ test("a queue entry says what it is, when it was made, assigned or is due, what 
   });
 });
 
-test("a workspace's sessions show each worker's connection, load, targets and tags, and a launched one's pool and state", () => {
+test("a workspace's sessions show each worker's connection, whether it has ever connected, load, targets and tags, and a launched one's pool and state", () => {
   const read = everything();
   assert.deepEqual(read("sessions"), {
     rn6XRFKdCLqp: {
       connected: true,
+      activated: true,
       executing: 3,
       concurrency: 3,
       poolName: null,
@@ -813,8 +815,10 @@ test("a workspace's sessions show each worker's connection, load, targets and ta
       executions: 4,
       createdBy: null,
     },
+    // Launched, and not yet connected.
     nfCffmqY5yyV: {
       connected: false,
+      activated: false,
       executing: 0,
       concurrency: 0,
       poolName: "p",
