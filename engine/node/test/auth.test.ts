@@ -3,7 +3,8 @@
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { Harness } from "./harness.ts";
+import { plausibleToken, sha256, studioKeyId } from "@coflux/core";
+import { CONFIG, Harness } from "./harness.ts";
 import { SECURE, as, secured, studio, topicSocket } from "./scenarios.ts";
 
 test("the data plane takes a live session's token, and nothing else", () => {
@@ -310,4 +311,67 @@ test("only the super token can rotate epochs or logs", async () => {
   for (const name of ["rotate_epoch", "rotate_logs"]) {
     assert.equal(as(harness, "super-token", "POST", `/api/${name}`, {}).status, 204, name);
   }
+});
+
+test("a host can tell some tokens won't be let in from the config alone, and never one that would be", async () => {
+  const { jwks, mint } = await studio();
+  const extra = { ...SECURE, studioUrl: "https://studio.test", studioTeams: ["team-1"] };
+  const harness = new Harness(true, extra);
+  const config = { ...CONFIG, requireAuth: true, superTokenHash: sha256("super-token"), ...extra };
+  harness.engine.fetched("https://studio.test/.well-known/jwks.json", 200, jwks);
+  const key = JSON.parse(jwks).keys[0].x as string;
+  const post = (name: string, body: unknown) =>
+    as(harness, "super-token", "POST", `/api/${name}`, body).body;
+  const workspace = post("create_workspace", { name: "staging" }).id as string;
+  const service = post("create_token", { name: "ci" });
+  const revoked = post("create_token", { name: "gone" });
+  post("revoke_token", { externalId: revoked.externalId });
+  const session = post("create_session", { workspaceId: workspace }).sessionId as string;
+  const elsewhere = new Harness(true, { ...extra, project: "p2" });
+  const foreign = as(elsewhere, "super-token", "POST", "/api/create_token", { name: "ci" }).body.token;
+  const studioToken = mint({ workspaces: ["staging"] });
+  const forged = (await studio()).mint({ workspaces: ["staging"] });
+
+  const plausible = (token: string | null, studioKey: string | null = key) =>
+    plausibleToken(config, token, { host: "p1.localhost:7777", now: harness.now, studioKey });
+  const admitted = (token: string) => as(harness, token, "GET", "/topics/workspaces").status === 200;
+
+  // Whatever the engine lets in, the host would have passed on.
+  for (const token of ["super-token", service.token, session, studioToken]) {
+    assert.equal(admitted(token), true);
+    assert.equal(plausible(token), true);
+  }
+  assert.equal(studioKeyId(studioToken), "k1");
+  assert.equal(studioKeyId(service.token), null);
+
+  // Only the project knows that these won't do.
+  for (const token of [revoked.token, "abcdefghijkl.mnopqrstuvwxyzabcdefghij"]) {
+    assert.equal(admitted(token), false);
+    assert.equal(plausible(token), true);
+  }
+
+  // And these are turned away without asking it, as it would turn them away.
+  const flipped = service.token.slice(0, -1) + (service.token.endsWith("0") ? "1" : "0");
+  const refused: [string, string | null, (string | null)?][] = [
+    ["no token", null],
+    ["not the super token", "wrong"],
+    ["another project's service token", foreign],
+    ["a service token that's been altered", flipped],
+    ["a service token that's too short", "cflx_abc"],
+    ["a Studio token that's expired", mint({ exp: 1 })],
+    ["one that isn't valid yet", mint({ nbf: 5_000 })],
+    ["one for another host", mint({ aud: "team-1:p2.localhost:7777" })],
+    ["one for a team that isn't taken", mint({ aud: "team-2:p1.localhost:7777" })],
+    ["one from somewhere else", mint({ iss: "https://elsewhere.test" })],
+    ["one that names nobody", mint({ sub: null })],
+    ["one signed with another key", forged],
+    ["one whose key Studio doesn't have", mint({}, "k2"), null],
+    ["one that isn't a token at all", "a.b.c"],
+  ];
+  for (const [what, token, studioKey] of refused) {
+    assert.equal(plausible(token, studioKey === undefined ? key : studioKey), false, what);
+    if (token !== null) assert.equal(admitted(token), false, what);
+  }
+  // Nothing's asked of a token where none is needed.
+  assert.equal(plausibleToken({ ...config, requireAuth: false }, null, { host: undefined, now: 0, studioKey: null }), true);
 });

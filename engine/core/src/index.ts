@@ -1,4 +1,5 @@
 export { Engine, socketToken } from "./engine.ts";
+export { plausibleToken, studioKeyId } from "./auth.ts";
 export { sha256 } from "./hash.ts";
 export type {
   EngineConfig,
