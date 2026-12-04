@@ -935,6 +935,7 @@ export class Engine {
         // What a pool can be made with here, which is a matter of where the
         // engine runs (Cloud only reaches launchers over HTTP).
         launcherTypes: state.config.launcherTypes ?? [],
+        launcherEndpoints: state.config.launcherEndpoints !== false,
         // And what a pool's role can be set up to trust, if the host signs
         // tokens for its launches.
         identityIssuer: state.config.identityIssuer ?? null,

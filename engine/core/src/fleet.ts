@@ -507,6 +507,15 @@ function resolveLauncher(
   config: Obj | null,
 ): Resolved {
   if (!config) return { error: "launch_no_launcher", detail: "", reason: "no_launcher" };
+  // A pool can't be saved with one here, so this is one that was already: it
+  // isn't used, as that's the engine being sent wherever the pool says.
+  if (config["endpoint"] !== undefined && state.config.launcherEndpoints === false) {
+    return {
+      error: "launch_endpoint_unsupported",
+      detail: "The pool's endpoint can't be used on this engine",
+      reason: "endpoint_unsupported",
+    };
+  }
   const workspace = workspaceName(state, workspaceId) ?? "";
   const launcher: Launcher = {
     ...(config as Launcher),

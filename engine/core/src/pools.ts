@@ -279,6 +279,11 @@ function parseLauncher(state: State, value: Json): Parsed<Obj | null> {
     // An external ID is something to assume a role with, so it needs one.
     if (launcher["roleArn"] === undefined) return { error: { roleArn: "required" } };
   }
+  // Where a launcher's API is, is only a pool's to say where the engine may be
+  // sent anywhere.
+  if (launcher["endpoint"] !== undefined && state.config.launcherEndpoints === false) {
+    return { error: { endpoint: "unsupported" } };
+  }
   return { ok: launcher };
 }
 

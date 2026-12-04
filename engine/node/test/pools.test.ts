@@ -605,6 +605,54 @@ test("a pool that can't be is refused, saying which field is wrong, and isn't ma
   assert.deepEqual(harness.get(`workspaces/${workspace}/pools`), {});
 });
 
+test("where an engine isn't to be sent just anywhere, a pool can't say where its launcher's API is, and one that already does isn't launched for", () => {
+  const { harness, workspace } = setup({
+    launcherTypes: ["lambda"],
+    launcherEndpoints: false,
+    engineHost: "engine.example.com",
+  });
+  const request = (name: string, body: Record<string, unknown> = {}) =>
+    harness.request(name, { workspaceId: workspace, poolName: "p", ...body });
+  const discover = (of: Harness) =>
+    JSON.parse(of.http({ method: "GET", path: "/api/discover", query: {}, headers: {}, body: "" }).body!);
+  assert.equal(discover(harness).launcherEndpoints, false);
+  assert.equal(discover(new Harness(false)).launcherEndpoints, true, "it may, unless the host says");
+
+  const lambda = { type: "lambda", function: "f", region: "eu-west-1" };
+  const refused = {
+    status: 400,
+    body: { error: "bad_request", details: { "pool.launcher.endpoint": "unsupported" } },
+  };
+  const elsewhere = "https://elsewhere.test";
+  assert.deepEqual(
+    request("create_pool", { pool: { modules: ["test"], launcher: { ...lambda, endpoint: elsewhere } } }),
+    refused,
+  );
+  assert.equal(request("create_pool", { pool: { modules: ["test"], launcher: lambda } }).status, 204);
+  assert.deepEqual(request("update_pool", { pool: { launcher: { endpoint: elsewhere } } }), refused);
+
+  // One that says so already, from before it couldn't.
+  harness.sql.run(
+    "UPDATE pool_versions SET definition = json_set(definition, '$.launcher.endpoint', ?)",
+    elsewhere,
+  );
+  harness.restart();
+  harness.submit(workspace);
+  assert.deepEqual(calls(harness, "launch"), []);
+  const [worker] = poolWorkers(harness, workspace);
+  assert.equal(worker.startError, "launch_endpoint_unsupported");
+  assert.deepEqual(request("check_pool").body, {
+    ok: false,
+    error: "launch_endpoint_unsupported",
+    detail: "The pool's endpoint can't be used on this engine",
+    warnings: [],
+  });
+  assert.deepEqual(harness.checks, [], "without asking its launcher");
+  // It can still be changed, by not saying so any more.
+  assert.equal(request("update_pool", { pool: { launcher: { endpoint: null } } }).status, 204);
+  assert.equal(request("check_pool").body.ok, true);
+});
+
 test("a pool's lifecycle settings are its own rather than its launcher's, and a null in a patch unsets one", () => {
   const { create, update, read } = pools();
   const settings = {

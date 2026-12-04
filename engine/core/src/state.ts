@@ -27,6 +27,10 @@ export interface EngineConfig {
   studioHost?: boolean;
   // The launcher types pools may be configured with.
   launcherTypes?: string[];
+  // Whether a pool may say where its launcher's API is (`endpoint`), in place
+  // of where it's known to be. It may unless this is false, which is for a
+  // host that anyone can make a pool on, and shouldn't be sent just anywhere.
+  launcherEndpoints?: boolean;
   // Where the host issues tokens from, as an OpenID Connect issuer, if it
   // does: the URL its discovery document is under. A pool can then have a role
   // assumed with a token in place of credentials, by whoever trusts the issuer.
