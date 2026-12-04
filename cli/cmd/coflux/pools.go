@@ -929,6 +929,12 @@ func collectFieldOps(cmd *cobra.Command) ([]poolFieldOp, error) {
 			ops = append(ops, poolFieldOp{action: "set", key: field, value: ms})
 			continue
 		}
+		// A variable or a label is text whatever it looks like: PORT=8080 is
+		// "8080", and scrape=true is "true".
+		if base, _, ok := strings.Cut(key, "."); ok && mapSubkeyFields[base] && !nestedSubkeyFields[base] {
+			ops = append(ops, poolFieldOp{action: "set", key: key, value: val})
+			continue
+		}
 		ops = append(ops, poolFieldOp{action: "set", key: key, value: parseSetValue(val)})
 	}
 

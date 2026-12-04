@@ -173,7 +173,7 @@ func TestPoolsCreateSendsThePool(t *testing.T) {
 			"provides":      map[string]any{"gpu": []any{"A100"}, "fast": true},
 			"accepts":       map[string]any{"team": []any{"ml"}},
 			"idleTimeoutMs": float64(300000),
-			"launcher":      map[string]any{"type": "docker", "image": "app:1", "concurrency": float64(4), "env": map[string]any{"A": float64(1)}},
+			"launcher":      map[string]any{"type": "docker", "image": "app:1", "concurrency": float64(4), "env": map[string]any{"A": "1"}},
 		},
 	}
 	if !reflect.DeepEqual(body, want) {

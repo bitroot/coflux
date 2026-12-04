@@ -76,7 +76,28 @@ func TestSetNestsResourcesAndKeepsDotsInNames(t *testing.T) {
 			"memory": "1Gi",
 			"limits": map[string]any{"memory": "2Gi", "cpu": float64(2)},
 		},
-		"annotations": map[string]any{"prometheus.io/scrape": true},
+		"annotations": map[string]any{"prometheus.io/scrape": "true"},
+	}
+	if !reflect.DeepEqual(launcher, want) {
+		t.Errorf("launcher = %v, want %v", launcher, want)
+	}
+}
+
+func TestSetKeepsVariablesAndLabelsAsText(t *testing.T) {
+	ops, err := collectFieldOps(fieldOpsCmd(t,
+		"--set", "env.PORT=8080",
+		"--set", "env.DEBUG=true",
+		"--set", "labels.tier=1",
+		"--set", "concurrency=4",
+	))
+	if err != nil {
+		t.Fatal(err)
+	}
+	launcher := applyOps(ops, true)["launcher"]
+	want := map[string]any{
+		"env":         map[string]any{"PORT": "8080", "DEBUG": "true"},
+		"labels":      map[string]any{"tier": "1"},
+		"concurrency": float64(4),
 	}
 	if !reflect.DeepEqual(launcher, want) {
 		t.Errorf("launcher = %v, want %v", launcher, want)
