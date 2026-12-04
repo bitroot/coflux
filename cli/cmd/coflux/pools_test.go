@@ -83,6 +83,28 @@ func TestSetNestsResourcesAndKeepsDotsInNames(t *testing.T) {
 	}
 }
 
+func TestUnsetNamesOneKeyOfAMap(t *testing.T) {
+	ops, err := collectFieldOps(fieldOpsCmd(t,
+		"--unset", "labels.team",
+		"--unset", "resources.limits.memory",
+		"--set", "resources.memory=1Gi",
+	))
+	if err != nil {
+		t.Fatal(err)
+	}
+	launcher := applyOps(ops, true)["launcher"]
+	want := map[string]any{
+		"labels": map[string]any{"team": nil},
+		"resources": map[string]any{
+			"memory": "1Gi",
+			"limits": map[string]any{"memory": nil},
+		},
+	}
+	if !reflect.DeepEqual(launcher, want) {
+		t.Errorf("launcher = %v, want %v", launcher, want)
+	}
+}
+
 func TestSetKeepsVariablesAndLabelsAsText(t *testing.T) {
 	ops, err := collectFieldOps(fieldOpsCmd(t,
 		"--set", "env.PORT=8080",

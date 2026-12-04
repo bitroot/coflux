@@ -433,7 +433,30 @@ export function parsePoolPatch(state: State, value: Json | undefined): Parsed<Ob
   return { ok: patch };
 }
 
-const MERGED = new Set(["env", "envSecrets", "credentialsSecrets"]);
+// The launcher's settings that are maps. A patch changes one a key at a time,
+// rather than replacing it: what it names is set, or with null unset, and the
+// rest is left, so that one variable or one label can be changed without
+// saying the others over. The same goes for a map within one (a resource's
+// limits). One that's left with nothing in it is gone.
+const MERGED = new Set([
+  "env",
+  "envSecrets",
+  "credentialsSecrets",
+  "labels",
+  "annotations",
+  "nodeSelector",
+  "resources",
+]);
+
+function mergeMap(current: Json | undefined, patch: Obj): Obj | undefined {
+  const merged: Obj = { ...(isObj(current) ? current : {}) };
+  for (const [key, value] of Object.entries(patch)) {
+    const next = isObj(value) ? mergeMap(merged[key], value) : value;
+    if (next === null || next === undefined) delete merged[key];
+    else merged[key] = next;
+  }
+  return Object.keys(merged).length === 0 ? undefined : merged;
+}
 
 function applyPatch(existing: Obj, patch: Obj): Obj | "type_change" {
   const pool: Obj = { ...existing };
@@ -453,19 +476,13 @@ function applyPatch(existing: Obj, patch: Obj): Obj | "type_change" {
   if (type !== undefined && current?.["type"] !== undefined && type !== current["type"]) {
     return "type_change";
   }
-  // The maps merge by key, so a patch can set or unset one variable (or one
-  // part of the credentials).
   const launcher: Obj = { ...current };
   for (const [field, value] of Object.entries(launcherPatch as Obj)) {
     if (value === UNSET) {
       delete launcher[field];
     } else if (MERGED.has(field) && isObj(value)) {
-      const merged: Obj = { ...(isObj(launcher[field]) ? (launcher[field] as Obj) : {}) };
-      for (const [k, v] of Object.entries(value)) {
-        if (v === null) delete merged[k];
-        else merged[k] = v;
-      }
-      if (Object.keys(merged).length === 0) delete launcher[field];
+      const merged = mergeMap(launcher[field], value);
+      if (merged === undefined) delete launcher[field];
       else launcher[field] = merged;
     } else {
       launcher[field] = value;

@@ -434,6 +434,15 @@ These fields apply to all launcher types:
 | `env` | Environment variables (e.g., `--set env.KEY=VALUE`) |
 | `envSecrets` | Environment variables set from secrets (e.g., `--set envSecrets.API_KEY=api-key`) |
 
+A setting that's a map (`env`, `envSecrets`, `labels`, `annotations`,
+`nodeSelector`, `resources`) is changed a key at a time, and the rest of it
+is left as it is:
+
+```bash
+coflux pools update mypool --set env.LOG_LEVEL=debug --unset env.OLD_FLAG
+coflux pools update mypool --unset env    # all of them
+```
+
 When a worker is to be stopped - it has sat idle for `idleTimeout`, or
 its pool has been disabled or deleted - the engine asks it to exit over
 its own connection, and the worker drains and leaves as it does on

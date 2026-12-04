@@ -755,7 +755,37 @@ test("a patch can set any of its launcher type's settings, and is checked as the
   const taken = { cpu: "500m", memory: "64Mi", gpu: 1, limits: { cpu: 2, memory: "256Mi" } };
   assert.equal(resources(taken).status, 204);
   assert.deepEqual(read("p").launcher.resources, taken);
-  assert.equal(resources(null).status, 204);
+  // Each of the launcher's maps is changed a key at a time, as its environment
+  // is, and so is a map within one.
+  assert.equal(
+    update("p", {
+      launcher: {
+        resources: { memory: "128Mi", gpu: null, limits: { cpu: null } },
+        labels: { tier: "1" },
+        annotations: { note: null, "prometheus.io/scrape": "true" },
+        nodeSelector: { disk: "ssd" },
+      },
+    }).status,
+    204,
+  );
+  assert.deepEqual(read("p").launcher, {
+    ...k8s,
+    ...settings,
+    resources: { cpu: "500m", memory: "128Mi", limits: { memory: "256Mi" } },
+    labels: { team: "a", tier: "1" },
+    annotations: { "prometheus.io/scrape": "true" },
+    nodeSelector: { disk: "ssd" },
+  });
+  // One that's emptied is gone, as are the limits once there are none.
+  assert.equal(
+    update("p", { launcher: { resources: { limits: { memory: null } }, nodeSelector: { disk: null } } }).status,
+    204,
+  );
+  assert.deepEqual(read("p").launcher.resources, { cpu: "500m", memory: "128Mi" });
+  assert.ok(!("nodeSelector" in read("p").launcher));
+  assert.equal(update("p", { launcher: { resources: null, labels: { tier: null }, annotations: null } }).status, 204);
+  const { annotations: _, ...kept } = settings;
+  assert.deepEqual(read("p").launcher, { ...k8s, ...kept });
   assert.equal(update("p", { launcher: { labels: null } }).status, 204);
   assert.ok(!("labels" in read("p").launcher));
 });
