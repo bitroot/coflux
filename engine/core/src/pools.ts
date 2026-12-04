@@ -7,7 +7,7 @@
 // saved, rather than found out when it's used.
 
 import { principalJson } from "./auth.ts";
-import { refreshPool, workersValue } from "./fleet.ts";
+import { forgetFailures, refreshPool, workersValue } from "./fleet.ts";
 import { sha256 } from "./hash.ts";
 import { secretExists, validSecretName } from "./secrets.ts";
 import type { State } from "./state.ts";
@@ -594,10 +594,12 @@ function touchPool(state: State, workspaceId: number, name: string): void {
   state.topics.touch(`workspaces/${workspace}/pools/${name}`);
 }
 
-// A pool that's kept keeps whether it's disabled.
+// A pool that's kept keeps whether it's disabled, but not what it had failed
+// at: it's been changed since.
 function save(state: State, workspaceId: number, name: string, pool: Obj): void {
   const disabled = poolRow(state, workspaceId, name)?.disabled === 1;
   savePool(state, workspaceId, name, canonical(pool), disabled);
+  forgetFailures(state, workspaceId, name);
 }
 
 type Workspace = { id: number; name: string };
@@ -660,7 +662,10 @@ export function setPoolEnabled(
 ): boolean {
   const row = poolRow(state, workspaceId, name);
   if (!row) return false;
-  if ((row.disabled === 0) !== enabled) savePool(state, workspaceId, name, row.definition, !enabled);
+  if ((row.disabled === 0) !== enabled) {
+    savePool(state, workspaceId, name, row.definition, !enabled);
+    if (enabled) forgetFailures(state, workspaceId, name);
+  }
   return true;
 }
 

@@ -1264,6 +1264,37 @@ test("a worker that fails before it's ever ready counts against its pool, and on
   assert.equal(calls(harness, "launch").length, 1, "launched for at once");
 });
 
+test("a pool that's changed or enabled is tried again at once, whatever it had failed at", () => {
+  const { harness, workspace } = fleet({ launchPolicy: "demand" });
+  const request = (name: string, body: Record<string, unknown>) =>
+    harness.post(name, { workspaceId: workspace, poolName: "p", ...body });
+  // Fails three times, so that it's backing off for 20 seconds.
+  const fail = ([launch] = calls(harness, "launch")) =>
+    harness.engine.launched(launch.worker, { ok: false, error: "launch_image_not_found" });
+  harness.submit(workspace);
+  fail();
+  harness.advance(5_000);
+  fail();
+  harness.advance(10_000);
+  fail();
+  harness.advance(19_999);
+  assert.equal(calls(harness, "launch").length, 0, "backing off");
+
+  // A change that leaves it as it was is no reason to think it's been put right.
+  request("update_pool", { pool: { modules: ["test"] } });
+  assert.equal(calls(harness, "launch").length, 0);
+  request("update_pool", { pool: { launcher: { directory: "/srv" } } });
+  const retried = calls(harness, "launch");
+  assert.equal(retried.length, 1, "launched for at once");
+
+  fail(retried);
+  harness.advance(4_999);
+  assert.equal(calls(harness, "launch").length, 0, "and backing off afresh, from the start");
+  request("disable_pool", {});
+  request("enable_pool", {});
+  assert.equal(calls(harness, "launch").length, 1);
+});
+
 // Checking
 
 test("a pool is checked by its launcher with what a launch would be, less a session, afresh each time, and launches nothing", () => {
