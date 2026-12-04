@@ -139,7 +139,8 @@ export interface Worker {
   state: WorkerState;
   // SQL. Null until the launch has landed.
   data: unknown;
-  // SQL: the pool's launcher config when it was launched.
+  // The pool's launcher config when it was launched, which is that of the
+  // version of the pool it was launched from (SQL).
   launcher: { [key: string]: Json } | null;
   expiresAt: number | null;
   // SQL: when it was asked to stop over its connection, and whether its
@@ -173,6 +174,8 @@ export interface Launches {
 export interface Pool {
   workspaceId: number;
   name: string;
+  // Which of its versions this is: the latest.
+  version: number;
   definition: { [key: string]: Json };
   disabled: boolean;
   launches: Launches;

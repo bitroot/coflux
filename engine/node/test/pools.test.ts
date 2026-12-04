@@ -435,6 +435,41 @@ test("a deleted pool's worker is stopped at once, though it never connected, thr
   assert.equal(worker.error, null, "stopped as it was asked to be");
 });
 
+test("a worker is from the version of its pool that launched it, whose launcher it's polled through once the pool has changed", () => {
+  const { harness, workspace } = fleet();
+  harness.submit(workspace);
+  const [first] = calls(harness, "launch");
+  harness.engine.launched(first.worker, { ok: true, data: { pid: 1 } });
+  connectLaunched(harness, "w0", workspace, first);
+  calls(harness, "poll");
+  harness.post("update_pool", {
+    workspaceId: workspace,
+    poolName: "p",
+    pool: { launcher: { directory: "/elsewhere" } },
+  });
+  harness.restart();
+
+  // The next is launched as the pool is now.
+  harness.now += 10_000;
+  harness.submit(workspace);
+  const [second] = calls(harness, "launch");
+  assert.equal(second.launcher.directory, "/elsewhere");
+  assert.deepEqual(
+    harness.sql
+      .all<{ external_id: string; pool_version: number }>(
+        "SELECT external_id, pool_version FROM workers ORDER BY id",
+      )
+      .map((w) => [w.external_id, w.pool_version]),
+    [
+      [first.worker, 1],
+      [second.worker, 2],
+    ],
+  );
+  harness.advance(30_000);
+  const poll = calls(harness, "poll").find((p) => p.worker === first.worker);
+  assert.equal(poll.launcher.directory, "/tmp");
+});
+
 test("a launched worker that never connects is given up on as such, with what its launcher said it was waiting on, and counts against its pool", () => {
   const { harness, workspace } = fleet();
   harness.submit(workspace);

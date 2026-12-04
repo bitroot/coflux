@@ -299,12 +299,15 @@ test("main's shape: a pool, its workers and a secret", () => {
   assert.equal(launcher.type, "lambda");
   assert.equal(launcher.serverSecure, false);
 
-  const workers = query<{ deactivated_at: number | null; error: string | null }>(
+  const workers = query<{ deactivated_at: number | null; error: string | null; pool_version: number | null }>(
     engine,
-    "SELECT deactivated_at, error FROM workers ORDER BY id",
+    "SELECT deactivated_at, error, pool_version FROM workers ORDER BY id",
   );
   assert.ok(workers.every((w) => w.deactivated_at !== null));
   assert.deepEqual(workers.map((w) => w.error).sort(), ["launch_throttled", "launch_throttled", null].sort());
+  // Each is from the pool as it was when it was launched, which is the only
+  // way it's been.
+  assert.deepEqual(workers.map((w) => w.pool_version), [1, 1, 1]);
 
   // Encrypted the same way, and bound to the same project, scope, name and
   // version, so it decrypts as it is.

@@ -628,14 +628,23 @@ function insertWorker(
         session.created_at,
       )!.id;
   }
+  // From the version of its pool there was when it was launched, as the
+  // versions kept aren't one for each of the pool's rows there (see
+  // `migratePools`).
   const { id } = sql.get<{ id: number }>(
-    `INSERT INTO workers (external_id, workspace_id, pool, session_id, started_at,
+    `INSERT INTO workers (external_id, workspace_id, pool, session_id, pool_version, started_at,
        start_error, stopping_at, stop_error, deactivated_at, error, logs, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
+     VALUES (?, ?, ?, ?,
+       (SELECT MAX(version) FROM pool_versions WHERE workspace_id = ? AND name = ?
+          AND definition IS NOT NULL AND created_at <= ?),
+       ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
     w.external_id,
     workspaceId,
     w.pool,
     sessionId,
+    workspaceId,
+    w.pool,
+    w.created_at,
     w.started_at,
     errorText(w.start_error),
     w.stopping_at,

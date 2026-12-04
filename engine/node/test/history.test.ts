@@ -209,6 +209,69 @@ test("a database from before configuration was kept as history is brought over",
   assert.deepEqual(sql.all("PRAGMA foreign_key_check"), []);
 });
 
+test("a worker from before it kept its pool's version is from the version there was when it was launched", () => {
+  const sql = new NodeSql(":memory:");
+  // As it was while each worker had a copy of its pool's launcher.
+  const at = migrations.findIndex((migration) => migration.includes("ADD COLUMN pool_version"));
+  migrate(sql, migrations.slice(0, at));
+  sql.run(
+    "INSERT INTO workspaces (id, external_id, name, base_id, created_at) VALUES (1, 'W1', '#W1', NULL, 10)",
+  );
+  sql.run("INSERT INTO pools (workspace_id, name, created_at) VALUES (1, 'p', 100)");
+  const launcher = (directory: string) => ({ type: "process", directory });
+  const version = (number: number, directory: string | null, createdAt: number) =>
+    sql.run(
+      `INSERT INTO pool_versions (workspace_id, name, version, definition, disabled, created_at)
+       VALUES (1, 'p', ?, ?, 0, ?)`,
+      number,
+      directory && JSON.stringify({ modules: ["test"], launcher: launcher(directory) }),
+      createdAt,
+    );
+  version(1, "/a", 100);
+  version(2, "/b", 200);
+  // Deleted, and then made again.
+  version(3, null, 300);
+  version(4, "/c", 400);
+  const worker = (id: number, pool: string, directory: string, createdAt: number, live = false) =>
+    sql.run(
+      `INSERT INTO workers (id, external_id, workspace_id, pool, launcher, data, deactivated_at, created_at)
+       VALUES (?, ?, 1, ?, ?, '{"pid":1}', ?, ?)`,
+      id,
+      `w${id}`,
+      pool,
+      JSON.stringify(launcher(directory)),
+      live ? null : createdAt + 1,
+      createdAt,
+    );
+  worker(1, "p", "/a", 150);
+  // Launched as the pool was changed, and still going.
+  worker(2, "p", "/b", 200, true);
+  worker(3, "p", "/b", 299);
+  worker(4, "p", "/c", 450);
+  // Before any version there is, and of a pool there's nothing of.
+  worker(5, "p", "/a", 50);
+  worker(6, "gone", "/a", 150);
+  migrate(sql, migrations);
+
+  assert.deepEqual(rows(sql, "SELECT id, pool_version FROM workers ORDER BY id"), [
+    { id: 1, pool_version: 1 },
+    { id: 2, pool_version: 2 },
+    { id: 3, pool_version: 2 },
+    { id: 4, pool_version: 4 },
+    { id: 5, pool_version: null },
+    { id: 6, pool_version: null },
+  ]);
+  assert.ok(!sql.all("PRAGMA table_info(workers)").some((c: any) => c.name === "launcher"));
+
+  // The one still going is stopped through its version's launcher, the pool
+  // having moved on.
+  const harness = new Harness(false, { launcherTypes: ["process"] }, sql);
+  harness.advance(0);
+  const asked = harness.launcherCalls.filter((call: any) => call.worker === "w2") as any[];
+  assert.ok(asked.length > 0);
+  assert.ok(asked.every((call) => call.launcher.directory === "/b"));
+});
+
 // Sealed as the engine seals one, for a database it didn't write.
 const KEY = Buffer.from(hkdfSync("sha256", "engine-secret", "coflux-secrets", "aes-256-gcm", 32));
 const aad = (scope: string, name: string, version: number) =>

@@ -468,7 +468,7 @@ function canonical(value: Json): string {
 // launches are going is kept with the pool itself. Cross, so that it seeks each
 // pool's latest version, not scans them all.
 export const POOLS = `
-  SELECT p.workspace_id, p.name, v.definition, v.disabled, p.launches FROM pools p
+  SELECT p.workspace_id, p.name, v.version, v.definition, v.disabled, p.launches FROM pools p
   CROSS JOIN pool_versions v ON v.workspace_id = p.workspace_id AND v.name = p.name
     AND v.version = (SELECT MAX(version) FROM pool_versions
       WHERE workspace_id = p.workspace_id AND name = p.name)

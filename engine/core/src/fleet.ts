@@ -107,6 +107,7 @@ const isObj = (value: unknown): value is Obj =>
 interface PoolRow {
   workspace_id: number;
   name: string;
+  version: number;
   definition: string;
   disabled: number;
   launches: string | null;
@@ -118,6 +119,7 @@ function cache(state: State, row: PoolRow): void {
   pools.set(row.name, {
     workspaceId: row.workspace_id,
     name: row.name,
+    version: row.version,
     definition: readDefinition(row.definition),
     disabled: row.disabled === 1,
     launches: row.launches ? (JSON.parse(row.launches) as Launches) : {},
@@ -141,8 +143,10 @@ export function refreshPool(state: State, workspaceId: number, name: string): vo
 const poolOf = (state: State, worker: Worker) =>
   state.pools.get(worker.workspaceId)?.get(worker.pool);
 
-const launcherOf = (pool: Pool): Obj | null =>
-  isObj(pool.definition["launcher"]) ? pool.definition["launcher"] : null;
+const launcherIn = (definition: Obj): Obj | null =>
+  isObj(definition["launcher"]) ? definition["launcher"] : null;
+
+const launcherOf = (pool: Pool): Obj | null => launcherIn(pool.definition);
 
 // One of a pool's lifecycle settings, as the pool has it, or as its launcher
 // type defaults it.
@@ -403,7 +407,8 @@ interface WorkerRow {
   session_id: number | null;
   state: number;
   data: string | null;
-  launcher: string | null;
+  // The pool as it was when the worker was launched.
+  definition: string | null;
   expires_at: number | null;
   signalled_at: number | null;
   stop_requested_at: number | null;
@@ -426,7 +431,9 @@ export function loadFleet(state: State): void {
   }
   for (const row of state.sql.all<WorkerRow>(
     `SELECT id, external_id, workspace_id, pool, session_id, ${WORKER_STATE} AS state, data,
-       launcher, expires_at, signalled_at, stop_requested_at, detail, created_at
+       (SELECT definition FROM pool_versions WHERE workspace_id = w.workspace_id
+          AND name = w.pool AND version = w.pool_version) AS definition,
+       expires_at, signalled_at, stop_requested_at, detail, created_at
      FROM workers w WHERE deactivated_at IS NULL`,
   )) {
     const session = row.session_id === null ? undefined : state.sessions.get(row.session_id);
@@ -440,7 +447,7 @@ export function loadFleet(state: State): void {
       sessionId: session ? session.id : null,
       state: STATES[row.state] ?? "active",
       data: row.data === null ? null : JSON.parse(row.data),
-      launcher: row.launcher === null ? null : (JSON.parse(row.launcher) as Obj),
+      launcher: row.definition === null ? null : launcherIn(readDefinition(row.definition)),
       expiresAt: row.expires_at,
       signalledAt: row.signalled_at,
       stopRequested: row.stop_requested_at !== null,
@@ -600,13 +607,13 @@ function launch(state: State, pool: Pool): void {
   const externalId = uuid(state);
   const launcher = launcherOf(pool);
   const { id } = state.sql.get<{ id: number }>(
-    `INSERT INTO workers (external_id, workspace_id, pool, session_id, launcher, created_at)
+    `INSERT INTO workers (external_id, workspace_id, pool, session_id, pool_version, created_at)
      VALUES (?, ?, ?, ?, ?, ?) RETURNING id`,
     externalId,
     pool.workspaceId,
     pool.name,
     session.id,
-    launcher && JSON.stringify(launcher),
+    pool.version,
     now,
   )!;
   const worker: Worker = {
@@ -953,8 +960,9 @@ function poll(state: State, worker: Worker, now: number): void {
   });
 }
 
-// What it was launched with. One launched before that was kept has only the
-// pool's, while it lasts.
+// What it was launched with: the launcher of the version of its pool that it
+// was launched from. One that isn't known to be from any has only the pool's,
+// while it lasts.
 const workerLauncher = (state: State, worker: Worker) => {
   if (worker.launcher) return worker.launcher;
   const pool = poolOf(state, worker);

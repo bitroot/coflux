@@ -654,4 +654,18 @@ export const migrations: readonly string[] = [
   WHERE targets IS NOT NULL;
   ALTER TABLE sessions DROP COLUMN targets;
   `,
+  `
+  -- The version of its pool that a worker was launched from, in place of a
+  -- copy of the launcher that version has: a worker is polled and stopped
+  -- through its version's, whatever has become of the pool since, and a pool's
+  -- versions are kept. Null for one that isn't known to be from any. A worker
+  -- from before this was kept is from the version there was when it was made.
+  ALTER TABLE workers ADD COLUMN pool_version INTEGER;
+  UPDATE workers SET pool_version = (
+    SELECT MAX(v.version) FROM pool_versions v
+    WHERE v.workspace_id = workers.workspace_id AND v.name = workers.pool
+      AND v.definition IS NOT NULL AND v.created_at <= workers.created_at
+  );
+  ALTER TABLE workers DROP COLUMN launcher;
+  `,
 ];
