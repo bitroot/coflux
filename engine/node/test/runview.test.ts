@@ -326,6 +326,10 @@ test("the run topics, kept up to date, match what they'd be built as afresh", ()
   assert.equal(group.members[`${run}:2`].attempt, 2);
 });
 
+// The session of the one worker in the run below, which is where everything
+// that's been given to a worker ran: one someone started, so no pool's.
+const SESSION = { createdBy: null, id: "f38Y2qrn6XRF", poolName: null, workerId: null };
+
 // A run with a bit of everything, so that every field a step or an execution
 // can have is filled in somewhere: arguments, an asset, a checkpoint, a stream
 // and its consumer, a metric, an answered input, a catalog version published
@@ -509,6 +513,7 @@ test("a run topic shows every field of the steps in its latest tree, and the det
             },
             result: null,
             resultAt: null,
+            session: SESSION,
           },
         },
         group: null,
@@ -585,6 +590,7 @@ test("a run topic shows every field of the steps in its latest tree, and the det
             published: {},
             result: null,
             resultAt: null,
+            session: null,
           },
         },
         group: { limit: 1, key: "RlNj:1:1/0" },
@@ -641,6 +647,7 @@ test("a run topic shows every field of the steps in its latest tree, and the det
               value: { type: "raw", data: 42, references: [] },
             },
             resultAt: 1000003,
+            session: SESSION,
           },
         },
         group: null,
@@ -717,6 +724,7 @@ test("a run topic shows every field of the steps in its latest tree, and the det
             published: {},
             result: null,
             resultAt: null,
+            session: SESSION,
           },
         },
         group: null,
@@ -950,6 +958,7 @@ test("an execution opened from outside the latest tree shows its step with that 
               retryable: null,
             },
             resultAt: 1000002,
+            session: SESSION,
           },
         },
         group: { limit: 1, key: "RlNj:1:1/0" },

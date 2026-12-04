@@ -628,4 +628,9 @@ export const migrations: readonly string[] = [
   -- worker's gone, for why one that never connected didn't.
   ALTER TABLE workers ADD COLUMN detail TEXT;
   `,
+  `
+  -- The worker a session was for, which is how an execution's pool is found
+  -- from the session it ran in, long after either is live.
+  CREATE INDEX workers_session ON workers (session_id);
+  `,
 ];

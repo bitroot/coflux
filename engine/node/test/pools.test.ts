@@ -99,6 +99,34 @@ test("a pool launches for waiting work, which its worker takes once the launch h
   assert.equal(worker.executions, 1);
 });
 
+test("an execution says where it ran: its session, and the pool's worker that was for, once both have gone too", () => {
+  const { harness, workspace } = fleet();
+  const { executionId } = harness.submit(workspace);
+  const [run, step] = executionId.split(":");
+  const where = () =>
+    harness.get(`workspaces/${workspace}/runs/${run}`).steps[`${run}:${step}`].executions["1"].session;
+  assert.equal(where(), null, "nowhere, until it's given to a worker");
+  const [launch] = calls(harness, "launch");
+  harness.engine.launched(launch.worker, { ok: true, data: { pid: 1 } });
+  connectLaunched(harness, "w", workspace, launch);
+  const ran = {
+    id: launch.env.COFLUX_SESSION.split(".")[0],
+    // The engine opened it, for the pool.
+    createdBy: null,
+    poolName: "p",
+    workerId: launch.worker,
+  };
+  assert.deepEqual(where(), ran);
+
+  harness.finish("w", executionId);
+  harness.engine.polled(launch.worker, { status: "exited", error: null, logs: null });
+  const [worker] = poolWorkers(harness, workspace);
+  assert.ok(worker.deactivatedAt);
+  assert.equal(Object.keys(harness.get(`workspaces/${workspace}/sessions`)).length, 0);
+  harness.restart();
+  assert.deepEqual(where(), ran);
+});
+
 test("a pool's engine host is what its workers connect to, and is accepted by its old name", () => {
   const { harness, workspace } = fleet({
     launcher: { type: "process", directory: "/tmp", serverHost: "old:7777", serverSecure: true },

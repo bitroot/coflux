@@ -18,7 +18,7 @@ import type {
   PollResult,
   StopResult,
 } from "./host.ts";
-import { type Principal, principalJson } from "./auth.ts";
+import { type Principal, parsePrincipal, principalJson } from "./auth.ts";
 import { abandon } from "./lifecycle.ts";
 import { POOLS, readDefinition } from "./pools.ts";
 import { resolveSecret } from "./secrets.ts";
@@ -1247,6 +1247,37 @@ export function changeWorker(
 export function sessionWorker(state: State, session: Session): { pool: string; state: string } | null {
   const worker = workerOf(state, session);
   return worker ? { pool: worker.pool, state: worker.state } : null;
+}
+
+// Where executions ran, by the session each was given to: the session, who
+// asked for it, and for a pool's worker, the worker and its pool. From the
+// database, in one query, as it's asked of sessions long gone as well as live
+// ones, and of as many as a run's steps were spread over. A session there's no
+// row for any more is left out.
+export function sessionOrigins(state: State, sessionIds: number[]): Map<number, Obj> {
+  const origins = new Map<number, Obj>();
+  if (sessionIds.length === 0) return origins;
+  const rows = state.sql.all<{
+    id: number;
+    external_id: string;
+    created_by: string | null;
+    worker: string | null;
+    pool: string | null;
+  }>(
+    `SELECT s.id, s.external_id, s.created_by, w.external_id AS worker, w.pool
+     FROM sessions s LEFT JOIN workers w ON w.session_id = s.id
+     WHERE s.id IN (SELECT value FROM json_each(?))`,
+    JSON.stringify([...new Set(sessionIds)]),
+  );
+  for (const row of rows) {
+    origins.set(row.id, {
+      id: row.external_id,
+      createdBy: parsePrincipal(row.created_by),
+      poolName: row.pool,
+      workerId: row.worker,
+    });
+  }
+  return origins;
 }
 
 interface TopicRow {
