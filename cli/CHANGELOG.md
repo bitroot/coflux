@@ -13,6 +13,8 @@ Enhancements:
 - Adds `pools check`, which asks a pool's launcher whether it could launch a worker, without launching one, and exits with an error if it couldn't.
 - Adds `pools drain` and `pools undrain`, for one of a pool's workers.
 - Shows whether each pool is disabled in `pools list` and `pools get`.
+- Adds `pools restart`, which replaces a pool's workers, for a change made where the pool doesn't say (a new image under the same tag, a task definition's new revision, a function's new code).
+- Shows the version of its pool each worker was launched from in `pools launches`, the pool's own in `pools get`, and a worker that's draining as such.
 
 Changes:
 

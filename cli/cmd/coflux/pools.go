@@ -37,6 +37,7 @@ func init() {
 	poolsCmd.AddCommand(poolsLaunchesCmd)
 	poolsCmd.AddCommand(poolsDisableCmd)
 	poolsCmd.AddCommand(poolsEnableCmd)
+	poolsCmd.AddCommand(poolsRestartCmd)
 	poolsCmd.AddCommand(poolsCheckCmd)
 	poolsCmd.AddCommand(poolsDrainCmd)
 	poolsCmd.AddCommand(poolsUndrainCmd)
@@ -144,6 +145,9 @@ func runPoolsGet(cmd *cobra.Command, args []string) error {
 
 	if state := getString(pool, "state"); state != "" {
 		fmt.Printf("State: %s\n", state)
+	}
+	if version := getFloat64(pool, "version"); version > 0 {
+		fmt.Printf("Version: %d\n", int(version))
 	}
 
 	// Modules (none means the pool hosts everything its workers find)
@@ -441,10 +445,11 @@ func runPoolsLaunchFollow(cmd *cobra.Command, poolName string) error {
 }
 
 type workerRow struct {
-	id     string
-	status string
-	error  string
-	ts     int64
+	id      string
+	status  string
+	error   string
+	ts      int64
+	version int
 }
 
 func buildWorkerRows(workers map[string]any) []workerRow {
@@ -460,7 +465,7 @@ func buildWorkerRows(workers map[string]any) []workerRow {
 		if errMsg == "" && getFloat64(w, "deactivatedAt") == 0 {
 			errMsg = firstLine(getString(w, "detail"), 100)
 		}
-		rows = append(rows, workerRow{id: id, status: status, error: errMsg, ts: ts})
+		rows = append(rows, workerRow{id: id, status: status, error: errMsg, ts: ts, version: int(getFloat64(w, "poolVersion"))})
 	}
 	// Sort by timestamp descending (most recent first)
 	sort.Slice(rows, func(i, j int) bool {
@@ -485,7 +490,13 @@ func renderWorkerLines(data map[string]any) []string {
 	for _, r := range rows {
 		ts := colorDim + formatMillis(r.ts) + colorReset
 		statusStr := formatWorkerStatus(r.status)
-		line := fmt.Sprintf("%s  %s  %s", ts, r.id, statusStr)
+		// The version of the pool it was launched from, which tells those from
+		// before a change from those since.
+		id := r.id
+		if r.version > 0 {
+			id += fmt.Sprintf("  v%d", r.version)
+		}
+		line := fmt.Sprintf("%s  %s  %s", ts, id, statusStr)
 		if r.error != "" {
 			line += "  " + r.error
 		}
@@ -518,6 +529,10 @@ func workerStatus(w map[string]any) (status, errMsg string, ts int64) {
 	}
 	if startedAt > 0 {
 		ts = int64(startedAt)
+		// Taken out of service: given nothing more, and stopped once it's done.
+		if state, _ := w["state"].(string); state == "draining" {
+			return "draining", "", ts
+		}
 		if connected {
 			return "running", "", ts
 		}
@@ -540,6 +555,8 @@ func formatWorkerStatus(status string) string {
 		return colorBlue + "◆ Started" + colorReset
 	case "starting":
 		return colorDim + "◇ Starting" + colorReset
+	case "draining":
+		return colorYellow + "◆ Draining" + colorReset
 	case "stopping":
 		return colorYellow + "◆ Stopping" + colorReset
 	case "stopped":
@@ -611,6 +628,9 @@ func runPoolsLaunchDetail(cmd *cobra.Command, poolName, workerID string) error {
 	}
 	if connected, ok := w["connected"].(bool); ok {
 		fmt.Printf("Connected:      %v\n", connected)
+	}
+	if version := getFloat64(w, "poolVersion"); version > 0 {
+		fmt.Printf("Pool version:   %d\n", int(version))
 	}
 	if session := getString(w, "sessionId"); session != "" {
 		fmt.Printf("Session:        %s\n", session)
@@ -1191,6 +1211,47 @@ func runPoolsDisable(cmd *cobra.Command, args []string) error {
 	}
 
 	fmt.Printf("Disabled pool '%s'.\n", name)
+	return nil
+}
+
+// pools restart
+var poolsRestartCmd = &cobra.Command{
+	Use:   "restart <name>",
+	Short: "Replace a pool's workers",
+	Long: `Replace a pool's workers. Each is given no more work and stopped once it has
+finished what it's running, and others are launched as there's work for them.
+
+Changing what a pool's workers are started with (its launcher, modules, provides
+or accepts) does this by itself. Use it when that has changed somewhere the pool
+doesn't say: a new image behind the same tag, a new revision of an ECS task
+definition, or new code for a Lambda function.`,
+	Args: cobra.ExactArgs(1),
+	RunE: runPoolsRestart,
+}
+
+func runPoolsRestart(cmd *cobra.Command, args []string) error {
+	name := args[0]
+
+	workspace, err := requireWorkspace()
+	if err != nil {
+		return err
+	}
+
+	client, err := newClient()
+	if err != nil {
+		return err
+	}
+
+	workspaceID, err := resolveWorkspaceID(cmd.Context(), client, workspace)
+	if err != nil {
+		return err
+	}
+
+	if err := client.RestartPool(cmd.Context(), workspaceID, name); err != nil {
+		return err
+	}
+
+	fmt.Printf("Restarted pool '%s'.\n", name)
 	return nil
 }
 

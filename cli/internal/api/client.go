@@ -363,6 +363,17 @@ func (c *Client) DisablePool(ctx context.Context, workspaceID, poolName string) 
 	return err
 }
 
+// RestartPool replaces a pool's workers: each is drained, and others are
+// launched as there's work for them.
+func (c *Client) RestartPool(ctx context.Context, workspaceID, poolName string) error {
+	body := map[string]any{
+		"workspaceId": workspaceID,
+		"poolName":    poolName,
+	}
+	_, err := c.post(ctx, "/api/restart_pool", body, nil)
+	return err
+}
+
 // DrainWorker drains one of a pool's workers: it's given no more work, and
 // is asked to stop once it's finished what it's running.
 func (c *Client) DrainWorker(ctx context.Context, workspaceID, poolName, workerID string) error {

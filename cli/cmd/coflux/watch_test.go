@@ -36,7 +36,7 @@ func TestWatchingSessionsAndLaunches(t *testing.T) {
 		t.Errorf("run = %+v", run)
 	}
 	run = runCLIWith(t, engine, watching, "pools", "launches", "gpu", "--watch")
-	if run.err != nil || !strings.Contains(plainText(run.stdout), "Wrun  ◆ Running") {
+	if run.err != nil || !strings.Contains(plainText(run.stdout), "Wrun  v3  ◆ Running") {
 		t.Errorf("run = %+v", run)
 	}
 }

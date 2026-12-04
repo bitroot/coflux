@@ -299,6 +299,7 @@ func TestPoolsDeleteDisableAndEnable(t *testing.T) {
 		{"delete", "/api/update_pool", map[string]any{"workspaceId": capturedWorkspace, "poolName": "gpu", "pool": nil}, "Deleted pool 'gpu'.\n"},
 		{"disable", "/api/disable_pool", map[string]any{"workspaceId": capturedWorkspace, "poolName": "gpu"}, "Disabled pool 'gpu'.\n"},
 		{"enable", "/api/enable_pool", map[string]any{"workspaceId": capturedWorkspace, "poolName": "gpu"}, "Enabled pool 'gpu'.\n"},
+		{"restart", "/api/restart_pool", map[string]any{"workspaceId": capturedWorkspace, "poolName": "gpu"}, "Restarted pool 'gpu'.\n"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.command, func(t *testing.T) {
@@ -433,7 +434,8 @@ func launchesEngine(t *testing.T) *enginetest.Engine {
 	engine.Topic("workspaces/"+capturedWorkspace+"/pools/gpu", map[string]any{
 		"pool": fixture(t, "pool")["pool"],
 		"workers": map[string]any{
-			"Wrun": map[string]any{"startingAt": 1795984700000.0, "startedAt": 1795984701000.0, "connected": true, "state": "active"},
+			"Wrun": map[string]any{"startingAt": 1795984700000.0, "startedAt": 1795984701000.0, "connected": true, "state": "active", "poolVersion": 3.0},
+			"Wout": map[string]any{"startingAt": 1795984650000.0, "startedAt": 1795984651000.0, "connected": true, "state": "draining", "poolVersion": 2.0, "sessionId": "Sout", "executions": 4.0},
 			"Wbad": map[string]any{"startingAt": 1795984600000.0, "startError": "no image", "deactivatedAt": 1795984602000.0, "logs": "pulling...\nfailed"},
 			"Wold": map[string]any{"startingAt": 1795984500000.0, "startedAt": 1795984501000.0, "stoppingAt": 1795984550000.0, "stoppedAt": 1795984560000.0, "deactivatedAt": 1795984560000.0, "connected": false},
 		},
@@ -445,7 +447,8 @@ func TestPoolsLaunchesListsWorkersNewestFirst(t *testing.T) {
 	engine := launchesEngine(t)
 	got := lines(plainText(mustRunCLI(t, engine, "pools", "launches", "gpu")))
 	want := []string{
-		"2026-11-29 20:38:21 UTC  Wrun  ◆ Running",
+		"2026-11-29 20:38:21 UTC  Wrun  v3  ◆ Running",
+		"2026-11-29 20:37:31 UTC  Wout  v2  ◆ Draining",
 		"2026-11-29 20:36:42 UTC  Wbad  ✗ Failed  no image",
 		"2026-11-29 20:36:00 UTC  Wold  ◇ Stopped",
 	}
@@ -457,7 +460,7 @@ func TestPoolsLaunchesListsWorkersNewestFirst(t *testing.T) {
 	if err := json.Unmarshal([]byte(mustRunCLI(t, engine, "pools", "launches", "gpu", "-o", "json")), &workers); err != nil {
 		t.Fatal(err)
 	}
-	if len(workers) != 3 {
+	if len(workers) != 4 {
 		t.Errorf("workers = %v", workers)
 	}
 
@@ -486,6 +489,18 @@ func TestPoolsLaunchesShowsOneWorker(t *testing.T) {
 		"Stopped at:     2026-11-29 20:36:00 UTC\n" +
 		"Deactivated at: 2026-11-29 20:36:00 UTC\n" +
 		"Connected:      false\n"
+	if got != want {
+		t.Errorf("output:\n%s\nwant:\n%s", got, want)
+	}
+
+	got = plainText(mustRunCLI(t, engine, "pools", "launches", "gpu", "Wout"))
+	want = "Status:         ◆ Draining\n" +
+		"Starting at:    2026-11-29 20:37:30 UTC\n" +
+		"Started at:     2026-11-29 20:37:31 UTC\n" +
+		"Connected:      true\n" +
+		"Pool version:   2\n" +
+		"Session:        Sout\n" +
+		"Executions:     4\n"
 	if got != want {
 		t.Errorf("output:\n%s\nwant:\n%s", got, want)
 	}
