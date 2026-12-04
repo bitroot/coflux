@@ -31,6 +31,20 @@ func TestQueueSaysWhyEachExecutionIsWaiting(t *testing.T) {
 	queue["Rq:2:1"] = queueTopicEntry("test", "item", nil, later)
 	queue["Rq:10:1"] = queueTopicEntry("test", "item", nil, nil, map[string]any{"type": "execution", "executionId": "Rq:2:1"})
 	queue["Rq:11:1"] = queueTopicEntry("other", "thing", nil, nil)
+	// An engine that says why no worker has taken what's ready.
+	workers := func(reason string, more map[string]any) map[string]any {
+		gate := map[string]any{"type": "workers", "reason": reason, "pools": []any{"gpu"}}
+		for key, value := range more {
+			gate[key] = value
+		}
+		return gate
+	}
+	soon := float64(time.Now().Add(90 * time.Second).UnixMilli())
+	queue["Rq:12:1"] = queueTopicEntry("other", "thing", nil, nil, workers("none", map[string]any{"pools": []any{}}))
+	queue["Rq:13:1"] = queueTopicEntry("test", "item", nil, nil, workers("failing", map[string]any{"error": "exit_code:1", "retryAt": soon}))
+	queue["Rq:14:1"] = queueTopicEntry("test", "item", nil, nil, workers("starting", nil))
+	queue["Rq:15:1"] = queueTopicEntry("test", "item", nil, nil, workers("disabled", map[string]any{"pools": []any{"gpu", "cpu"}}))
+	queue["Rq:16:1"] = queueTopicEntry("test", "item", nil, nil, workers("full", nil))
 	engine.Topic("workspaces/"+capturedWorkspace+"/queue", queue)
 	// The captured worker hosts test's targets, has run five executions,
 	// and is running none.
@@ -38,13 +52,18 @@ func TestQueueSaysWhyEachExecutionIsWaiting(t *testing.T) {
 
 	got := lines(plainText(mustRunCLI(t, engine, "queue", "--no-watch")))
 	want := []string{
-		"Execution   Target         Requires  Dependencies  Status",
-		"● R45Q:1:1  main (test)                            assigned",
-		"● Rq:1:1    main (test)                            unknown",
-		"● Rq:2:1    item (test)                            scheduled",
-		"● Rq:10:1   item (test)              Rq:2:1        waiting",
-		"● Rq:11:1   thing (other)                          no session",
-		"● Rybc:2:2  item (test)                            assigned",
+		"Execution   Target         Requires  Waiting on                                        Status",
+		"● R45Q:1:1  main (test)                                                                assigned",
+		"● Rq:1:1    main (test)                                                                unknown",
+		"● Rq:2:1    item (test)                                                                scheduled",
+		"● Rq:10:1   item (test)              Rq:2:1                                            waiting",
+		"● Rq:11:1   thing (other)                                                              no session",
+		"● Rq:12:1   thing (other)            no pool or worker hosts it                        no worker",
+		"● Rq:13:1   item (test)              pool gpu failing: exit_code:1, retrying in 1m30s  no worker",
+		"● Rq:14:1   item (test)              a worker starting (pool gpu)                      waiting",
+		"● Rq:15:1   item (test)              pools gpu, cpu disabled                           no worker",
+		"● Rq:16:1   item (test)              pool gpu at its worker limit                      waiting",
+		"● Rybc:2:2  item (test)                                                                assigned",
 	}
 	if !slices.Equal(got, want) {
 		t.Errorf("output:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))

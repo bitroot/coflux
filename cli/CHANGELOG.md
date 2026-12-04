@@ -9,6 +9,8 @@ Enhancements:
 - Stops a worker when the engine asks it to, draining first.
 - Shows who started each session in `sessions list`.
 - Shows a project that's on hold in `coflux queue`.
+- Says why no worker has taken an execution that's ready, in `coflux queue`: that one is starting, that its pool is failing (and when it's next tried), disabled or full, or that nothing hosts it. The column is now "Waiting on".
+- Shows a pool whose launches are failing as such in `pools list`, and how in `pools get`.
 - Adds `--all` to `inputs list`, for a workspace's recent inputs that aren't pending.
 - Adds `pools check`, which asks a pool's launcher whether it could launch a worker, without launching one, and exits with an error if it couldn't.
 - Adds `pools drain` and `pools undrain`, for one of a pool's workers.

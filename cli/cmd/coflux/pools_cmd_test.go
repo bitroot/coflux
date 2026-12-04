@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/bitroot/coflux/cli/internal/enginetest"
 )
@@ -28,17 +29,50 @@ func TestPoolsListShowsEachPool(t *testing.T) {
 		"provides": map[string]any{"zone": []any{"b"}, "arch": []any{"arm", "x86"}},
 		"state":    "disabled",
 	}
+	soon := float64(time.Now().Add(40 * time.Second).UnixMilli())
+	pools["bad"] = map[string]any{
+		"launcher": map[string]any{"type": "process"},
+		"state":    "active",
+		"version":  3.0,
+		"failing":  map[string]any{"failures": 4.0, "error": "exit_code:1", "retryAt": soon},
+	}
 	engine.Topic("workspaces/"+capturedWorkspace+"/pools", pools)
+	engine.Topic("workspaces/"+capturedWorkspace+"/pools/bad", map[string]any{"pool": pools["bad"], "workers": map[string]any{}})
 
 	got := lines(mustRunCLI(t, engine, "pools", "list"))
-	// By name, with whether each is disabled, and its tags in order.
+	// By name, with whether each is disabled or failing, and its tags in order.
 	want := []string{
 		"Name  State     Launcher  Modules  Provides             Accepts",
+		"bad   failing   process   (all)",
 		"cpu   disabled  process   (all)    arch:arm,x86 zone:b",
 		"gpu   active    docker    test     gpu:A100",
 	}
 	if !slices.Equal(got, want) {
 		t.Errorf("output:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+}
+
+func TestPoolsGetSaysHowAPoolIsFailing(t *testing.T) {
+	engine := capturedEngine(t)
+	soon := float64(time.Now().Add(40 * time.Second).UnixMilli())
+	engine.Topic("workspaces/"+capturedWorkspace+"/pools/bad", map[string]any{
+		"pool": map[string]any{
+			"launcher": map[string]any{"type": "process", "directory": "/srv"},
+			"state":    "active",
+			"version":  3.0,
+			"failing":  map[string]any{"failures": 4.0, "error": "exit_code:1", "retryAt": soon},
+		},
+		"workers": map[string]any{},
+	})
+	got := mustRunCLI(t, engine, "pools", "get", "bad")
+	want := "State: active\n" +
+		"Version: 3\n" +
+		"Failing: 4 launches in a row (exit_code:1), next tried in 40s\n" +
+		"Modules: (all)\n" +
+		"Launcher: process\n" +
+		"Directory: /srv\n"
+	if got != want {
+		t.Errorf("output:\n%s\nwant:\n%s", got, want)
 	}
 }
 

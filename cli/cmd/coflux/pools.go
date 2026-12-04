@@ -101,7 +101,13 @@ func runPoolsList(cmd *cobra.Command, args []string) error {
 		}
 		provides := encodeProvides(pool["provides"])
 		accepts := encodeProvides(pool["accepts"])
-		rows = append(rows, []string{name, getString(pool, "state"), launcher, modules, provides, accepts})
+		// An enabled pool whose launches are failing is as good as one that's
+		// not there, so it's said here as its state.
+		state := getString(pool, "state")
+		if _, failing := pool["failing"].(map[string]any); failing && state == "active" {
+			state = "failing"
+		}
+		rows = append(rows, []string{name, state, launcher, modules, provides, accepts})
 	}
 
 	printTable([]string{"Name", "State", "Launcher", "Modules", "Provides", "Accepts"}, rows)
@@ -148,6 +154,9 @@ func runPoolsGet(cmd *cobra.Command, args []string) error {
 	}
 	if version := getFloat64(pool, "version"); version > 0 {
 		fmt.Printf("Version: %d\n", int(version))
+	}
+	if failing, ok := pool["failing"].(map[string]any); ok {
+		fmt.Printf("Failing: %s\n", describeFailing(failing))
 	}
 
 	// Modules (none means the pool hosts everything its workers find)
@@ -324,6 +333,23 @@ func runPoolsGet(cmd *cobra.Command, args []string) error {
 	}
 
 	return nil
+}
+
+// describeFailing says how a pool's launches are failing: how many in a row,
+// what the latest was, and when it's next tried.
+func describeFailing(failing map[string]any) string {
+	count := int(getFloat64(failing, "failures"))
+	text := fmt.Sprintf("%d launches in a row", count)
+	if count == 1 {
+		text = "its last launch"
+	}
+	if failure := getString(failing, "error"); failure != "" {
+		text += " (" + failure + ")"
+	}
+	if wait := int64(getFloat64(failing, "retryAt")) - time.Now().UnixMilli(); wait > 0 {
+		text += ", next tried in " + formatDurationMs((wait+999)/1000*1000)
+	}
+	return text
 }
 
 // printSettings prints a launcher setting that's a map, a line for each of
