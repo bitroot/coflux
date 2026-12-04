@@ -57,9 +57,9 @@ Examples:
 	flags.Bool("no-auth", false, "Disable authentication")
 	flags.String("super-token", "", "Super token (will be hashed)")
 	flags.String("super-token-hash", "", "Pre-hashed super token (SHA-256 hex)")
-	flags.String("secret", "", "Engine secret for signing service tokens")
+	flags.String("secret", "", "Engine secret, for signing tokens and encrypting secrets")
 	flags.StringSlice("team", nil, "Team IDs allowed for Studio auth")
-	flags.StringSlice("launcher", nil, "Allowed launcher types (docker, process)")
+	flags.StringSlice("launcher", nil, "Allowed launcher types (docker, process, kubernetes, ecs, lambda)")
 	flags.String("studio-url", "", "Studio URL")
 	flags.StringSlice("allow-origin", nil, "Allowed CORS origins")
 

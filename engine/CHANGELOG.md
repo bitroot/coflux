@@ -20,6 +20,7 @@ Enhancements:
 - Lets a host refuse a pool's `endpoint` (`launcherEndpoints` in its config), for one that shouldn't make requests of wherever a pool says. A pool with one can't then be saved (`unsupported`), and one that already has one isn't launched for (`launch_endpoint_unsupported`). `discover` says whether one may be set (`launcherEndpoints`).
 - Lets a host tell, from the engine's config alone, that a token wouldn't be let in (`plausibleToken`, with `studioKeyId` for the key a Studio token names), so that it can refuse a request without starting the project's engine.
 - Signs a session's token, where the engine has a secret (`COFLUX_SECRET`), so that one that's made up, or another project's, is among those a host can tell.
+- Drops the hash of a session's secret once the session is over.
 - Says where an execution ran (`session`, in the run topic's execution detail): the session it was given to and who asked for that, and for a pool's worker, the pool and the worker. It's kept once the session and the worker have gone.
 - Says whether each session has ever connected (`activated` in the sessions topic), which tells a launched worker that hasn't yet from one that has gone.
 - Adds a topic of a workspace's executions by hour (`workspaces/<id>/executions`).

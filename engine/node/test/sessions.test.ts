@@ -302,6 +302,49 @@ test("sessions that can run the same things share the one list of them, however 
   assert.deepEqual(harness.executes("a"), [executionId]);
 });
 
+test("a session that's over is kept without the hash of its secret, however it ended", () => {
+  const { harness, workspace } = setup();
+  const hashes = () =>
+    harness.sql
+      .all<{ secret_hash: string; over: number }>(
+        "SELECT secret_hash, expired_at IS NOT NULL AS over FROM sessions ORDER BY id",
+      )
+      .map((row) => [row.secret_hash.length, row.over]);
+  // One whose worker went away, and one whose workspace did.
+  harness.worker("a", workspace);
+  const other = harness.post("create_workspace", { name: "other" }).id as string;
+  harness.worker("b", other);
+  assert.deepEqual(hashes(), [[64, 0], [64, 0]]);
+
+  harness.disconnect("a");
+  harness.now += 30_000;
+  harness.engine.wake();
+  assert.deepEqual(hashes(), [[0, 1], [64, 0]]);
+  harness.post("archive_workspace", { workspaceId: other });
+  assert.deepEqual(hashes(), [[0, 1], [0, 1]]);
+
+  // And those that were over before this was so.
+  const sql = new NodeSql(":memory:");
+  migrate(sql, migrations.slice(0, -1));
+  sql.run("INSERT INTO workspaces (id, external_id, name, base_id, created_at) VALUES (1, 'W1', '#W1', NULL, 10)");
+  const insert = (id: number, expiredAt: number | null) =>
+    sql.run(
+      `INSERT INTO sessions (id, external_id, secret_hash, workspace_id, provides, accepts,
+         activation_timeout_ms, reconnection_timeout_ms, expired_at, created_at)
+       VALUES (?, ?, 'abc', 1, '{}', '{}', 0, 0, ?, 10)`,
+      id,
+      `s${id}`,
+      expiredAt,
+    );
+  insert(1, 20);
+  insert(2, null);
+  migrate(sql, migrations);
+  assert.deepEqual(
+    sql.all<{ secret_hash: string }>("SELECT secret_hash FROM sessions ORDER BY id").map((row) => row.secret_hash),
+    ["", "abc"],
+  );
+});
+
 test("the lists that sessions already had are each kept once, and a session that had none still has none", () => {
   const sql = new NodeSql(":memory:");
   // As it was before lists were kept apart from sessions.

@@ -404,6 +404,11 @@ test("a worker that connects and never says what it can run is broken, and count
   harness.advance(1, { hibernating: true });
   assert.equal(poolWorkers(harness, workspace)[0].error, "no_targets");
   assert.ok(harness.closes.some((c) => c.conn === "w" && c.reason === "session_invalid"));
+  // Nor is what would let it back in kept.
+  assert.deepEqual(
+    harness.sql.all<{ secret_hash: string }>("SELECT secret_hash FROM sessions").map((row) => row.secret_hash),
+    [""],
+  );
   assert.equal(calls(harness, "launch").length, 0, "backing off");
   harness.advance(5_000, { hibernating: true });
   assert.equal(calls(harness, "launch").length, 1);

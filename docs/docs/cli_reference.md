@@ -162,7 +162,7 @@ Start a local engine. It's downloaded the first time, to match the CLI's version
 | `--no-auth` | | | Disable authentication |
 | `--super-token` | | | Super token |
 | `--super-token-hash` | | | Pre-hashed super token (SHA-256 hex) |
-| `--secret` | | | Engine secret for signing service tokens |
+| `--secret` | | | Engine secret, for signing tokens and encrypting secrets |
 | `--team` | | | Allowed team IDs for Studio auth |
 | `--launcher` | | | Allowed launcher types (`docker`, `process`, `kubernetes`, `ecs`, `lambda`) |
 

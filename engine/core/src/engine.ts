@@ -439,7 +439,11 @@ export class Engine {
       for (const session of [...state.sessions.values()]) {
         this.checkLiveness(session, now);
         if (session.expiresAt !== null && session.expiresAt <= now) {
-          state.sql.run("UPDATE sessions SET expired_at = ? WHERE id = ?", now, session.id);
+          state.sql.run(
+            "UPDATE sessions SET expired_at = ?, secret_hash = '' WHERE id = ?",
+            now,
+            session.id,
+          );
           abandon(state, session);
           state.removeSession(session);
         }

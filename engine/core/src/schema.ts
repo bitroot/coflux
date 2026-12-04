@@ -668,4 +668,10 @@ export const migrations: readonly string[] = [
   );
   ALTER TABLE workers DROP COLUMN launcher;
   `,
+  `
+  -- A session that's over is kept, for what ran in it, but nothing can connect
+  -- to it again, so the hash of its secret goes as it ends. This is for those
+  -- that ended before it did.
+  UPDATE sessions SET secret_hash = '' WHERE expired_at IS NOT NULL AND secret_hash <> '';
+  `,
 ];

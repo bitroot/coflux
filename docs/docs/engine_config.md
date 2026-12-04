@@ -24,7 +24,7 @@ The first time, the CLI downloads the engine matching its version, and keeps it 
 | `--data-dir` | `./data` | Directory for persistent data |
 | `--no-auth` | `false` | Disable authentication |
 | `--super-token` or `--super-token-hash` | _(none)_ | Set a super token (plain text or pre-hashed SHA-256 hex) |
-| `--secret` | _(none)_ | Engine secret, for signing service tokens and encrypting secrets |
+| `--secret` | _(none)_ | Engine secret, for signing tokens and encrypting secrets |
 | `--team` | _(none)_ | Team IDs allowed for Studio auth (repeatable) |
 | `--launcher` | _(none)_ | Allowed launcher types (repeatable: `docker`, `process`, `kubernetes`, `ecs`, `lambda`) |
 | `--docker` | `false` | Run the engine in Docker |
@@ -70,7 +70,7 @@ The engine is configured via environment variables. When using `coflux engine`, 
 | `COFLUX_PUBLIC_HOST` | `localhost:PORT` | Public host (use `%` prefix for subdomain routing) |
 | `COFLUX_REQUIRE_AUTH` | `true` | Whether authentication is required |
 | `COFLUX_SUPER_TOKEN_HASH` | _(none)_ | SHA-256 hex hash of the super token |
-| `COFLUX_SECRET` | _(none)_ | Engine secret, for signing service tokens and encrypting secrets |
+| `COFLUX_SECRET` | _(none)_ | Engine secret, for signing tokens and encrypting secrets |
 | `COFLUX_STUDIO_TEAMS` | _(none)_ | Comma-separated team IDs for Studio auth |
 | `COFLUX_STUDIO_URL` | `https://studio.coflux.com` | Studio URL |
 | `COFLUX_DATA_DIR` | `./data` | Data directory path |

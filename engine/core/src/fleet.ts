@@ -735,7 +735,7 @@ function deactivate(state: State, worker: Worker, error: string | null, logs: st
   const session = sessionOf(state, worker);
   if (session) {
     state.sql.run(
-      "UPDATE sessions SET expired_at = ?, executions = ? WHERE id = ?",
+      "UPDATE sessions SET expired_at = ?, secret_hash = '', executions = ? WHERE id = ?",
       now,
       session.executions,
       session.id,
