@@ -595,9 +595,37 @@ coflux pools disable mypool
 # Re-enable a disabled pool
 coflux pools enable mypool
 
+# Replace a pool's workers with new ones
+coflux pools restart mypool
+
 # Delete a pool
 coflux pools delete mypool
 ```
+
+### Rolling out a change
+
+A pool's workers are started with its launcher's settings, its modules, and
+what it provides and accepts. When any of those change, the workers it already
+has are out of date, so they're replaced: each is drained, taking no more work
+and stopping once it has finished what it's running, and new ones are launched
+as there's work for them. Moving a pool to a new image is one command:
+
+```bash
+coflux pools update mypool --set image=myorg/myapp:v2
+```
+
+A change to the rest of a pool (`maxWorkers`, `idleTimeout` and so on) applies
+to its workers as they are.
+
+Some changes are made where the pool doesn't say: a new image pushed under the
+same tag, a new revision of an ECS task definition that the pool names by its
+family, or new code for a Lambda function. The engine can't see those, so say
+so with `coflux pools restart`, which replaces the pool's workers the same way.
+
+Either way, register the modules again if what they define has changed
+(`coflux manifests register`). `coflux pools launches` shows the version of
+the pool each worker was launched from, and `coflux pools get` the version the
+pool is at.
 
 ### Draining workers
 

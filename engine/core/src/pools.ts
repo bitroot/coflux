@@ -7,7 +7,7 @@
 // saved, rather than found out when it's used.
 
 import { principalJson } from "./auth.ts";
-import { forgetFailures, refreshPool, workersValue } from "./fleet.ts";
+import { forgetFailures, refreshPool, retireWorkers, workersValue } from "./fleet.ts";
 import { sha256 } from "./hash.ts";
 import { secretExists, validSecretName } from "./secrets.ts";
 import type { State } from "./state.ts";
@@ -527,6 +527,7 @@ export const POOLS = `
 
 interface PoolRow {
   name: string;
+  version: number;
   definition: string;
   disabled: number;
 }
@@ -594,12 +595,39 @@ function touchPool(state: State, workspaceId: number, name: string): void {
   state.topics.touch(`workspaces/${workspace}/pools/${name}`);
 }
 
+// What a pool's workers are started with: how they're launched, the modules
+// they're told to host, and what their sessions provide and accept. The rest
+// (how many there may be, how long one is kept) applies to workers as they are.
+const startedWith = (pool: Obj): string =>
+  canonical([
+    pool["launcher"] ?? null,
+    pool["modules"] ?? [],
+    pool["provides"] ?? {},
+    pool["accepts"] ?? {},
+  ]);
+
 // A pool that's kept keeps whether it's disabled, but not what it had failed
-// at: it's been changed since.
+// at: it's been changed since. Nor its workers, where they were started with
+// something else: they're taken out of service, for ones as it now is.
 function save(state: State, workspaceId: number, name: string, pool: Obj): void {
-  const disabled = poolRow(state, workspaceId, name)?.disabled === 1;
-  savePool(state, workspaceId, name, canonical(pool), disabled);
+  const before = poolRow(state, workspaceId, name);
+  savePool(state, workspaceId, name, canonical(pool), before?.disabled === 1);
   forgetFailures(state, workspaceId, name);
+  if (before && startedWith(readDefinition(before.definition)) !== startedWith(pool)) {
+    retireWorkers(state, workspaceId, name, "replaced");
+  }
+}
+
+// Takes a pool's workers out of service, as changing what they're started
+// with does, for when that's changed somewhere a pool doesn't say: the image
+// behind a tag, a task definition's latest revision, a function's code. And
+// it's tried again at once, as it is when it's changed. False for a pool there
+// isn't.
+export function restartPool(state: State, workspaceId: number, name: string): boolean {
+  if (!poolRow(state, workspaceId, name)) return false;
+  forgetFailures(state, workspaceId, name);
+  retireWorkers(state, workspaceId, name, "restarted");
+  return true;
 }
 
 type Workspace = { id: number; name: string };
@@ -741,6 +769,8 @@ function poolValue(row: PoolRow): Json {
     accepts: accepts ?? {},
     launcher: launcher ?? null,
     state: row.disabled ? "disabled" : "active",
+    // Which of its versions this is, to tell a worker from an earlier one by.
+    version: row.version,
     ...settings,
   };
 }

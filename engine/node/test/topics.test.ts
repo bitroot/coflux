@@ -841,6 +841,7 @@ test("the pools topics show each pool's configuration and state, and a pool's wo
       accepts: {},
       launcher: { directory: "/tmp", type: "process" },
       state: "active",
+      version: 1,
     },
     q: {
       modules: ["other"],
@@ -848,6 +849,7 @@ test("the pools topics show each pool's configuration and state, and a pool's wo
       accepts: {},
       launcher: { directory: "/tmp", type: "process" },
       state: "disabled",
+      version: 2,
     },
   });
   assert.deepEqual(read("pool"), {
@@ -857,6 +859,7 @@ test("the pools topics show each pool's configuration and state, and a pool's wo
       accepts: {},
       launcher: { directory: "/tmp", type: "process" },
       state: "active",
+      version: 1,
     },
     workers: {
       "ffe79923-c476-450c-bffc-9a43716341ba": {
@@ -874,6 +877,7 @@ test("the pools topics show each pool's configuration and state, and a pool's wo
         connected: false,
         executions: 0,
         detail: null,
+        poolVersion: 1,
       },
     },
   });

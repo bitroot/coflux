@@ -16,6 +16,8 @@ Enhancements:
 - Adds project limits (`COFLUX_MAX_RUN_STEPS`, `COFLUX_MAX_WORKERS`, `COFLUX_MAX_QUEUED`), refusing what's past one with `limit_exceeded`.
 - Records who started each worker session (`createdBy` in the sessions topic).
 - Says which launcher types pools can be made with (`launcherTypes`, from `discover`).
+- Replaces a pool's workers when what they're started with changes (its launcher, modules, provides or accepts): each is drained, so it's given nothing more and stopped once it's done, and others are launched as there's work. `restart_pool` does the same for a change made where the pool doesn't say. A pool's topics give its `version`, and each worker's the `poolVersion` it was launched from.
+- Tries a pool again at once when it's changed or enabled, rather than leaving it to wait out the failures it was backing off from.
 - Assumes an ECS or Lambda pool's role with a token, where the host signs them as an OpenID Connect issuer and the pool names no credentials. The token's subject is the pool's workspace and name (`workspace:<workspace>:pool:<pool>`), and `discover` says where the issuer is (`identityIssuer`).
 - Lets a host refuse a pool's `endpoint` (`launcherEndpoints` in its config), for one that shouldn't make requests of wherever a pool says. A pool with one can't then be saved (`unsupported`), and one that already has one isn't launched for (`launch_endpoint_unsupported`). `discover` says whether one may be set (`launcherEndpoints`).
 - Lets a host tell, from the engine's config alone, that a token wouldn't be let in (`plausibleToken`, with `studioKeyId` for the key a Studio token names), so that it can refuse a request without starting the project's engine.

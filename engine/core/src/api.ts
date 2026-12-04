@@ -41,6 +41,7 @@ import {
   parsePoolPatch,
   parsePools,
   replacePools,
+  restartPool,
   setPoolEnabled,
   updatePool,
   validPoolName,
@@ -501,6 +502,10 @@ function poolOperation(state: State, name: string, body: Body, ifMatch: string |
       const error = updatePool(state, workspace, poolName, patch.ok);
       return error ? poolFailure(error) : { status: 204 };
     }
+    case "restart_pool": {
+      if (!workspace) return failure(404, "not_found");
+      return restartPool(state, workspace.id, poolName) ? { status: 204 } : failure(404, "not_found");
+    }
     default: {
       if (!workspace) return failure(404, "not_found");
       const found = setPoolEnabled(state, workspace.id, poolName, name === "enable_pool");
@@ -602,6 +607,7 @@ const POOLS = new Set([
   "get_pools",
   "enable_pool",
   "disable_pool",
+  "restart_pool",
   "check_pool",
 ]);
 const INPUTS = new Set(["get_input", "respond_input", "dismiss_input"]);

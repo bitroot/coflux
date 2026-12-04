@@ -834,7 +834,15 @@ export function takeCheck(state: State, key: string): CheckResult | undefined {
 // The pass
 
 // Why a worker's state changed: someone asked, or else why the engine drained it.
-type StateReason = "requested" | "idle" | "expiring" | "spent" | "disabled" | "removed";
+type StateReason =
+  | "requested"
+  | "idle"
+  | "expiring"
+  | "spent"
+  | "disabled"
+  | "removed"
+  | "replaced"
+  | "restarted";
 
 // Appended, as each change to a worker's state is (see the schema).
 function setWorkerState(
@@ -1170,14 +1178,18 @@ function poolCounts(state: State): Map<Pool, Counts> {
     const pool = poolOf(state, worker);
     if (!pool) continue;
     const session = sessionOf(state, worker);
-    const pending = session && (worker.data === null || !ready(session)) ? 1 : 0;
+    // One that's been taken out of service is on its way to taking nothing,
+    // and is no reason to hold back the launch of one in its place.
+    const serving = worker.state === "active";
+    const pending = session && serving && (worker.data === null || !ready(session)) ? 1 : 0;
+    const latestAt = serving ? worker.createdAt : null;
     const c = counts.get(pool);
     if (!c) {
-      counts.set(pool, { active: 1, pending, latestAt: worker.createdAt });
+      counts.set(pool, { active: 1, pending, latestAt });
     } else {
       c.active++;
       c.pending += pending;
-      c.latestAt = Math.max(c.latestAt ?? 0, worker.createdAt);
+      if (latestAt !== null) c.latestAt = Math.max(c.latestAt ?? 0, latestAt);
     }
   }
   return counts;
@@ -1266,6 +1278,31 @@ export function changeWorker(
   return "ok";
 }
 
+// Takes a pool's workers out of service, for others to be launched in their
+// place as there's work: because what a worker is started with has changed
+// (`replaced`), or because it was asked for (`restarted`), as it is when what's
+// changed is somewhere the pool can't see, like the image a tag names. Each is
+// drained: given nothing more, and stopped once it's done what it has, or at
+// once if it has nothing. How many there were.
+export function retireWorkers(
+  state: State,
+  workspaceId: number,
+  name: string,
+  reason: "replaced" | "restarted",
+): number {
+  let retired = 0;
+  for (const worker of state.fleet.values()) {
+    if (worker.workspaceId !== workspaceId || worker.pool !== name) continue;
+    if (worker.state !== "active") continue;
+    setWorkerState(state, worker, "draining", reason);
+    retired++;
+  }
+  // The next is in place of these, not one more so soon after them.
+  const pool = state.pools.get(workspaceId)?.get(name);
+  if (pool) pool.launchedAt = null;
+  return retired;
+}
+
 // What sessions say about the workers they belong to.
 export function sessionWorker(state: State, session: Session): { pool: string; state: string } | null {
   const worker = workerOf(state, session);
@@ -1316,6 +1353,7 @@ interface TopicRow {
   error: string | null;
   logs: string | null;
   detail: string | null;
+  pool_version: number | null;
   session: string | null;
   executions: number | null;
 }
@@ -1327,7 +1365,7 @@ export function workersValue(state: State, workspaceId: number, pool: string): O
   for (const row of state.sql.all<TopicRow>(
     `SELECT w.id, w.external_id, ${WORKER_STATE} AS state, w.created_at, w.started_at,
        w.start_error, w.stopping_at, w.stop_error, w.deactivated_at, w.error, w.logs, w.detail,
-       s.external_id AS session, s.executions
+       w.pool_version, s.external_id AS session, s.executions
      FROM workers w LEFT JOIN sessions s ON s.id = w.session_id
      WHERE w.workspace_id = ? AND w.pool = ?
      ORDER BY w.id DESC LIMIT ?`,
@@ -1355,6 +1393,8 @@ export function workersValue(state: State, workspaceId: number, pool: string): O
       connected: session?.conn != null,
       executions: session?.executions ?? row.executions ?? 0,
       detail: row.detail,
+      // The version of the pool it was launched from, where that's known.
+      poolVersion: row.pool_version,
     };
   }
   return value;
