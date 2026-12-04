@@ -171,6 +171,29 @@ test("a launcher is given the values of the secrets its config names", () => {
   });
 });
 
+test("a launcher is told whom it's for, by workspace and pool, which a pool can't say itself", () => {
+  const ecs = { type: "ecs", cluster: "c", taskDefinition: "t", region: "eu-west-1" };
+  const { harness, workspace } = fleet(ecs, {});
+  harness.submit(workspace);
+  assert.equal(launches(harness)[0].launcher.subject, "workspace:dev:pool:p");
+  harness.post("check_pool", { workspaceId: workspace, poolName: "p" });
+  assert.equal(harness.checks[0]!.launcher.subject, "workspace:dev:pool:p");
+
+  const reply = harness.http({
+    method: "POST",
+    path: "/api/update_pool",
+    query: {},
+    headers: {},
+    body: JSON.stringify({
+      workspaceId: workspace,
+      poolName: "p",
+      pool: { launcher: { subject: "workspace:production:pool:p" } },
+    }),
+  });
+  assert.equal(reply.status, 400);
+  assert.deepEqual(JSON.parse(reply.body!).details, { "pool.launcher.subject": "unknown_field" });
+});
+
 test("a pool's credentials name a secret for each part", () => {
   const harness = new Harness(false, { secret: "engine-secret", project: "p1", launcherTypes: ["ecs"] });
   const { id: workspace } = harness.post("create_workspace", { name: "dev" });

@@ -16,6 +16,7 @@ Enhancements:
 - Adds project limits (`COFLUX_MAX_RUN_STEPS`, `COFLUX_MAX_WORKERS`, `COFLUX_MAX_QUEUED`), refusing what's past one with `limit_exceeded`.
 - Records who started each worker session (`createdBy` in the sessions topic).
 - Says which launcher types pools can be made with (`launcherTypes`, from `discover`).
+- Assumes an ECS or Lambda pool's role with a token, where the host signs them as an OpenID Connect issuer and the pool names no credentials. The token's subject is the pool's workspace and name (`workspace:<workspace>:pool:<pool>`), and `discover` says where the issuer is (`identityIssuer`).
 - Says whether each session has ever connected (`activated` in the sessions topic), which tells a launched worker that hasn't yet from one that has gone.
 - Adds a topic of a workspace's executions by hour (`workspaces/<id>/executions`).
 - Adds a topic of a workspace's most recent runs, across its workflows (`workspaces/<id>/runs`).

@@ -485,12 +485,26 @@ function uuid(state: State): string {
 
 type Resolved = { ok: Launcher } | { error: string; detail: string; reason: string };
 
+// Whom a launcher is acting for, as a host with an identity of its own says it
+// in a token: what a role's trust policy is written against, so it's by name.
+// Neither name can have a colon in it.
+const launcherSubject = (workspace: string, pool: string) =>
+  `workspace:${workspace}:pool:${pool}`;
+
 // The launcher config with its secrets' values, for one call and then
 // forgotten. A secret that doesn't resolve fails as the launcher would have.
-function resolveLauncher(state: State, workspaceId: number, config: Obj | null): Resolved {
+function resolveLauncher(
+  state: State,
+  workspaceId: number,
+  pool: string,
+  config: Obj | null,
+): Resolved {
   if (!config) return { error: "launch_no_launcher", detail: "", reason: "no_launcher" };
   const workspace = workspaceName(state, workspaceId) ?? "";
-  const launcher: Launcher = { ...(config as Launcher) };
+  const launcher: Launcher = {
+    ...(config as Launcher),
+    subject: launcherSubject(workspace, pool),
+  };
   const read = (name: string): { value: string } | Resolved => {
     const found = resolveSecret(state, workspace, name);
     if (found === "not_found") {
@@ -621,7 +635,7 @@ function launch(state: State, pool: Pool): void {
   state.fleet.set(id, worker);
   state.workerIds.set(externalId, id);
   state.touchWorkers(pool.workspaceId, pool.name);
-  const resolved = resolveLauncher(state, pool.workspaceId, launcher);
+  const resolved = resolveLauncher(state, pool.workspaceId, pool.name, launcher);
   if ("error" in resolved) {
     land(state, worker, { ok: false, error: resolved.error, detail: resolved.detail || null });
     return;
@@ -747,7 +761,7 @@ export function poolCheck(state: State, workspaceId: number, name: string): Pool
   const pool = state.pools.get(workspaceId)?.get(name);
   if (!pool) return undefined;
   const warnings = checkWarnings(state, pool);
-  const resolved = resolveLauncher(state, workspaceId, launcherOf(pool));
+  const resolved = resolveLauncher(state, workspaceId, name, launcherOf(pool));
   if ("error" in resolved) {
     return { warnings, result: { ok: false, error: resolved.error, detail: resolved.detail || null } };
   }
@@ -923,7 +937,12 @@ function sweep(state: State, worker: Worker, now: number): void {
 
 function poll(state: State, worker: Worker, now: number): void {
   worker.lastPollAt = now;
-  const resolved = resolveLauncher(state, worker.workspaceId, workerLauncher(state, worker));
+  const resolved = resolveLauncher(
+    state,
+    worker.workspaceId,
+    worker.pool,
+    workerLauncher(state, worker),
+  );
   if ("error" in resolved) return pollFailed(state, worker);
   worker.pollingSince = now;
   state.effects.push({
@@ -1022,7 +1041,12 @@ function stopThroughLauncher(state: State, worker: Worker, now: number): void {
     worker.id,
   );
   state.touchWorkers(worker.workspaceId, worker.pool);
-  const resolved = resolveLauncher(state, worker.workspaceId, workerLauncher(state, worker));
+  const resolved = resolveLauncher(
+    state,
+    worker.workspaceId,
+    worker.pool,
+    workerLauncher(state, worker),
+  );
   if ("error" in resolved) return stopFailed(state, worker, resolved.reason);
   worker.stopping = true;
   worker.stopRetryAt = null;

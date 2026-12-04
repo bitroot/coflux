@@ -17,7 +17,7 @@ coflux pools create mypool --type process \
 Each pool has a _launcher_ that determines how workers are started. The engine must be configured to allow the relevant launcher type (`COFLUX_LAUNCHER_TYPES`).
 
 :::note[Coflux Cloud]
-On Coflux Cloud, pools can use the Kubernetes, ECS and Lambda launchers (not Docker or process, which need a machine of the engine's own), and launched workers connect back to the project's own host unless `engineHost` says otherwise. The engine has no credentials of its own there, so an ECS or Lambda pool needs `credentialsSecrets`, optionally with `roleArn` to assume a role with those credentials. A Kubernetes pool needs `apiServer`, and the API server needs a publicly trusted certificate: `caCert` and `insecure` aren't supported, and a launch with either fails as `launch_tls_unsupported`.
+On Coflux Cloud, pools can use the Kubernetes, ECS and Lambda launchers (not Docker or process, which need a machine of the engine's own), and launched workers connect back to the project's own host unless `engineHost` says otherwise. The engine has no AWS credentials of its own there, but each project is an OpenID Connect issuer, so an ECS or Lambda pool needs either a `roleArn` that [trusts the project](#assuming-a-role-with-the-engines-identity), or `credentialsSecrets` (optionally with a `roleArn` to assume with those credentials). A Kubernetes pool needs `apiServer`, and the API server needs a publicly trusted certificate: `caCert` and `insecure` aren't supported, and a launch with either fails as `launch_tls_unsupported`.
 :::
 
 #### Docker launcher
@@ -176,6 +176,58 @@ it a failed worker carries the tail of its output, and without it the
 worker is still reported, with less to go on. Credentials that assume a role need `sts:AssumeRole` on
 it, and the role's trust policy has to allow them to.
 
+##### Assuming a role with the engine's identity
+
+Some engines have an identity of another kind: they sign tokens of their
+own, as an OpenID Connect issuer, which AWS exchanges for a role's
+credentials. Each project on Coflux Cloud is one, at its own host, and
+the pool dialog in Studio shows the details below for the project and
+pool. A pool that names a `roleArn` and no `credentialsSecrets` then has
+its role assumed with a token, so there's no key to store or replace:
+
+```bash
+coflux pools update mypool \
+  --set roleArn=arn:aws:iam::123456789012:role/coflux-launcher
+```
+
+The role's account needs an
+[identity provider](https://docs.aws.amazon.com/IAM/latest/UserGuide/id_roles_providers_create_oidc.html)
+for the issuer, whose provider URL is the project's (`https://abc234.cflx.io`,
+say), and whose audience is `sts.amazonaws.com`. And the role's trust
+policy needs to allow the provider to assume it:
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Principal": {
+        "Federated": "arn:aws:iam::123456789012:oidc-provider/abc234.cflx.io"
+      },
+      "Action": "sts:AssumeRoleWithWebIdentity",
+      "Condition": {
+        "StringEquals": {
+          "abc234.cflx.io:aud": "sts.amazonaws.com",
+          "abc234.cflx.io:sub": "workspace:production:pool:mypool"
+        }
+      }
+    }
+  ]
+}
+```
+
+A token says which workspace and pool it's for, as its subject
+(`workspace:<workspace>:pool:<pool>`), so the condition on it is what
+keeps a role to the pools it's meant for: anyone who can configure a pool
+in the project can name the role. `StringLike` with a `*` admits several
+(`workspace:production/*:pool:*`). Each project is an issuer of its own,
+so no other project's tokens are accepted, whatever the condition.
+
+`roleExternalId` isn't used with a token, and a launch with both fails
+as `launch_assume_role_failed`: the subject does what an external ID is
+for.
+
 ECS doesn't expose container output through its API, so a worker's log
 tail is read from CloudWatch instead. That needs the task definition to
 use the `awslogs` driver with a stream prefix, and the identity calling
@@ -253,7 +305,8 @@ Workers connect out to the engine, so the function needs a route to it: a
 function outside a VPC has one; one inside a VPC needs a NAT gateway.
 
 Credentials work as for ECS: `credentialsSecrets`, or the engine's
-surroundings, then `roleArn` if set. The identity calling Lambda needs
+surroundings, then `roleArn` if set, or a `roleArn` alone where the engine
+[has an identity](#assuming-a-role-with-the-engines-identity). The identity calling Lambda needs
 `lambda:InvokeFunction` and `lambda:GetFunctionConfiguration` on the
 function. A failed invocation carries the tail of the function's log,
 which Lambda returns with the response.

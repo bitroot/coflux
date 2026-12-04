@@ -1108,7 +1108,11 @@ test("a pool is checked by its launcher with what a launch would be, less a sess
   });
   const [need] = harness.checks;
   assert.equal(need!.pool, "p");
-  assert.deepEqual(need!.launcher, { ...PROCESS, env: { A: "1" } });
+  assert.deepEqual(need!.launcher, {
+    ...PROCESS,
+    env: { A: "1" },
+    subject: "workspace:default:pool:p",
+  });
   assert.deepEqual(need!.args, ["test"]);
   assert.equal(need!.env["A"], "1");
   assert.equal(need!.env["COFLUX_HOST"], "localhost:7777");

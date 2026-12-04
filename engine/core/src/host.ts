@@ -114,11 +114,14 @@ export type LaunchData = unknown;
 // A pool's launcher configuration, as the API gives it back (`type`, `image`,
 // `region`...), with the values of the secrets it names: `token` for
 // `tokenSecret`, `credentials` for `credentialsSecrets`, and `envSecrets`
-// merged into `env`.
+// merged into `env`. And with whom it's for, as `subject`: the workspace and
+// the pool, which a host with an identity of its own (see `identityIssuer`)
+// vouches for in the tokens it signs.
 export interface Launcher {
   type: string;
   token?: string;
   credentials?: { accessKeyId: string; secretAccessKey: string; sessionToken?: string };
+  subject?: string;
   [field: string]: unknown;
 }
 

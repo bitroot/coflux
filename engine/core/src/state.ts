@@ -27,6 +27,10 @@ export interface EngineConfig {
   studioHost?: boolean;
   // The launcher types pools may be configured with.
   launcherTypes?: string[];
+  // Where the host issues tokens from, as an OpenID Connect issuer, if it
+  // does: the URL its discovery document is under. A pool can then have a role
+  // assumed with a token in place of credentials, by whoever trusts the issuer.
+  identityIssuer?: string;
   // What launched workers connect to, as `host[:port]`, unless their pool says.
   engineHost?: string;
   // The database size, in bytes, past which settled runs go to cold storage.

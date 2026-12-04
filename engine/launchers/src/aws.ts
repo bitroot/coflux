@@ -8,7 +8,9 @@
 // web identity token file, the container or instance metadata endpoints),
 // since they mean reading the host's environment and filesystem, or endpoints
 // only reachable from the machine itself. A host that has none
-// passes nothing, and a pool there has to name a secret.
+// passes nothing, and a pool there has to name a secret, unless the host has
+// an identity of another kind: tokens it signs itself, as an OpenID Connect
+// issuer. A role that trusts the issuer is then assumed with a token alone.
 
 import { type Credentials, sha256, sign } from "./sigv4.ts";
 import { type HttpClient, HttpError, type HttpResponse, type Launcher } from "./types.ts";
@@ -21,12 +23,17 @@ export interface AwsEnvironment {
   // pool's region. Null for none. Throws `AwsFailure` for credentials that
   // are configured but can't be had.
   surroundings?: (region: string) => Promise<Credentials | null>;
+  // A token the host signs, saying that it's acting for `subject`, for
+  // `audience` to check. For a pool that names a role and no credentials,
+  // whose role is assumed with it, rather than with the surroundings.
+  webIdentity?: (subject: string, audience: string) => Promise<string>;
   // Where STS is, overriding the regional endpoint.
   stsEndpoint?: string;
 }
 
 export type AwsError =
-  | { kind: "credentials_missing" }
+  // `identity` for a host that has one, which only a role can be assumed with.
+  | { kind: "credentials_missing"; identity?: true }
   | { kind: "assume_role"; code: string; message: string | null }
   | { kind: "api"; status: number; type: string | null; message: string | null }
   | { kind: "request_failed"; message: string; unsent: boolean };
@@ -60,6 +67,9 @@ export const unauthorized = (type: string | null) => type !== null && UNAUTHORIZ
 
 const STS_VERSION = "2011-06-15";
 const ROLE_SESSION_NAME = "coflux";
+// Whom a token to assume a role with is for, which is what the identity
+// provider made for the issuer has as its client ID.
+const STS_AUDIENCE = "sts.amazonaws.com";
 // STS credentials are replaced this long before they expire.
 const REFRESH_MARGIN_MS = 300_000;
 const STS_TIMEOUT_MS = 15_000;
@@ -109,14 +119,41 @@ export class Aws {
   private async credentials(launcher: Launcher, region: string): Promise<Credentials> {
     const configured = launcher.credentials ?? null;
     const roleArn = typeof launcher["roleArn"] === "string" ? launcher["roleArn"] : null;
+    const { webIdentity } = this.environment;
     const base = async () => {
       if (configured) return configured;
       const found = await this.environment.surroundings?.(region);
-      if (!found) throw new AwsFailure({ kind: "credentials_missing" });
+      if (!found) {
+        throw new AwsFailure({ kind: "credentials_missing", ...(webIdentity ? { identity: true } : {}) });
+      }
       return found;
     };
     if (roleArn === null) return base();
     const externalId = typeof launcher["roleExternalId"] === "string" ? launcher["roleExternalId"] : null;
+    const subject = launcher.subject;
+    if (!configured && webIdentity && subject !== undefined) {
+      // An external ID tells apart those who share the credentials a role is
+      // assumed with. Here the token's subject does that, and STS takes no
+      // external ID with a token, so one that's set would go unchecked.
+      if (externalId !== null) {
+        throw new AwsFailure({
+          kind: "assume_role",
+          code: "external_id_unsupported",
+          message: "A role assumed with the engine's identity can't have an external ID",
+        });
+      }
+      // By whom it's for as well, since the role may trust one pool and not
+      // another.
+      return this.withWebIdentity(`identity\0${roleArn}\0${subject}`, roleArn, null, region, () =>
+        webIdentity(subject, STS_AUDIENCE).catch((error: unknown) => {
+          throw new AwsFailure({
+            kind: "assume_role",
+            code: "token_unavailable",
+            message: error instanceof Error ? error.message : String(error),
+          });
+        }),
+      );
+    }
     // Keyed by what the role is assumed with too: another identity may not be
     // allowed to, or be given less. The whole secret, not just its key ID, so
     // naming another pool's key ID doesn't get its credentials.
@@ -144,7 +181,17 @@ export class Aws {
     sessionName: string | null,
     region: string | null,
   ): Promise<Credentials> {
-    return this.cached(`web\0${roleArn}`, async () =>
+    return this.withWebIdentity(`web\0${roleArn}`, roleArn, sessionName, region, token);
+  }
+
+  private async withWebIdentity(
+    key: string,
+    roleArn: string,
+    sessionName: string | null,
+    region: string | null,
+    token: () => Promise<string>,
+  ): Promise<Credentials> {
+    return this.cached(key, async () =>
       this.sts(
         [
           ["Action", "AssumeRoleWithWebIdentity"],
@@ -330,7 +377,9 @@ export function commonLaunchError(error: AwsError): { error: string; detail: str
     case "credentials_missing":
       return {
         error: "launch_credentials_missing",
-        detail: "The pool names no credentialsSecrets, and the engine has no credentials of its own",
+        detail: error.identity
+          ? "The pool names no credentialsSecrets, and no roleArn to assume with the engine's identity"
+          : "The pool names no credentialsSecrets, and the engine has no credentials of its own",
       };
     case "assume_role":
       return {

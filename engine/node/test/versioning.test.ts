@@ -44,6 +44,14 @@ test("discovery says which launcher types pools can be made with here, none unle
   assert.deepEqual(discover(new Harness(false)).launcherTypes, []);
 });
 
+test("discovery says where the host issues tokens from, for a role to trust, if it does", () => {
+  const discover = (harness: Harness) =>
+    JSON.parse(harness.http({ method: "GET", path: "/api/discover", query: {}, headers: {}, body: "" }).body!);
+  const issuer = "https://abc234.cflx.io";
+  assert.equal(discover(setup({ identityIssuer: issuer }).harness).identityIssuer, issuer);
+  assert.equal(discover(new Harness(false)).identityIssuer, null);
+});
+
 test("a socket that expects another API version is refused before it's opened", () => {
   const harness = new Harness(false, { version: "0.4.2", apiVersion: "0.4" });
   const upgrade = (path: string, version?: string) =>
