@@ -13,10 +13,11 @@ import type {
   StopResult,
   WorkerLauncher,
 } from "@coflux/launchers";
-import { formatLogs } from "@coflux/launchers";
+import { formatLogs, truncateBytes } from "@coflux/launchers";
 
 const API_VERSION = "v1.47";
 const LOG_TAIL_LINES = 20;
+const DETAIL_MAX_BYTES = 1024;
 const REQUEST_TIMEOUT_MS = 30_000;
 
 // Host networking is the one mode in which a worker can reach an engine on the
@@ -117,10 +118,22 @@ const CREATE_ERRORS: { [status: number]: string } = {
   409: "launch_conflict",
 };
 
+// (A container that can't run its command is refused as it's started: an
+// image with no entrypoint to take a worker's arguments, say.)
 const START_ERRORS: { [status: number]: string } = {
   304: "launch_container_exists",
+  400: "launch_bad_parameter",
   404: "launch_container_not_found",
 };
+
+// A request the daemon refused, as a failed launch, with what it said about
+// it: the status alone doesn't tell a bad command from a bad network mode.
+function refused(errors: { [status: number]: string }, reply: Reply): LaunchResult {
+  const error = errors[reply.status] ?? `launch_status:${reply.status}`;
+  const message = json(reply)["message"];
+  const detail = typeof message === "string" ? truncateBytes(message, DETAIL_MAX_BYTES) : null;
+  return detail ? { ok: false, error, detail } : { ok: false, error };
+}
 
 export class DockerLauncher implements WorkerLauncher {
   async launch({ launcher, env, args }: LaunchRequest): Promise<LaunchResult> {
@@ -135,14 +148,12 @@ export class DockerLauncher implements WorkerLauncher {
         Cmd: args,
         Env: Object.entries(env).map(([name, value]) => `${name}=${value}`),
       });
-      if (created.status !== 201) {
-        return { ok: false, error: CREATE_ERRORS[created.status] ?? `launch_status:${created.status}` };
-      }
+      if (created.status !== 201) return refused(CREATE_ERRORS, created);
       container = json(created)["Id"] as string;
       const started = await docker(target, "POST", `/containers/${container}/start`);
       if (started.status !== 204) {
         await remove(target, container);
-        return { ok: false, error: START_ERRORS[started.status] ?? `launch_status:${started.status}` };
+        return refused(START_ERRORS, started);
       }
       const data: ContainerData = { container, dockerHost };
       return { ok: true, data };

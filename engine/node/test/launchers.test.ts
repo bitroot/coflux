@@ -498,6 +498,7 @@ test("a Docker worker is a container made and started on the socket, and read ba
   const socketPath = join(dir, "docker.sock");
   const requests: { method: string; url: string; body: string }[] = [];
   let startStatus = 204;
+  let startBody = "";
   // Frames of a multiplexed log: stream, padding, size, then the bytes.
   const frame = (text: string) => {
     const payload = Buffer.from(text);
@@ -513,7 +514,7 @@ test("a Docker worker is a container made and started on the socket, and read ba
       requests.push({ method: request.method!, url: request.url!, body });
       const url = request.url!;
       if (url.endsWith("/containers/create")) response.writeHead(201).end('{"Id": "c1"}');
-      else if (url.endsWith("/start")) response.writeHead(startStatus).end();
+      else if (url.endsWith("/start")) response.writeHead(startStatus).end(startBody);
       else if (url.endsWith("/json")) {
         response.writeHead(200).end(JSON.stringify({ State: { Running: false, OOMKilled: false, ExitCode: 2 } }));
       } else if (url.includes("/logs")) {
@@ -551,8 +552,16 @@ test("a Docker worker is a container made and started on the socket, and read ba
     requests.length = 0;
     startStatus = 500;
     const failed = await docker.launch({ worker: "w", pool: "p", launcher, env: {}, args: [] });
-    assert.equal(failed.ok, false);
+    assert.deepEqual(failed, { ok: false, error: "launch_status:500" });
     assert.deepEqual(requests.map((r) => r.method).slice(-1), ["DELETE"]);
+    // And what the daemon said of it is kept, which is all there is to say why.
+    startStatus = 400;
+    startBody = '{"message": "exec: \\"test\\": executable file not found in $PATH"}';
+    assert.deepEqual(await docker.launch({ worker: "w", pool: "p", launcher, env: {}, args: ["test"] }), {
+      ok: false,
+      error: "launch_bad_parameter",
+      detail: 'exec: "test": executable file not found in $PATH',
+    });
   } finally {
     server.close();
   }
