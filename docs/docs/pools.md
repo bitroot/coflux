@@ -69,8 +69,13 @@ coflux pools create mypool --type kubernetes \
   --set image=myorg/myapp:latest \
   --set namespace=coflux-workers \
   --set engineHost=coflux-engine.coflux.svc:7777 \
+  --set engineSecure=false \
   --modules myapp.workflows
 ```
+
+Workers connect to `engineHost` over TLS unless it's `localhost`, so an
+engine reached as a plain service inside the cluster, as here, needs
+`engineSecure=false`.
 
 When the Coflux engine runs inside Kubernetes, it automatically uses in-cluster authentication. For an engine outside the cluster, provide the API server URL and name a [secret](#secrets) holding a bearer token:
 
@@ -423,7 +428,7 @@ These fields apply to all launcher types:
 | `maxExecutions` | How many executions a worker takes before it's stopped; `1` makes workers single-use (default: unlimited) |
 | `maxDuration` | Executions whose timeout is longer than this aren't sent to the pool, as a duration (default: none) |
 | `engineHost` | Engine host override for launched workers (formerly `serverHost`, still accepted) |
-| `engineSecure` | Use TLS for engine connection (formerly `serverSecure`, still accepted) |
+| `engineSecure` | Use TLS for engine connection (default: yes, unless the host is `localhost`; formerly `serverSecure`, still accepted) |
 | `adapter` | Adapter command |
 | `concurrency` | Maximum concurrent executions per worker |
 | `env` | Environment variables (e.g., `--set env.KEY=VALUE`) |
