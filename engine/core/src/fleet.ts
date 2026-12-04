@@ -18,7 +18,7 @@ import type {
   PollResult,
   StopResult,
 } from "./host.ts";
-import { type Principal, parsePrincipal, principalJson } from "./auth.ts";
+import { type Principal, parsePrincipal, principalJson, sessionToken } from "./auth.ts";
 import { abandon } from "./lifecycle.ts";
 import { POOLS, readDefinition } from "./pools.ts";
 import { resolveSecret } from "./secrets.ts";
@@ -309,7 +309,7 @@ export function openSession(
     idleAt: now,
   };
   state.addSession(session);
-  return { session, token: `${externalId}.${secret}` };
+  return { session, token: sessionToken(state.config, externalId, secret) };
 }
 
 // Whether a session has ever been in a position to take work: it connected,

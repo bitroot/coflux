@@ -6,6 +6,7 @@ import {
   coversAny,
   studioKeysFetched,
   studioKeysUrl,
+  tokenSession,
 } from "./auth.ts";
 import { exceeded } from "./caps.ts";
 import {
@@ -21,7 +22,7 @@ import {
   stored,
 } from "./cold.ts";
 import { isObject } from "./fields.ts";
-import { decodeBase64Url, sha256 } from "./hash.ts";
+import { decodeBase64Url } from "./hash.ts";
 import {
   activated,
   checked,
@@ -566,10 +567,8 @@ export class Engine {
 
   private resume(conn: ConnId, token: string | null, workspace: string | null): void {
     const { state } = this;
-    const [externalId, secret] = (token ?? "").split(".");
-    const id = state.sessionIds.get(externalId ?? "");
-    const session = id === undefined ? undefined : state.sessions.get(id);
-    if (!session || !secret || sha256(secret) !== session.secretHash) {
+    const session = tokenSession(state, token);
+    if (!session) {
       state.close(conn, "session_invalid");
       return;
     }

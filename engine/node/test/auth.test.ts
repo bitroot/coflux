@@ -326,9 +326,17 @@ test("a host can tell some tokens won't be let in from the config alone, and nev
   const service = post("create_token", { name: "ci" });
   const revoked = post("create_token", { name: "gone" });
   post("revoke_token", { externalId: revoked.externalId });
+  // A session that nothing ever connected to, and so has ended.
+  const ended = post("create_session", { workspaceId: workspace }).sessionId as string;
+  harness.advance(600_001);
   const session = post("create_session", { workspaceId: workspace }).sessionId as string;
   const elsewhere = new Harness(true, { ...extra, project: "p2" });
-  const foreign = as(elsewhere, "super-token", "POST", "/api/create_token", { name: "ci" }).body.token;
+  const there = (name: string, body: unknown) =>
+    as(elsewhere, "super-token", "POST", `/api/${name}`, body).body;
+  const foreign = there("create_token", { name: "ci" }).token;
+  const foreignSession = there("create_session", {
+    workspaceId: there("create_workspace", { name: "staging" }).id,
+  }).sessionId as string;
   const studioToken = mint({ workspaces: ["staging"] });
   const forged = (await studio()).mint({ workspaces: ["staging"] });
 
@@ -345,7 +353,7 @@ test("a host can tell some tokens won't be let in from the config alone, and nev
   assert.equal(studioKeyId(service.token), null);
 
   // Only the project knows that these won't do.
-  for (const token of [revoked.token, "abcdefghijkl.mnopqrstuvwxyzabcdefghij"]) {
+  for (const token of [revoked.token, ended]) {
     assert.equal(admitted(token), false);
     assert.equal(plausible(token), true);
   }
@@ -358,6 +366,10 @@ test("a host can tell some tokens won't be let in from the config alone, and nev
     ["another project's service token", foreign],
     ["a service token that's been altered", flipped],
     ["a service token that's too short", "cflx_abc"],
+    ["another project's session's token", foreignSession],
+    ["a session's token that's been altered", session.slice(0, -1) + (session.endsWith("0") ? "1" : "0")],
+    ["one with its signature left off", session.slice(0, -16)],
+    ["one that's made up", "abcdefghijkl.mnopqrstuvwxyzabcdefghij"],
     ["a Studio token that's expired", mint({ exp: 1 })],
     ["one that isn't valid yet", mint({ nbf: 5_000 })],
     ["one for another host", mint({ aud: "team-1:p2.localhost:7777" })],
@@ -373,5 +385,15 @@ test("a host can tell some tokens won't be let in from the config alone, and nev
     if (token !== null) assert.equal(admitted(token), false, what);
   }
   // Nothing's asked of a token where none is needed.
-  assert.equal(plausibleToken({ ...config, requireAuth: false }, null, { host: undefined, now: 0, studioKey: null }), true);
+  const at = { host: undefined, now: 0, studioKey: null };
+  assert.equal(plausibleToken({ ...config, requireAuth: false }, null, at), true);
+  // And an engine with no secret has nothing to sign a session's token with,
+  // so there's nothing to tell one by.
+  const unsigned = new Harness(true);
+  const open = as(unsigned, "super-token", "POST", "/api/create_session", {
+    workspaceId: as(unsigned, "super-token", "POST", "/api/create_workspace", { name: "staging" }).body.id,
+  }).body.sessionId as string;
+  assert.equal(open.split(".")[1]!.length, session.split(".")[1]!.length - 16);
+  assert.equal(as(unsigned, open, "GET", "/topics/workspaces").status, 200);
+  assert.equal(plausibleToken({ ...config, secret: null }, "made.up", at), true);
 });

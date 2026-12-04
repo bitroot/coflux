@@ -11,7 +11,7 @@
 
 import { ed25519Verify, equalBytes, hmacSha256 } from "./crypto.ts";
 import { base64UrlBytes, decodeBase64Url, sha256, toHex, utf8 } from "./hash.ts";
-import type { EngineConfig, State } from "./state.ts";
+import type { EngineConfig, Session, State } from "./state.ts";
 import { workspaceName } from "./workspaces.ts";
 import type { Json } from "./topics.ts";
 
@@ -95,10 +95,10 @@ export const parsePrincipal = (text: string | null | undefined): Json =>
 // elsewhere is turned away before it's looked up.
 const SERVICE_TOKEN = /^cflx_([0-9a-f]{32})([0-9a-f]{8})$/;
 
-function signature(config: EngineConfig, random: string): string {
-  const projectKey = hmacSha256(config.secret!, config.project ?? "");
-  return toHex(hmacSha256(projectKey, random).slice(0, 4));
-}
+const projectKey = (config: EngineConfig) => hmacSha256(config.secret!, config.project ?? "");
+
+const signature = (config: EngineConfig, random: string) =>
+  toHex(hmacSha256(projectKey(config), random).slice(0, 4));
 
 export const signToken = (state: State, random: string) => signature(state.config, random);
 
@@ -133,11 +133,47 @@ function serviceAccess(state: State, token: string): Access | null {
   };
 }
 
+// A session's token is `<id>.<secret>`. Where the engine has a secret of its
+// own, the secret is followed by a signature: the first 8 bytes of an HMAC over
+// the two with a key for this project, as hex. So one that's made up can be
+// told to be without the session being looked for, which is as far as a host
+// can go (see `plausibleToken`). An engine with no secret has nothing to sign
+// with, and its tokens are as they are.
+const SESSION_SIGNATURE_LENGTH = 16;
+
+const sessionSignature = (config: EngineConfig, externalId: string, secret: string) =>
+  toHex(hmacSha256(projectKey(config), `session\0${externalId}.${secret}`).slice(0, 8));
+
+export const sessionToken = (config: EngineConfig, externalId: string, secret: string) =>
+  `${externalId}.${secret}${config.secret ? sessionSignature(config, externalId, secret) : ""}`;
+
+// The session a token is for, and its secret, if it's signed as this engine's
+// are. Whether there's such a session, with that secret, is still to be seen.
+export function readSessionToken(
+  config: EngineConfig,
+  token: string | null,
+): { externalId: string; secret: string } | null {
+  const [externalId, rest, ...more] = (token ?? "").split(".");
+  if (!externalId || !rest || more.length > 0) return null;
+  if (!config.secret) return { externalId, secret: rest };
+  const secret = rest.slice(0, -SESSION_SIGNATURE_LENGTH);
+  const given = rest.slice(-SESSION_SIGNATURE_LENGTH);
+  if (!secret) return null;
+  const expected = sessionSignature(config, externalId, secret);
+  return equalBytes(utf8(expected), utf8(given)) ? { externalId, secret } : null;
+}
+
+// The live session a token is for, if it's one's.
+export function tokenSession(state: State, token: string | null): Session | null {
+  const read = readSessionToken(state.config, token);
+  const id = read && state.sessionIds.get(read.externalId);
+  const session = id == null ? undefined : state.sessions.get(id);
+  return session && sha256(read!.secret) === session.secretHash ? session : null;
+}
+
 function sessionAccess(state: State, token: string): Access | null {
-  const [externalId, secret] = token.split(".");
-  const id = state.sessionIds.get(externalId ?? "");
-  const session = id === undefined ? undefined : state.sessions.get(id);
-  if (!session || !secret || sha256(secret) !== session.secretHash) return null;
+  const session = tokenSession(state, token);
+  if (!session) return null;
   const name = workspaceName(state, session.workspaceId);
   return name === undefined ? null : { type: "session", workspaces: [name], principal: null };
 }
@@ -358,7 +394,7 @@ export function plausibleToken(
     case "service":
       return signedService(config, token) !== null;
     case "session":
-      return true;
+      return readSessionToken(config, token) !== null;
     case "super":
       return isSuper(config, token);
   }
