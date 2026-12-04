@@ -767,7 +767,8 @@ test("a queue entry says what it is, when it was made, assigned or is due, what 
       executeAfter: null,
       createdAt: 1000002,
       assignedAt: null,
-      dependencies: [],
+      // Ready, and waiting for the worker its pool has launched for it.
+      dependencies: [{ type: "workers", reason: "starting", pools: ["p"] }],
       requires: { gpu: ["h100"] },
     },
     "Rk5j:6:1": {

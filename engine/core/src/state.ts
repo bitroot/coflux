@@ -170,6 +170,8 @@ export interface Worker {
 export interface Launches {
   failures?: number;
   failedAt?: number;
+  // What the latest of those failures was.
+  error?: string;
   throttles?: number;
   holdUntil?: number;
   lifetimeMs?: number;
@@ -436,9 +438,19 @@ export class State {
     if (worker) this.touchWorkers(worker.workspaceId, worker.pool);
   }
 
+  // A pool's workers have changed. So may what's waiting for one have to wait
+  // on, which the queues say.
   touchWorkers(workspaceId: number, pool: string): void {
     const workspace = this.workspaces.get(workspaceId);
     if (workspace) this.topics.touch(`workspaces/${workspace.externalId}/pools/${pool}`);
+    this.topics.touchGroup(QUEUE_GROUP, "");
+  }
+
+  // The pool itself has: what it is, or how its launches are going.
+  touchPool(workspaceId: number, pool: string): void {
+    const workspace = this.workspaces.get(workspaceId);
+    if (workspace) this.topics.touch(`workspaces/${workspace.externalId}/pools`, pool);
+    this.touchWorkers(workspaceId, pool);
   }
 
   // Whether a workspace's work is being given out: not while it's paused, nor

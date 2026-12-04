@@ -205,6 +205,7 @@ function poolMatches(pool: Pool, requires: Tags): boolean {
 }
 
 function saveLaunches(state: State, pool: Pool, launches: Launches): void {
+  const failing = JSON.stringify(failingValue(pool));
   pool.launches = launches;
   state.sql.run(
     "UPDATE pools SET launches = ? WHERE workspace_id = ? AND name = ?",
@@ -212,6 +213,8 @@ function saveLaunches(state: State, pool: Pool, launches: Launches): void {
     pool.workspaceId,
     pool.name,
   );
+  // (A throttle's hold, or how long its workers live, isn't shown.)
+  if (JSON.stringify(failingValue(pool)) !== failing) state.touchPool(pool.workspaceId, pool.name);
 }
 
 const backoffMs = (failures: number) =>
@@ -221,12 +224,27 @@ const backoffMs = (failures: number) =>
 // workers failed at once: the launches of one pass fail together, so a
 // failure that lands while the pool is already backing off is part of the
 // one that started it.
-function recordFailure(state: State, pool: Pool | undefined): void {
+function recordFailure(state: State, pool: Pool | undefined, error: string): void {
   if (!pool) return;
   const now = state.now();
   const { failures = 0, failedAt = 0, lifetimeMs } = pool.launches;
   if (failures > 0 && now < failedAt + backoffMs(failures)) return;
-  saveLaunches(state, pool, { failures: failures + 1, failedAt: now, lifetimeMs });
+  saveLaunches(state, pool, { failures: failures + 1, failedAt: now, error, lifetimeMs });
+}
+
+// How a pool's launches are failing, as its topics say: how many times
+// running, what the latest was, and when it's next tried. Null for one that
+// isn't, which is every pool that has launched a worker that became ready
+// since it last failed.
+function failingValue(pool: Pool): Obj | null {
+  const { failures = 0, failedAt = 0, error } = pool.launches;
+  if (failures === 0) return null;
+  return { failures, error: error ?? null, retryAt: failedAt + backoffMs(failures) };
+}
+
+export function poolFailing(state: State, workspaceId: number, name: string): Obj | null {
+  const pool = state.pools.get(workspaceId)?.get(name);
+  return pool ? failingValue(pool) : null;
 }
 
 // Throttling says nothing's wrong with the pool, only that the launcher wants
@@ -343,7 +361,12 @@ function idleTimeoutMs(state: State, worker: Worker): number {
 // Whether a session may be given this execution, as far as its worker goes. A
 // launched worker can connect before its launch has landed, and isn't given
 // anything until it has, as only then is its expiry known.
-export function workerTakes(state: State, session: Session, queued: Queued, now: number): boolean {
+export function workerTakes(
+  state: State,
+  session: Session,
+  queued: Pick<Queued, "options">,
+  now: number,
+): boolean {
   if (session.workerId === null) return true;
   const worker = state.fleet.get(session.workerId);
   if (!worker || worker.state !== "active" || worker.data === null) return false;
@@ -700,7 +723,7 @@ function land(state: State, worker: Worker, result: LaunchResult): void {
     // Deactivating takes the worker, which is the pool's only record of having
     // tried, so the failure is counted first.
     if (result.error === "launch_throttled") recordThrottled(state, pool);
-    else recordFailure(state, pool);
+    else recordFailure(state, pool, result.error);
     deactivate(state, worker, result.error, result.detail ?? null);
     return;
   }
@@ -931,7 +954,7 @@ function sweep(state: State, worker: Worker, now: number): void {
     // would, and is stopped as a failure, however cleanly it then exits.
     if (worker.data !== null) {
       worker.lostError = lostReason(state, worker.sessionId);
-      if (worker.lostError) recordFailure(state, poolOf(state, worker));
+      if (worker.lostError) recordFailure(state, poolOf(state, worker), worker.lostError);
     }
     worker.sessionId = null;
     state.touchWorkers(worker.workspaceId, worker.pool);
@@ -940,7 +963,7 @@ function sweep(state: State, worker: Worker, now: number): void {
   // command or working directory typically, and counts against its pool as a
   // failed launch would.
   if (session?.readyDeadline != null && now > session.readyDeadline) {
-    recordFailure(state, poolOf(state, worker));
+    recordFailure(state, poolOf(state, worker), "no_targets");
     return deactivate(state, worker, "no_targets", null);
   }
   if (worker.data === null) {
@@ -1012,8 +1035,8 @@ export function polled(state: State, externalId: string, result: PollResult): vo
     // would otherwise be launched again, and fail again, straight away.
     const session = sessionOf(state, worker);
     const unready = session !== undefined && !ready(session);
-    if (result.error?.startsWith("launch_") || (result.error !== null && unready)) {
-      recordFailure(state, poolOf(state, worker));
+    if (result.error !== null && (result.error.startsWith("launch_") || unready)) {
+      recordFailure(state, poolOf(state, worker), result.error);
     }
     // One given up on for never becoming ready was stopped for it, so its
     // exit is whatever the stop made it, and what it was last waiting on says
@@ -1240,6 +1263,71 @@ function launchDueAt(pool: Pool, counts: Counts): number {
   const { failures = 0, failedAt = 0, holdUntil = 0 } = pool.launches;
   const backoff = failures > 0 ? failedAt + backoffMs(failures) : 0;
   return Math.max(interval, backoff, holdUntil);
+}
+
+// What an execution is waiting on where no worker can take it, as far as the
+// workspace's pools go, as the queue says it: a reason, and the pools it's
+// about. The pools that would take it are those that host its module, provide
+// what it requires, and take work as long as it may be; `busy` says there are
+// workers that would take it, with no room.
+//
+// - `starting`: a worker is on its way, or is about to be launched (at
+//   `retryAt`, if a pool is holding off).
+// - `failing`: launches are failing, the latest with `error`, and are next
+//   tried at `retryAt`.
+// - `full`: the pools have as many workers as they may.
+// - `busy`: there are only workers started some other way, and they're full.
+// - `disabled`: the pools that would take it are disabled.
+// - `too_long`: its timeout is past what the pools take.
+// - `requires`: pools host its module, but none provides what it requires.
+// - `none`: nothing hosts its module at all.
+export function poolsGate(
+  state: State,
+  queued: Pick<Queued, "workspaceId" | "module" | "options">,
+  busy: boolean,
+  now: number,
+): Json {
+  const gate = (reason: string, pools: Pool[], more: Obj = {}): Json => ({
+    type: "workers",
+    reason,
+    pools: pools.map((pool) => pool.name).sort(),
+    ...more,
+  });
+  const hosting = [...(state.pools.get(queued.workspaceId)?.values() ?? [])].filter(
+    (pool) => launcherOf(pool) !== null && hostsModule(pool, queued.module),
+  );
+  const matching = hosting.filter((pool) =>
+    poolMatches(pool, queued.options.effectiveRequires ?? {}),
+  );
+  const taking = matching.filter((pool) => withinMaxDuration(pool, queued.options.timeoutMs));
+  const enabled = taking.filter((pool) => !pool.disabled);
+  if (enabled.length === 0) {
+    if (busy) return gate("busy", []);
+    if (taking.length > 0) return gate("disabled", taking);
+    if (matching.length > 0) return gate("too_long", matching);
+    return hosting.length > 0 ? gate("requires", hosting) : gate("none", []);
+  }
+  const counts = poolCounts(state);
+  const count = (pool: Pool) => counts.get(pool) ?? EMPTY;
+  const starting = enabled.filter((pool) => count(pool).pending > 0);
+  if (starting.length > 0) return gate("starting", starting);
+  // Failing only if every pool that could launch for it is: one that isn't
+  // will.
+  const working = enabled.filter((pool) => failingValue(pool) === null);
+  if (working.length === 0) {
+    const [next] = enabled
+      .map((pool) => ({ pool, failing: failingValue(pool)! }))
+      .sort((a, b) => (a.failing["retryAt"] as number) - (b.failing["retryAt"] as number));
+    const { error, retryAt } = next!.failing;
+    return gate("failing", enabled, { error: error ?? null, retryAt: retryAt ?? null });
+  }
+  const open = working.filter((pool) => {
+    const max = poolSetting(pool, "maxWorkers");
+    return typeof max !== "number" || count(pool).active < max;
+  });
+  if (open.length === 0) return gate("full", working);
+  const dueAt = Math.min(...open.map((pool) => launchDueAt(pool, count(pool))));
+  return gate("starting", open, dueAt > now ? { retryAt: dueAt } : {});
 }
 
 // The earliest any worker needs looking at, for the timer.

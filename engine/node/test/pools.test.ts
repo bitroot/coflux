@@ -1274,6 +1274,78 @@ test("a worker that fails before it's ever ready counts against its pool, and on
   assert.equal(calls(harness, "launch").length, 1, "launched for at once");
 });
 
+test("what's waiting for a worker says why none has taken it", () => {
+  const { harness, workspace, create, update, request } = pools(["process"]);
+  const waiting = (id: string) => harness.get(`workspaces/${workspace}/queue`)[id].dependencies;
+  const gate = (reason: string, names: string[], more: Record<string, unknown> = {}) => [
+    { type: "workers", reason, pools: names, ...more },
+  ];
+  const submit = (o: Record<string, unknown> = {}) => harness.submit(workspace, "ok", o).executionId as string;
+
+  // Nothing hosts its module, then a pool that does, but not for what it requires.
+  const plain = submit();
+  const gpu = submit({ requires: { gpu: ["a100"] } });
+  assert.deepEqual(waiting(plain), gate("none", []));
+  create("cpu", { modules: ["test"], launcher: PROCESS, accepts: { tier: "x" }, launchPolicy: "demand" });
+  assert.deepEqual(waiting(plain), gate("requires", ["cpu"]));
+  update("cpu", { accepts: null, maxWorkers: 1, maxDurationMs: 60_000 });
+  assert.deepEqual(waiting(gpu), gate("requires", ["cpu"]));
+
+  // A worker's on its way for the first, and the pool may have no more.
+  const [launch] = calls(harness, "launch");
+  assert.deepEqual(waiting(plain), gate("starting", ["cpu"]));
+  harness.engine.launched(launch.worker, { ok: true, data: {} });
+  connectLaunched(harness, "w", workspace, launch);
+  assert.deepEqual(harness.executes("w"), [plain]);
+  const second = submit();
+  assert.deepEqual(waiting(second), gate("full", ["cpu"]));
+  // Nor does it take work that may go on longer than it allows.
+  const long = submit({ timeoutMs: 120_000 });
+  assert.deepEqual(waiting(long), gate("too_long", ["cpu"]));
+
+  // Disabled, it takes nothing: what was waiting on it is waiting on that.
+  request("disable_pool", { poolName: "cpu" });
+  assert.deepEqual(waiting(second), gate("disabled", ["cpu"]));
+  request("enable_pool", { poolName: "cpu" });
+  harness.finish("w", plain);
+  assert.deepEqual(harness.executes("w"), [plain, second]);
+
+  // One whose launches fail says what the latest was, and when it's next tried.
+  // (It accepts only what asks for it, so the long one is no work of its own.)
+  create("gpu", { modules: ["test"], launcher: PROCESS, accepts: { gpu: "a100" }, launchPolicy: "demand" });
+  const [failed] = calls(harness, "launch");
+  harness.engine.launched(failed.worker, { ok: false, error: "launch_image_not_found" });
+  assert.deepEqual(
+    waiting(gpu),
+    gate("failing", ["gpu"], { error: "launch_image_not_found", retryAt: harness.now + 5_000 }),
+  );
+  assert.deepEqual(harness.get(`workspaces/${workspace}/pools`).gpu.failing, {
+    failures: 1,
+    error: "launch_image_not_found",
+    retryAt: harness.now + 5_000,
+  });
+  // And once it's tried again, that a worker's starting.
+  harness.advance(5_000);
+  const [retried] = calls(harness, "launch");
+  assert.deepEqual(waiting(gpu), gate("starting", ["gpu"]));
+  harness.engine.launched(retried.worker, { ok: true, data: {} });
+  connectLaunched(harness, "g", workspace, retried);
+  assert.deepEqual(harness.executes("g"), [gpu]);
+  assert.ok(!("failing" in harness.get(`workspaces/${workspace}/pools`).gpu));
+});
+
+test("what's waiting for a worker that was started by hand says there's none with room, and nothing while paused", () => {
+  const { harness, workspace } = setup();
+  const waiting = (id: string) => harness.get(`workspaces/${workspace}/queue`)[id].dependencies;
+  harness.worker("a", workspace, ["ok"], { concurrency: 1 });
+  const first = harness.submit(workspace).executionId as string;
+  const second = harness.submit(workspace).executionId as string;
+  assert.deepEqual(waiting(first), []);
+  assert.deepEqual(waiting(second), [{ type: "workers", reason: "busy", pools: [] }]);
+  harness.post("pause_workspace", { workspaceId: workspace });
+  assert.deepEqual(waiting(second), []);
+});
+
 test("a pool's workers are replaced when what they're started with changes, and not when the rest does", () => {
   const { harness, workspace } = fleet({ launchPolicy: "demand", idleTimeoutMs: 600_000 });
   const update = (pool: Record<string, unknown>) =>

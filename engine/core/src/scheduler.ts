@@ -2,7 +2,7 @@
 
 import { resolvePin } from "./catalog.ts";
 import { startingCheckpoints } from "./checkpoints.ts";
-import { assigned, cappedTimeoutMs, workerTakes } from "./fleet.ts";
+import { assigned, cappedTimeoutMs, poolsGate, workerTakes } from "./fleet.ts";
 import { hold, holdBack } from "./limits.ts";
 import { started } from "./reuse.ts";
 import type { Queued, Session, State, StreamsConfig, Tags } from "./state.ts";
@@ -34,6 +34,28 @@ export function sessionFor(state: State, queued: Queued): Session | null {
     if (!best || session.running.size < best.running.size) best = session;
   }
   return best;
+}
+
+// What an execution that's ready to run is waiting on, where that's a worker:
+// why none is taking it (see `poolsGate`). Null where one could, which is only
+// so until it's given to it.
+export function workersGate(
+  state: State,
+  queued: Pick<Queued, "workspaceId" | "module" | "target" | "options">,
+): Json | null {
+  if (!state.gives(queued.workspaceId)) return null;
+  const key = targetKey(queued.workspaceId, queued.module, queued.target);
+  const requires = queued.options.effectiveRequires ?? {};
+  const now = state.now();
+  let busy = false;
+  for (const session of state.sessions.values()) {
+    if (session.conn === null || session.draining) continue;
+    if (!session.targets.has(key) || !canRun(session, requires)) continue;
+    if (!workerTakes(state, session, queued, now)) continue;
+    if (session.concurrency > 0 && session.running.size >= session.concurrency) busy = true;
+    else return null;
+  }
+  return poolsGate(state, queued, busy, now);
 }
 
 // Limits are checked before a worker is looked for, so that what's held back by

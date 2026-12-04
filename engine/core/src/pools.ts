@@ -7,7 +7,13 @@
 // saved, rather than found out when it's used.
 
 import { principalJson } from "./auth.ts";
-import { forgetFailures, refreshPool, retireWorkers, workersValue } from "./fleet.ts";
+import {
+  forgetFailures,
+  poolFailing,
+  refreshPool,
+  retireWorkers,
+  workersValue,
+} from "./fleet.ts";
 import { sha256 } from "./hash.ts";
 import { secretExists, validSecretName } from "./secrets.ts";
 import type { State } from "./state.ts";
@@ -526,6 +532,7 @@ export const POOLS = `
     AND v.definition IS NOT NULL`;
 
 interface PoolRow {
+  workspace_id: number;
   name: string;
   version: number;
   definition: string;
@@ -590,9 +597,7 @@ function deletePool(state: State, workspaceId: number, name: string): void {
 
 function touchPool(state: State, workspaceId: number, name: string): void {
   refreshPool(state, workspaceId, name);
-  const workspace = state.workspaces.get(workspaceId)!.externalId;
-  state.topics.touch(`workspaces/${workspace}/pools`, name);
-  state.topics.touch(`workspaces/${workspace}/pools/${name}`);
+  state.touchPool(workspaceId, name);
 }
 
 // What a pool's workers are started with: how they're launched, the modules
@@ -761,8 +766,9 @@ export function parsePools(state: State, value: Json | undefined): Parsed<{ [nam
 }
 
 // As the topics show a pool.
-function poolValue(row: PoolRow): Json {
+function poolValue(state: State, row: PoolRow): Json {
   const { modules, provides, accepts, launcher, ...settings } = readDefinition(row.definition);
+  const failing = poolFailing(state, row.workspace_id, row.name);
   return {
     modules: modules ?? [],
     provides: provides ?? {},
@@ -772,6 +778,8 @@ function poolValue(row: PoolRow): Json {
     // Which of its versions this is, to tell a worker from an earlier one by.
     version: row.version,
     ...settings,
+    // Only while its launches are failing.
+    ...(failing ? { failing } : {}),
   };
 }
 
@@ -782,13 +790,13 @@ export function poolsTopic(state: State, workspace: string) {
       const id = liveWorkspaceId(state, workspace);
       if (id === undefined) return undefined;
       const value: Obj = {};
-      for (const row of poolRows(state, id)) value[row.name] = poolValue(row);
+      for (const row of poolRows(state, id)) value[row.name] = poolValue(state, row);
       return value;
     },
     part: (name: string) => {
       const id = liveWorkspaceId(state, workspace);
       const row = id === undefined ? undefined : poolRow(state, id, name);
-      return row && poolValue(row);
+      return row && poolValue(state, row);
     },
   };
 }
@@ -802,7 +810,7 @@ export function poolTopic(state: State, workspace: string, name: string) {
       const id = liveWorkspaceId(state, workspace);
       if (id === undefined) return undefined;
       const row = poolRow(state, id, name);
-      return { pool: row ? poolValue(row) : null, workers: workersValue(state, id, name) };
+      return { pool: row ? poolValue(state, row) : null, workers: workersValue(state, id, name) };
     },
   };
 }

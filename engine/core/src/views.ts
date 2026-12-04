@@ -8,6 +8,7 @@ import { sessionWorker } from "./fleet.ts";
 import { inputValue, isInputId, readInput, workspaceInputs } from "./inputs.ts";
 import { runResult } from "./lifecycle.ts";
 import { gatesFor } from "./limits.ts";
+import { workersGate } from "./scheduler.ts";
 import { manifest, manifests } from "./manifests.ts";
 import { executionSource, groupSource, runSource, stepsSource } from "./runtopics.ts";
 import { poolTopic, poolsTopic } from "./pools.ts";
@@ -150,6 +151,18 @@ function queueValue(state: State, workspace: string): Json | undefined {
   const ws = liveWorkspace(state, workspace);
   if (!ws) return undefined;
   const value: { [id: string]: Json } = {};
+  // What's waiting for a worker is mostly many of the same thing, waiting for
+  // the same reason, which is worked out once for each.
+  const workers = new Map<string, Json | null>();
+  const waitingOnWorkers = (module: string, target: string, options: StepOptions) => {
+    const key = JSON.stringify([module, target, options.effectiveRequires, options.timeoutMs]);
+    let gate = workers.get(key);
+    if (gate === undefined) {
+      gate = workersGate(state, { workspaceId: ws.id, module, target, options });
+      workers.set(key, gate);
+    }
+    return gate;
+  };
   for (const row of state.sql.all<{
     run_id: number;
     step: number;
@@ -197,6 +210,12 @@ function queueValue(state: State, workspace: string): Json | undefined {
     if (ready) dependencies.push(...gatesFor(state, id, { workspaceId: ws.id, options }));
     // As is everything that's ready, while the project's on hold.
     if (ready && state.hold) dependencies.push({ type: "hold", reason: state.hold.reason });
+    // What's left is waiting to be given to a worker, which says why none has
+    // taken it, unless one's about to.
+    if (ready && dependencies.length === 0) {
+      const gate = waitingOnWorkers(row.module, row.target, options);
+      if (gate) dependencies.push(gate);
+    }
     value[id] = {
       module: row.module,
       target: row.target,

@@ -642,6 +642,27 @@ the rest of the pool; the pool launches another if there's work waiting.
 it has been asked to stop. A worker in a disabled pool can't be undrained: the
 pool drains it again.
 
+### When work isn't being taken
+
+`coflux queue` says what each execution that's ready to run is waiting on.
+Where that's a worker, it says why none has taken it:
+
+| Waiting on | Meaning |
+|---|---|
+| a worker starting | A pool has launched a worker for it, or is about to |
+| pool failing | Every pool that would take it is failing to launch workers. The latest error is shown, and when it's next tried: failures back off, from 5 seconds |
+| pool at its worker limit | The pool has its `maxWorkers`, and none has room |
+| pool disabled | The only pools that would take it are disabled |
+| timeout longer than the pool takes | Its timeout is past the pool's `maxDuration` |
+| no pool provides what it requires | Pools host its module, but none meets its `requires` |
+| no pool or worker hosts it | No pool covers its module, and no worker hosting it is connected |
+| a worker with room | Workers started by hand host it, and all are busy |
+
+A pool that's failing says so in `coflux pools list` and `coflux pools get`,
+and `coflux pools launches mypool <worker-id>` shows what a failed worker
+printed. Changing or enabling a pool tries it again at once, rather than
+leaving it to wait out its backoff.
+
 ### Checking a pool
 
 `coflux pools check` asks the engine to find out whether a pool could launch a
