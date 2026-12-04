@@ -1455,6 +1455,23 @@ test("a pool that's changed or enabled is tried again at once, whatever it had f
   assert.equal(calls(harness, "launch").length, 1);
 });
 
+test("a pool that launches one worker at a time is tried at once when it's changed, however lately it launched one", () => {
+  const { harness, workspace } = fleet();
+  harness.submit(workspace);
+  const [launch] = calls(harness, "launch");
+  harness.engine.launched(launch.worker, { ok: true, data: {} });
+  calls(harness, "poll");
+  harness.engine.polled(launch.worker, { status: "exited", error: "exit_code:1", logs: null });
+  harness.advance(5_000);
+  assert.equal(calls(harness, "launch").length, 0, "ten seconds from its last, though its backoff is over");
+  harness.post("update_pool", {
+    workspaceId: workspace,
+    poolName: "p",
+    pool: { launcher: { directory: "/srv" } },
+  });
+  assert.equal(calls(harness, "launch").length, 1);
+});
+
 // Checking
 
 test("a pool is checked by its launcher with what a launch would be, less a session, afresh each time, and launches nothing", () => {

@@ -271,7 +271,10 @@ function clearFailures(state: State, pool: Pool | undefined): void {
 // A pool that's been changed, or enabled, may well have been put right, so
 // it's tried again at once rather than left to wait out its failures.
 export function forgetFailures(state: State, workspaceId: number, name: string): void {
-  clearFailures(state, state.pools.get(workspaceId)?.get(name));
+  const pool = state.pools.get(workspaceId)?.get(name);
+  // Nor is it left to wait out the time since it last launched one.
+  if (pool) pool.launchedAt = null;
+  clearFailures(state, pool);
 }
 
 // Sessions
