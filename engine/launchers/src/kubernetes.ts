@@ -237,9 +237,13 @@ export class KubernetesLauncher implements WorkerLauncher {
       return { status: "exited", error, logs };
     }
     // No terminal condition yet: a container can be stuck in a way a job never
-    // reports (an image that can't be pulled, a bad config).
+    // reports (an image that can't be pulled, a bad config). Its job would go
+    // on trying for good, so it's deleted, and the worker is only said to have
+    // gone once it has been: until then it's still there, waiting.
     const waiting = pod && terminalWaiting(pod);
-    if (waiting) return { status: "exited", error: podError(waiting.reason), logs: waiting.message };
+    if (waiting && (await this.stop(data, launcher)).ok) {
+      return { status: "exited", error: podError(waiting.reason), logs: waiting.message };
+    }
     const detail = pod ? pendingDetail(pod) : "no pod yet";
     return detail ? { status: "running", detail } : { status: "running" };
   }

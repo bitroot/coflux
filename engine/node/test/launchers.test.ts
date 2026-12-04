@@ -301,6 +301,44 @@ test("a pod that can't be scheduled is running and says why, and one that's evic
   });
 });
 
+test("a pod whose image can't be pulled has its job deleted, and has only gone once that's done", async () => {
+  const pod = {
+    metadata: { name: "pod-1" },
+    status: {
+      phase: "Pending",
+      conditions: [{ type: "PodScheduled", status: "True" }],
+      containerStatuses: [
+        { state: { waiting: { reason: "ImagePullBackOff", message: 'Back-off pulling image "worker:9"' } } },
+      ],
+    },
+  };
+  let deleting = 403;
+  const { http, requests } = stub(async (request) => {
+    if (request.method === "DELETE") return { status: deleting, body: "{}" };
+    if (request.url.includes("/jobs/")) return { status: 200, body: '{"status": {}}' };
+    return { status: 200, body: JSON.stringify({ items: [pod] }) };
+  });
+  const k8s = new KubernetesLauncher(http);
+  const launcher = { type: "kubernetes", image: "worker:9", apiServer: "https://k8s.example.com/" };
+  const data = { jobName: "coflux-p-abc", namespace: "work" };
+  // The job would go on trying to pull, so while it's there, so is the worker.
+  assert.deepEqual(await k8s.poll(data, launcher), {
+    status: "running",
+    detail: 'ImagePullBackOff: Back-off pulling image "worker:9"',
+  });
+  deleting = 200;
+  assert.deepEqual(await k8s.poll(data, launcher), {
+    status: "exited",
+    error: "image_pull_error",
+    logs: 'Back-off pulling image "worker:9"',
+  });
+  const deleted = requests.filter((r) => r.method === "DELETE").map((r) => r.url);
+  assert.deepEqual(deleted, [
+    "https://k8s.example.com/apis/batch/v1/namespaces/work/jobs/coflux-p-abc?propagationPolicy=Background",
+    "https://k8s.example.com/apis/batch/v1/namespaces/work/jobs/coflux-p-abc?propagationPolicy=Background",
+  ]);
+});
+
 test("a Kubernetes pool is checked by creating its job as a dry run, which says why it would be refused", async () => {
   let answer = { status: 201, body: '{"metadata": {"name": "coflux-p-abc"}}' };
   const { http, requests } = stub(async () => answer);
