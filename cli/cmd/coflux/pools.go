@@ -200,6 +200,9 @@ func runPoolsGet(cmd *cobra.Command, args []string) error {
 		if dockerHost := getString(launcher, "dockerHost"); dockerHost != "" {
 			fmt.Printf("Docker host: %s\n", dockerHost)
 		}
+		if mode := getString(launcher, "networkMode"); mode != "" {
+			fmt.Printf("Network mode: %s\n", mode)
+		}
 		if ns := getString(launcher, "namespace"); ns != "" {
 			fmt.Printf("Namespace: %s\n", ns)
 		}
@@ -221,6 +224,30 @@ func runPoolsGet(cmd *cobra.Command, args []string) error {
 		}
 		if secret := getString(launcher, "tokenSecret"); secret != "" {
 			fmt.Printf("Token secret: %s\n", secret)
+		}
+		if caCert := getString(launcher, "caCert"); caCert != "" {
+			fmt.Printf("CA certificate: %s\n", caCert)
+		}
+		if secrets := getStringSlice(launcher, "imagePullSecrets"); len(secrets) > 0 {
+			fmt.Printf("Image pull secrets: %s\n", strings.Join(secrets, ", "))
+		}
+		if deadline := getFloat64(launcher, "activeDeadlineSeconds"); deadline > 0 {
+			fmt.Printf("Active deadline: %ds\n", int(deadline))
+		}
+		printSettings("Resources", launcher["resources"])
+		printSettings("Node selector", launcher["nodeSelector"])
+		printSettings("Labels", launcher["labels"])
+		printSettings("Annotations", launcher["annotations"])
+		for _, field := range []struct{ name, key string }{
+			{"Tolerations", "tolerations"},
+			{"Host aliases", "hostAliases"},
+			{"Volumes", "volumes"},
+			{"Volume mounts", "volumeMounts"},
+		} {
+			if items, ok := launcher[field.key].([]any); ok && len(items) > 0 {
+				encoded, _ := json.Marshal(items)
+				fmt.Printf("%s: %s\n", field.name, encoded)
+			}
 		}
 		if function := getString(launcher, "function"); function != "" {
 			fmt.Printf("Function: %s\n", function)
@@ -293,6 +320,27 @@ func runPoolsGet(cmd *cobra.Command, args []string) error {
 	}
 
 	return nil
+}
+
+// printSettings prints a launcher setting that's a map, a line for each of
+// its values, named as it would be on --set (resources.limits.memory).
+func printSettings(title string, value any) {
+	settings, ok := value.(map[string]any)
+	if !ok || len(settings) == 0 {
+		return
+	}
+	fmt.Printf("%s:\n", title)
+	printSettingLines("", settings)
+}
+
+func printSettingLines(prefix string, settings map[string]any) {
+	for _, key := range sortedKeys(settings) {
+		if nested, ok := settings[key].(map[string]any); ok {
+			printSettingLines(prefix+key+".", nested)
+		} else {
+			fmt.Printf("  %s%s=%v\n", prefix, key, settings[key])
+		}
+	}
 }
 
 // pools launches
@@ -407,6 +455,11 @@ func buildWorkerRows(workers map[string]any) []workerRow {
 			continue
 		}
 		status, errMsg, ts := workerStatus(w)
+		// What the launcher last said of one that's still going (what its
+		// pod is waiting on, say), where there's no error to show.
+		if errMsg == "" && getFloat64(w, "deactivatedAt") == 0 {
+			errMsg = firstLine(getString(w, "detail"), 100)
+		}
 		rows = append(rows, workerRow{id: id, status: status, error: errMsg, ts: ts})
 	}
 	// Sort by timestamp descending (most recent first)
@@ -559,12 +612,30 @@ func runPoolsLaunchDetail(cmd *cobra.Command, poolName, workerID string) error {
 	if connected, ok := w["connected"].(bool); ok {
 		fmt.Printf("Connected:      %v\n", connected)
 	}
+	if session := getString(w, "sessionId"); session != "" {
+		fmt.Printf("Session:        %s\n", session)
+	}
+	if executions, ok := w["executions"].(float64); ok {
+		fmt.Printf("Executions:     %d\n", int(executions))
+	}
+	if detail := getString(w, "detail"); detail != "" {
+		fmt.Printf("Detail:         %s\n", detail)
+	}
 
 	if logs, _ := w["logs"].(string); logs != "" {
 		fmt.Printf("\nLogs:\n%s%s%s\n", colorDim, logs, colorReset)
 	}
 
 	return nil
+}
+
+// firstLine is the first line of some text, cut to a length that fits a row.
+func firstLine(text string, max int) string {
+	line, _, _ := strings.Cut(text, "\n")
+	if runes := []rune(line); len(runes) > max {
+		return string(runes[:max-1]) + "…"
+	}
+	return line
 }
 
 func formatMillis(ms int64) string {
@@ -2273,8 +2344,12 @@ func formatTagSet(set map[string]any) string {
 }
 
 func getAnySlice(m map[string]any, key string) []any {
-	if v, ok := m[key].([]any); ok {
+	switch v := m[key].(type) {
+	case []any:
 		return v
+	case []string:
+		// (As a pool read from a file has its modules)
+		return toAnySlice(v)
 	}
 	return nil
 }

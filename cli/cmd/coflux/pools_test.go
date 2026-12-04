@@ -83,6 +83,31 @@ func TestSetNestsResourcesAndKeepsDotsInNames(t *testing.T) {
 	}
 }
 
+func TestWorkerRowsSayWhatALiveWorkerIsWaitingOn(t *testing.T) {
+	rows := buildWorkerRows(map[string]any{
+		"waiting": map[string]any{
+			"startingAt": float64(1), "startedAt": float64(3),
+			"detail": "ErrImagePull: failed to pull\nand unpack",
+		},
+		"failed": map[string]any{
+			"startingAt": float64(1), "startedAt": float64(2), "deactivatedAt": float64(2),
+			"error": "image_pull_error", "detail": "ErrImagePull: failed to pull",
+		},
+	})
+	got := [][2]string{{rows[0].status, rows[0].error}, {rows[1].status, rows[1].error}}
+	want := [][2]string{{"started", "ErrImagePull: failed to pull"}, {"failed", "image_pull_error"}}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("rows = %v, want %v", got, want)
+	}
+}
+
+func TestModulesReadFromAFileAreListed(t *testing.T) {
+	got := getAnySlice(map[string]any{"modules": []string{"a", "b"}}, "modules")
+	if want := []any{"a", "b"}; !reflect.DeepEqual(got, want) {
+		t.Errorf("modules = %v, want %v", got, want)
+	}
+}
+
 func TestTOMLImportAcceptsOldEngineHostNames(t *testing.T) {
 	got := tomlLauncherToAPI(map[string]any{
 		"type":          "docker",
