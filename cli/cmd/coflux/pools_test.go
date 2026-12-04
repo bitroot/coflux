@@ -60,6 +60,29 @@ func TestUnsetAcceptsOldEngineHostName(t *testing.T) {
 	}
 }
 
+func TestSetNestsResourcesAndKeepsDotsInNames(t *testing.T) {
+	ops, err := collectFieldOps(fieldOpsCmd(t,
+		"--set", "resources.memory=1Gi",
+		"--set", "resources.limits.memory=2Gi",
+		"--set", "resources.limits.cpu=2",
+		"--set", "annotations.prometheus.io/scrape=true",
+	))
+	if err != nil {
+		t.Fatal(err)
+	}
+	launcher := applyOps(ops, true)["launcher"]
+	want := map[string]any{
+		"resources": map[string]any{
+			"memory": "1Gi",
+			"limits": map[string]any{"memory": "2Gi", "cpu": float64(2)},
+		},
+		"annotations": map[string]any{"prometheus.io/scrape": true},
+	}
+	if !reflect.DeepEqual(launcher, want) {
+		t.Errorf("launcher = %v, want %v", launcher, want)
+	}
+}
+
 func TestTOMLImportAcceptsOldEngineHostNames(t *testing.T) {
 	got := tomlLauncherToAPI(map[string]any{
 		"type":          "docker",

@@ -775,6 +775,13 @@ var mapSubkeyFields = map[string]bool{
 	"resources":          true,
 }
 
+// nestedSubkeyFields lists those whose sub-keys are paths in turn
+// (resources.limits.memory). The others' are names, which can have dots of
+// their own (annotations.prometheus.io/scrape).
+var nestedSubkeyFields = map[string]bool{
+	"resources": true,
+}
+
 // isValidFieldName checks if a field name (possibly with dotted prefix) is valid.
 func isValidFieldName(name string) bool {
 	if poolTopLevelFields[name] || launcherFields[name] {
@@ -918,12 +925,24 @@ func applyOps(ops []poolFieldOp, includeLauncher bool) map[string]any {
 			if !ok {
 				m = make(map[string]any)
 			}
+			launcher[base] = m
+			if nestedSubkeyFields[base] {
+				path := strings.Split(sub, ".")
+				for _, part := range path[:len(path)-1] {
+					next, ok := m[part].(map[string]any)
+					if !ok {
+						next = make(map[string]any)
+						m[part] = next
+					}
+					m = next
+				}
+				sub = path[len(path)-1]
+			}
 			if op.action == "set" {
 				m[sub] = op.value
 			} else {
 				m[sub] = nil
 			}
-			launcher[base] = m
 		} else {
 			// Launcher-level field
 			hasLauncher = true
