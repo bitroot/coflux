@@ -132,6 +132,35 @@ const awsCredentials: Check = (value) => {
   return null;
 };
 
+// What a Kubernetes worker's container is given: `cpu` and `memory` to request,
+// a `gpu` count, and `limits` on CPU and memory. Each is a Kubernetes quantity,
+// as a string or a number. Nothing else is taken, as the launcher would leave
+// it out without saying so: Kubernetes' own `requests`, for one.
+const RESOURCES = ["cpu", "memory", "gpu"];
+const RESOURCE_LIMITS = ["cpu", "memory"];
+
+const quantity: Check = (value) =>
+  (typeof value === "string" && value !== "") || typeof value === "number" ? null : "invalid";
+
+const quantities = (value: Json, names: string[]): Json | null => {
+  if (!isObj(value)) return "invalid";
+  for (const [name, given] of Object.entries(value)) {
+    if (!names.includes(name)) return { [name]: "unknown_field" };
+    const reason = quantity(given);
+    if (reason) return { [name]: reason };
+  }
+  return null;
+};
+
+const kubernetesResources: Check = (value) => {
+  if (!isObj(value)) return "invalid";
+  const { limits, ...requests } = value;
+  const reason = quantities(requests, RESOURCES);
+  if (reason || limits === undefined) return reason;
+  const limited = quantities(limits, RESOURCE_LIMITS);
+  return limited && { limits: limited };
+};
+
 // [field, check, required]. Order is the order errors are reported in.
 type Spec = [string, Check, boolean?][];
 
@@ -155,7 +184,7 @@ const SPECS: { [type: string]: Spec } = {
     ["tolerations", list()],
     ["imagePullSecrets", stringList()],
     ["hostAliases", list()],
-    ["resources", object],
+    ["resources", kubernetesResources],
     ["labels", envMap(false)],
     ["annotations", envMap(false)],
     ["activeDeadlineSeconds", integer(1)],

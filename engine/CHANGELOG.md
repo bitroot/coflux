@@ -40,6 +40,7 @@ Changes:
 - Sets secrets for workspace patterns (`workspaces`, replacing `scope`), the nearest pattern winning. Setting one needs access to every pattern given.
 - Sets several secrets in one request (`set_secrets`, replacing `set_secret`), so that values that change together, such as a key's ID and its secret, are never seen half changed.
 - Names a pool's AWS credentials as a secret for each part (`credentialsSecrets`, with `accessKeyId` and `secretAccessKey`), replacing `credentialsSecret` and its JSON value.
+- Refuses a Kubernetes pool's `resources` that have anything but `cpu`, `memory`, `gpu` and `limits` (of `cpu` and `memory`), which were taken before and then left out of the pod: `requests`, for one.
 - Gives workspace patterns one meaning everywhere: `name`, `name/*` (at any depth), or `*`.
 - Checks requests before acting on them, refusing a missing or wrongly typed field with `400 bad_request`.
 - Limits request bodies to 16 MiB, and closes a topic connection that falls more than 8 MiB behind.

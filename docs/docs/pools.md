@@ -99,12 +99,23 @@ coflux pools create mypool --type kubernetes \
 | `nodeSelector` | Node selection labels |
 | `tolerations` | Pod tolerations |
 | `hostAliases` | Host aliases for pods |
-| `resources` | CPU/memory/GPU requests and limits |
+| `resources` | What each worker's container is given: `cpu` and `memory` to request, a `gpu` count, and `limits` on `cpu` and `memory` (see below) |
 | `labels` | Custom pod labels |
 | `annotations` | Custom pod annotations |
 | `activeDeadlineSeconds` | Job timeout in seconds |
 | `volumes` | Kubernetes volume definitions |
 | `volumeMounts` | Volume mounts in container |
+
+`resources` has a shape of its own, rather than a container's `requests`
+and `limits`: `cpu` and `memory` are what's requested, `gpu` is a number
+of `nvidia.com/gpu` (requested, and limited to the same), and `limits`
+holds the limits on `cpu` and `memory`. Each is a Kubernetes quantity:
+
+```bash
+coflux pools update mypool \
+  --set resources.cpu=500m --set resources.memory=1Gi \
+  --set resources.limits.memory=2Gi
+```
 
 #### ECS launcher
 

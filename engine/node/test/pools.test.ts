@@ -733,7 +733,29 @@ test("a patch can set any of its launcher type's settings, and is checked as the
   );
   assert.deepEqual(update("p", { launcher: { image: "x".repeat(201) } }), refused({ "pool.launcher.image": "too_long" }));
   assert.deepEqual(update("p", { launcher: { labels: { team: 1 } } }), refused({ "pool.launcher.labels": "invalid" }));
+  // Resources are the launcher's own few, so that nothing is taken and then
+  // left out: Kubernetes' own shape, for one.
+  const resources = (given: unknown) => update("p", { launcher: { resources: given } });
+  assert.deepEqual(
+    resources({ requests: { memory: "64Mi" }, limits: { memory: "256Mi" } }),
+    refused({ "pool.launcher.resources.requests": "unknown_field" }),
+  );
+  assert.deepEqual(
+    resources({ "limits.memory": "256Mi" }),
+    refused({ "pool.launcher.resources.limits.memory": "unknown_field" }),
+  );
+  assert.deepEqual(
+    resources({ limits: { gpu: 1 } }),
+    refused({ "pool.launcher.resources.limits.gpu": "unknown_field" }),
+  );
+  assert.deepEqual(resources({ limits: "1Gi" }), refused({ "pool.launcher.resources.limits": "invalid" }));
+  assert.deepEqual(resources({ memory: true }), refused({ "pool.launcher.resources.memory": "invalid" }));
+  assert.deepEqual(resources({ cpu: "" }), refused({ "pool.launcher.resources.cpu": "invalid" }));
   assert.deepEqual(read("p").launcher, { ...k8s, ...settings }, "left as it was");
+  const taken = { cpu: "500m", memory: "64Mi", gpu: 1, limits: { cpu: 2, memory: "256Mi" } };
+  assert.equal(resources(taken).status, 204);
+  assert.deepEqual(read("p").launcher.resources, taken);
+  assert.equal(resources(null).status, 204);
   assert.equal(update("p", { launcher: { labels: null } }).status, 204);
   assert.ok(!("labels" in read("p").launcher));
 });
