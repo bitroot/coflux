@@ -324,6 +324,11 @@ func (c *Client) GetPool(ctx context.Context, workspaceID, pool string) (map[str
 	if p, ok := result["pool"].(map[string]any); ok {
 		return p, nil
 	}
+	// A pool that's been deleted still has a topic, for the workers it had,
+	// with no pool in it.
+	if _, ok := result["pool"]; ok {
+		return nil, errors.New("not_found")
+	}
 	return result, nil
 }
 

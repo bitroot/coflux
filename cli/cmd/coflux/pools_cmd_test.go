@@ -152,6 +152,15 @@ func TestPoolsGetOfAPoolThatIsntThereIsAnError(t *testing.T) {
 	if run.err == nil || run.err.Error() != "failed to get pool 'nope': not_found" {
 		t.Errorf("err = %v", run.err)
 	}
+	// Nor is one that's been deleted, whose workers are still told of.
+	engine.Topic("workspaces/"+capturedWorkspace+"/pools/gone", map[string]any{
+		"pool":    nil,
+		"workers": map[string]any{"w1": map[string]any{"deactivatedAt": 1}},
+	})
+	run = runCLI(t, engine, "pools", "get", "gone")
+	if run.err == nil || run.err.Error() != "failed to get pool 'gone': not_found" {
+		t.Errorf("err = %v", run.err)
+	}
 }
 
 func TestPoolsCreateSendsThePool(t *testing.T) {

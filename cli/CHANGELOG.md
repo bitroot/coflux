@@ -52,6 +52,7 @@ Fixes:
 - Shows the settings `pools get` left out (a Kubernetes pool's CA certificate, resources, labels, annotations and the rest, and a Docker pool's network mode), and a worker's session, execution count and what its launcher last said of it in `pools launches`.
 - Lists a new pool's modules in the plan `pools import` prints.
 - Keeps a value set under `env`, `labels`, `annotations` or `nodeSelector` as text (`--set env.PORT=8080`), which was sent as a number or a boolean when it looked like one, and refused.
+- Says a deleted pool isn't found in `pools get`, rather than printing an empty one.
 
 ## 0.12.0
 
