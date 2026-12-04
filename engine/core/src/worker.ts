@@ -124,6 +124,18 @@ export function namedRuns(message: WorkerMessage): { reads: string[]; writes: st
   }
 }
 
+// The list of these targets, which is kept once however many sessions say it
+// (see `target_sets`): the one there is, or a new one.
+function targetSet(state: State, targets: Set<string>): number {
+  const list = JSON.stringify([...targets]);
+  const found = state.sql.get<{ id: number }>("SELECT id FROM target_sets WHERE targets = ?", list);
+  if (found) return found.id;
+  return state.sql.get<{ id: number }>(
+    "INSERT INTO target_sets (targets) VALUES (?) RETURNING id",
+    list,
+  )!.id;
+}
+
 export function workerMessage(state: State, session: Session, message: WorkerMessage): void {
   const { params } = message;
   const conn = session.conn!;
@@ -134,18 +146,22 @@ export function workerMessage(state: State, session: Session, message: WorkerMes
   switch (message.request) {
     case "declare_targets": {
       const declared = params[0] as Record<string, Record<string, string[]>>;
+      // In order, so that the same targets are the same list however a worker
+      // came to say them.
       session.targets = new Set(
-        Object.entries(declared).flatMap(([module, byType]) =>
-          Object.values(byType).flatMap((names) =>
-            names.map((name) => targetKey(session.workspaceId, module, name)),
-          ),
-        ),
+        Object.entries(declared)
+          .flatMap(([module, byType]) =>
+            Object.values(byType).flatMap((names) =>
+              names.map((name) => targetKey(session.workspaceId, module, name)),
+            ),
+          )
+          .sort(),
       );
       session.concurrency = (params[1] as number) ?? 0;
       targetsDeclared(state, session);
       state.sql.run(
-        "UPDATE sessions SET targets = ?, concurrency = ?, idle_at = ? WHERE id = ?",
-        JSON.stringify([...session.targets]),
+        "UPDATE sessions SET target_set_id = ?, concurrency = ?, idle_at = ? WHERE id = ?",
+        targetSet(state, session.targets),
         session.concurrency,
         session.idleAt,
         session.id,

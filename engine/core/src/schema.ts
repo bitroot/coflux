@@ -633,4 +633,25 @@ export const migrations: readonly string[] = [
   -- from the session it ran in, long after either is live.
   CREATE INDEX workers_session ON workers (session_id);
   `,
+  `
+  -- What sessions have said they can run, each list kept once. Every worker
+  -- started from the same code says the same, and a list can be thousands of
+  -- bytes where the rest of a session is a few hundred, which matters as
+  -- sessions are kept. A list is its targets' keys in order, as JSON, and is
+  -- found by that, which only happens when a session says what it can run.
+  -- One that hasn't yet has none.
+  CREATE TABLE target_sets (
+    id INTEGER PRIMARY KEY,
+    targets TEXT NOT NULL UNIQUE
+  ) STRICT;
+
+  INSERT INTO target_sets (targets)
+  SELECT DISTINCT targets FROM sessions WHERE targets IS NOT NULL;
+
+  ALTER TABLE sessions ADD COLUMN target_set_id INTEGER REFERENCES target_sets;
+  UPDATE sessions
+  SET target_set_id = (SELECT t.id FROM target_sets t WHERE t.targets = sessions.targets)
+  WHERE targets IS NOT NULL;
+  ALTER TABLE sessions DROP COLUMN targets;
+  `,
 ];

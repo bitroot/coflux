@@ -465,11 +465,11 @@ export function loadFleet(state: State): void {
 // far as being ready: it never connected, or went before saying what it can
 // run. Null for one that was ready, which is stopped as any other would be.
 function lostReason(state: State, sessionId: number): string | null {
-  const row = state.sql.get<{ activated_at: number | null; targets: string | null }>(
-    "SELECT activated_at, targets FROM sessions WHERE id = ?",
+  const row = state.sql.get<{ activated_at: number | null; target_set_id: number | null }>(
+    "SELECT activated_at, target_set_id FROM sessions WHERE id = ?",
     sessionId,
   );
-  if (!row || row.targets !== null) return null;
+  if (!row || row.target_set_id !== null) return null;
   return row.activated_at === null ? "not_connected" : "disconnected";
 }
 

@@ -177,10 +177,12 @@ export class Engine {
       created_at: number;
       created_by: string | null;
     }>(
-      `SELECT id, external_id, secret_hash, workspace_id, provides, accepts, targets, concurrency,
-         activation_timeout_ms, reconnection_timeout_ms, activated_at,
-         disconnected_at, seen_at, executions, idle_at, draining_at, created_at, created_by
-       FROM sessions WHERE expired_at IS NULL`,
+      `SELECT s.id, s.external_id, s.secret_hash, s.workspace_id, s.provides, s.accepts,
+         t.targets, s.concurrency, s.activation_timeout_ms, s.reconnection_timeout_ms,
+         s.activated_at, s.disconnected_at, s.seen_at, s.executions, s.idle_at, s.draining_at,
+         s.created_at, s.created_by
+       FROM sessions s LEFT JOIN target_sets t ON t.id = s.target_set_id
+       WHERE s.expired_at IS NULL`,
     )) {
       state.addSession({
         id: row.id,
