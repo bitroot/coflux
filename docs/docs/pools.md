@@ -17,7 +17,7 @@ coflux pools create mypool --type process \
 Each pool has a _launcher_ that determines how workers are started. The engine must be configured to allow the relevant launcher type (`COFLUX_LAUNCHER_TYPES`).
 
 :::note[Coflux Cloud]
-On Coflux Cloud, pools can use the Kubernetes, ECS and Lambda launchers (not Docker or process, which need a machine of the engine's own), and launched workers connect back to the project's own host unless `engineHost` says otherwise. The engine has no AWS credentials of its own there, but each project is an OpenID Connect issuer, so an ECS or Lambda pool needs either a `roleArn` that [trusts the project](#assuming-a-role-with-the-engines-identity), or `credentialsSecrets` (optionally with a `roleArn` to assume with those credentials). A Kubernetes pool needs `apiServer`, and the API server needs a publicly trusted certificate: `caCert` and `insecure` aren't supported, and a launch with either fails as `launch_tls_unsupported`.
+On Coflux Cloud, pools can use the ECS and Lambda launchers, and launched workers connect back to the project's own host unless `engineHost` says otherwise. Docker and process pools need a machine of the engine's own, and a Kubernetes pool needs the cluster's API server to be open to the engine, and its certificate trusted by it, which Cloud can't be told to do for a cluster's own CA. Workers can still be run in a cluster, by starting them there (as a Deployment, say) rather than having a pool launch them. The engine has no AWS credentials of its own there, but each project is an OpenID Connect issuer, so an ECS or Lambda pool needs either a `roleArn` that [trusts the project](#assuming-a-role-with-the-engines-identity), or `credentialsSecrets` (optionally with a `roleArn` to assume with those credentials).
 :::
 
 #### Docker launcher
@@ -176,6 +176,63 @@ it a failed worker carries the tail of its output, and without it the
 worker is still reported, with less to go on. Credentials that assume a role need `sts:AssumeRole` on
 it, and the role's trust policy has to allow them to.
 
+As a policy, for a cluster `workers` running a task definition `worker`
+whose roles are `worker-task` and `worker-execution`:
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Action": "ecs:RunTask",
+      "Resource": "arn:aws:ecs:eu-west-2:123456789012:task-definition/worker:*",
+      "Condition": {
+        "ArnEquals": {
+          "ecs:cluster": "arn:aws:ecs:eu-west-2:123456789012:cluster/workers"
+        }
+      }
+    },
+    {
+      "Effect": "Allow",
+      "Action": ["ecs:DescribeTasks", "ecs:StopTask"],
+      "Resource": "arn:aws:ecs:eu-west-2:123456789012:task/workers/*"
+    },
+    {
+      "Effect": "Allow",
+      "Action": "ecs:DescribeTaskDefinition",
+      "Resource": "*"
+    },
+    {
+      "Effect": "Allow",
+      "Action": "ecs:DescribeClusters",
+      "Resource": "arn:aws:ecs:eu-west-2:123456789012:cluster/workers"
+    },
+    {
+      "Effect": "Allow",
+      "Action": "iam:PassRole",
+      "Resource": [
+        "arn:aws:iam::123456789012:role/worker-task",
+        "arn:aws:iam::123456789012:role/worker-execution"
+      ],
+      "Condition": {
+        "StringEquals": { "iam:PassedToService": "ecs-tasks.amazonaws.com" }
+      }
+    },
+    {
+      "Effect": "Allow",
+      "Action": "logs:GetLogEvents",
+      "Resource": "arn:aws:logs:eu-west-2:123456789012:log-group:/ecs/worker:log-stream:*"
+    }
+  ]
+}
+```
+
+`ecs:DescribeTaskDefinition` can't be held to one task definition, so its
+resource is `*`. `ecs:DescribeClusters` is only used by a
+[check](#checking-a-pool), to say whether the cluster is there and active,
+and a check goes without it if it's refused.
+
 ##### Assuming a role with the engine's identity
 
 Some engines have an identity of another kind: they sign tokens of their
@@ -310,6 +367,25 @@ surroundings, then `roleArn` if set, or a `roleArn` alone where the engine
 `lambda:InvokeFunction` and `lambda:GetFunctionConfiguration` on the
 function. A failed invocation carries the tail of the function's log,
 which Lambda returns with the response.
+
+As a policy, for a function `worker` (the second resource covers its
+versions and aliases, for a pool that sets `qualifier`):
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Action": ["lambda:InvokeFunction", "lambda:GetFunctionConfiguration"],
+      "Resource": [
+        "arn:aws:lambda:eu-west-2:123456789012:function:worker",
+        "arn:aws:lambda:eu-west-2:123456789012:function:worker:*"
+      ]
+    }
+  ]
+}
+```
 
 | Field | Description |
 |-------|-------------|
