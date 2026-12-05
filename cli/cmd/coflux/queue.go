@@ -181,6 +181,12 @@ func describeWorkersGate(d map[string]any) string {
 			text += ", retrying" + in
 		}
 		return text
+	case "undeclared":
+		text := "workers of " + pools + " don't run it"
+		if in != "" {
+			text += ", retrying" + in
+		}
+		return text
 	case "full":
 		return pools + " at its worker limit"
 	case "busy":
@@ -200,7 +206,7 @@ func describeWorkersGate(d map[string]any) string {
 // stuckWithoutWorkers is the reasons that won't pass by themselves: someone
 // has to change something.
 var stuckWithoutWorkers = map[string]bool{
-	"failing": true, "disabled": true, "too_long": true, "requires": true, "none": true,
+	"failing": true, "undeclared": true, "disabled": true, "too_long": true, "requires": true, "none": true,
 }
 
 type queueStatus string
