@@ -3,6 +3,7 @@
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { storedDefinition } from "@coflux/core";
 import { Harness, setup } from "./harness.ts";
 import { calls, connectLaunched, fleet, poolWorkers, sentTo } from "./scenarios.ts";
 
@@ -828,6 +829,30 @@ test("an ECS pool takes a lone subnet or security group where it takes a list, a
   assert.deepEqual(read("q").launcher, ecs);
 });
 
+test("a pool that wasn't saved (a migrated one) is stored as saving it would store it, so saving it again isn't a change", () => {
+  const { harness, workspace, request } = pools(["kubernetes"]);
+  // As Elixir kept it: settings in its order, an old name, and a flag unset.
+  const migrated = {
+    launcher: { type: "kubernetes", serverHost: "engine:7777", insecure: false, image: "worker:1" },
+    accepts: {},
+    provides: {},
+    modules: ["test"],
+  };
+  harness.sql.run(
+    `INSERT INTO pools (workspace_id, name, created_at) SELECT id, 'p', 0 FROM workspaces WHERE external_id = ?`,
+    workspace,
+  );
+  harness.sql.run(
+    `INSERT INTO pool_versions (workspace_id, name, version, definition, disabled, created_at)
+     SELECT id, 'p', 1, ?, 0, 0 FROM workspaces WHERE external_id = ?`,
+    storedDefinition(migrated),
+    workspace,
+  );
+  harness.restart();
+  assert.equal(request("update_pools", { pools: request("get_pools").body }).status, 204);
+  assert.equal(harness.sql.get<{ n: number }>("SELECT COUNT(*) AS n FROM pool_versions")!.n, 1);
+});
+
 test("a pool naming a secret its workspace doesn't have is refused when it's saved, by what the save would leave", () => {
   const { harness, create, update } = pools(["kubernetes"]);
   const k8s = (tokenSecret: string) => ({
@@ -1469,6 +1494,43 @@ test("a pool's workers are replaced when it's restarted, for what's changed wher
     [1, 1, 1],
     "the pool is as it was",
   );
+});
+
+test("a replaced worker's failure says nothing of the pool in its place, and it can't be undrained", () => {
+  const { harness, workspace } = fleet({ launchPolicy: "demand", idleTimeoutMs: 600_000 });
+  const update = (pool: Record<string, unknown>) =>
+    harness.post("update_pool", { workspaceId: workspace, poolName: "p", pool });
+  const failing = () => harness.get(`workspaces/${workspace}/pools`).p.failing;
+  const first = harness.submit(workspace).executionId as string;
+  const [launch] = calls(harness, "launch");
+  harness.engine.launched(launch.worker, { ok: true, data: {} });
+  calls(harness, "poll");
+
+  // Put right while the worker launched as it was is still starting, which
+  // then fails as it would have.
+  update({ launcher: { env: { A: "1" } } });
+  assert.deepEqual(
+    calls(harness, "stop").map((c) => c.worker),
+    [launch.worker],
+  );
+  const [replacement] = calls(harness, "launch");
+  harness.engine.polled(launch.worker, { status: "exited", error: "exit_code:2", logs: null });
+  assert.equal(failing(), undefined);
+
+  // Nor is one that's busy as the pool's restarted put back into service.
+  harness.engine.launched(replacement.worker, { ok: true, data: {} });
+  connectLaunched(harness, "w", workspace, replacement);
+  assert.deepEqual(harness.executes("w"), [first]);
+  assert.equal(harness.request("restart_pool", { workspaceId: workspace, poolName: "p" }).status, 204);
+  const workers: Record<string, { state: string }> = harness.get(`workspaces/${workspace}/pools/p`).workers;
+  const [workerId] = Object.entries(workers).find(([, w]) => w.state === "draining")!;
+  assert.deepEqual(harness.request("undrain_worker", { workspaceId: workspace, workerId }), {
+    status: 409,
+    body: { error: "retired", details: { message: "The worker was launched from the pool as it no longer is" } },
+  });
+  // Which holds once the engine has started again.
+  harness.restart();
+  assert.equal(harness.request("undrain_worker", { workspaceId: workspace, workerId }).status, 409);
 });
 
 test("a draining worker with work to finish doesn't count towards its pool's limit, so can't hold up what it's waiting on", () => {

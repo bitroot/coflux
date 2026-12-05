@@ -201,31 +201,34 @@ All manifest commands accept `--adapter` to specify the adapter command. `discov
 | Command | Description |
 |---------|-------------|
 | `pools list` | List pools |
-| `pools get <name>` | Get pool configuration |
+| `pools get <name>[@<version>]` | Get pool configuration, or the pool as it was at a version |
 | `pools create <name>` | Create a pool, of a type (`--type`) or from another pool, as it is or as it was at a version (`--from <name>[@<version>]`, with `--set` and `--unset` for what's different) |
-| `pools update <name>` | Update a pool |
+| `pools update <name>` | Update a pool (`--no-check`) |
 | `pools delete <name>` | Delete a pool |
 | `pools disable <name>` | Disable a pool (drain workers) |
-| `pools enable <name>` | Re-enable a pool |
+| `pools enable <name>` | Re-enable a pool (`--no-check`) |
 | `pools restart <name>` | Replace a pool's workers: each is drained, and others launched as there's work |
 | `pools versions <name>` | List a pool's versions, newest first, with who made each and what it changed (`--limit`). `pools get <name>@<version>` shows the pool as it was at one |
 | `pools restore <name>@<version>` | Put a pool back to how it was at a version, as a new version, saved as any change is (`--no-check`). Makes a deleted pool again |
 | `pools check <name>` | Check that a pool can launch workers, without launching one. Exits with an error if a launch would fail. The same check is made when a pool is created, enabled, imported, or changed in what its workers are started with, and the save refused if it fails, unless given `--no-check` |
 | `pools workers <pool> [worker-id]` | View a pool's workers (`--watch`) |
 | `pools drain <pool> <worker-id>` | Drain a worker: no new work, and stopped once it's finished |
-| `pools undrain <pool> <worker-id>` | Put a drained worker back into service, if it hasn't been asked to stop |
+| `pools undrain <pool> <worker-id>` | Put a drained worker back into service, if it hasn't been asked to stop, and wasn't drained for its pool being changed, restarted or deleted |
 | `pools export` | Export pool configs as TOML (`-o`, `--only`, where `<name>@<version>` is a pool as it was at a version) |
-| `pools import [file]` | Import pool configs from TOML or stdin. Declarative: pools absent from the file are deleted. Flags: `--dry-run`, `--yes`, `--only` |
+| `pools import [file]` | Import pool configs from TOML or stdin. Declarative: pools absent from the file are deleted. Flags: `--dry-run`, `--yes`, `--only`, `--no-check` |
 
 ### Pool creation flags
 
 | Flag | Description |
 |------|-------------|
-| `--type` | Launcher type: `kubernetes`, `docker`, `process`, `ecs`, `lambda` (required) |
+| `--type` | Launcher type: `kubernetes`, `docker`, `process`, `ecs`, `lambda` (required, unless `--from` is given) |
+| `--from` | A pool to make it from, as `<name>` or `<name>@<version>`, in place of `--type` |
 | `--set` | Set a field (e.g., `--set image=myapp:latest`, `--set env.KEY=VALUE`) |
+| `--unset` | With `--from`, a field to leave unset |
 | `--modules`, `-m` | Modules to host, comma-separated; a name covers its submodules. Unset: all |
 | `--provides` | Features workers provide |
 | `--accepts` | Tags executions must have |
+| `--no-check` | Save it without asking its launcher whether it could launch |
 
 ### Pool update flags
 
@@ -236,6 +239,7 @@ All manifest commands accept `--adapter` to specify the adapter command. `discov
 | `--modules`, `-m` | Modules to host, comma-separated; a name covers its submodules. `--unset modules` for all |
 | `--provides` / `--no-provides` | Set or clear provides |
 | `--accepts` / `--no-accepts` | Set or clear accepts |
+| `--no-check` | Save it without asking its launcher whether it could launch |
 
 See [pools](./pools.md) for launcher-specific fields.
 
@@ -252,7 +256,7 @@ See [pools](./pools.md) for launcher-specific fields.
 | Command | Description |
 |---------|-------------|
 | `secrets set <name>` | Set a secret's value from stdin (`--workspaces`, `--from-env`, `--from-file`) |
-| `secrets list` | List secrets (names, scopes and versions) |
+| `secrets list` | List secrets (names, workspaces and versions) |
 | `secrets delete <name>` | Delete a secret (`--workspaces`) |
 
 ## `coflux inputs`

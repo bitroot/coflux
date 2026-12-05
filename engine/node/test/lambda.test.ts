@@ -287,10 +287,19 @@ test("a Lambda pool is checked against the function's configuration, read afresh
     error: "launch_function_timeout_too_short",
     detail: "The function's timeout is 45s; a worker needs at least 60s",
   });
-  assert.deepEqual(await check({ Timeout: 300, State: "Pending", StateReason: "The function is being created." }), {
+  // One that's pending, or inactive from going uninvoked, will be invoked.
+  assert.deepEqual(await check({ FunctionArn: arn, Timeout: 300, State: "Inactive" }), {
+    ok: true,
+    detail: `Function ${arn}, timeout 300s, inactive`,
+  });
+  assert.deepEqual(await check({ FunctionArn: arn, Timeout: 300, State: "Pending" }), {
+    ok: true,
+    detail: `Function ${arn}, timeout 300s, pending`,
+  });
+  assert.deepEqual(await check({ Timeout: 300, State: "Failed", StateReason: "The role can't be assumed." }), {
     ok: false,
     error: "launch_function_not_ready",
-    detail: "The function is pending: The function is being created.",
+    detail: "The function has failed: The role can't be assumed.",
   });
   const missing = apiError(404, "ResourceNotFoundException", "Function not found: worker");
   configuration = missing;
@@ -299,7 +308,7 @@ test("a Lambda pool is checked against the function's configuration, read afresh
     error: "launch_function_not_found",
     detail: "Function not found: worker",
   });
-  assert.equal(of(requests, "/configuration").length, 4, "read every time");
+  assert.equal(of(requests, "/configuration").length, 6, "read every time");
   assert.equal(of(requests, "/invocations").length, 0);
 });
 

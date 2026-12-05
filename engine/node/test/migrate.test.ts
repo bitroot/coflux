@@ -295,9 +295,16 @@ test("main's shape: a pool, its workers and a secret", () => {
 
   const [pool] = query<{ name: string; definition: string }>(engine, "SELECT name, definition FROM pool_versions");
   assert.equal(pool!.name, "lambda-pool");
-  const { launcher } = JSON.parse(pool!.definition);
+  const definition = JSON.parse(pool!.definition);
+  const { launcher } = definition;
   assert.equal(launcher.type, "lambda");
-  assert.equal(launcher.serverSecure, false);
+  // Kept as saving it would keep it: by its current name, and in order, so that
+  // saving it again as it is isn't a change.
+  assert.equal(launcher.engineSecure, false);
+  assert.ok(!("serverSecure" in launcher));
+  for (const value of [definition, launcher]) {
+    assert.deepEqual(Object.keys(value), Object.keys(value).sort());
+  }
 
   const workers = query<{ deactivated_at: number | null; error: string | null; pool_version: number | null }>(
     engine,

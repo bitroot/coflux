@@ -555,7 +555,8 @@ func (c *Client) DrainWorker(ctx context.Context, workspaceID, poolName, workerI
 }
 
 // UndrainWorker puts a drained worker back into service, which the engine
-// refuses (`stopping`) once the worker has been asked to stop.
+// refuses once the worker has been asked to stop (`stopping`), or where it was
+// drained for its pool being changed, restarted or deleted (`retired`).
 func (c *Client) UndrainWorker(ctx context.Context, workspaceID, poolName, workerID string) error {
 	return c.changeWorker(ctx, "/api/undrain_worker", workspaceID, poolName, workerID)
 }

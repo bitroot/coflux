@@ -45,7 +45,7 @@ Changes:
 - Chooses a project by its host alone. The `X-Project` header and `?project=` parameter are no longer read.
 - Follows logs and metrics over a WebSocket rather than server-sent events. `coflux logs --follow` from an earlier CLI doesn't work against this engine.
 - Renames the pool fields `serverHost` and `serverSecure` to `engineHost` and `engineSecure`. The old names are still accepted.
-- Renames `stop_worker` and `resume_worker` to `drain_worker` and `undrain_worker`, which is what they do. The old names are still accepted. Either can name the worker's pool (`poolName`), which it then has to be in, and a worker that has already been asked to stop can't be undrained (`409 stopping`).
+- Renames `stop_worker` and `resume_worker` to `drain_worker` and `undrain_worker`, which is what they do. The old names are still accepted. Either can name the worker's pool (`poolName`), which it then has to be in, and a worker that has already been asked to stop can't be undrained (`409 stopping`), nor one that's been replaced, restarted or had its pool deleted (`409 retired`).
 - Sets secrets for workspace patterns (`workspaces`, replacing `scope`), the nearest pattern winning. Setting one needs access to every pattern given.
 - Sets several secrets in one request (`set_secrets`, replacing `set_secret`), so that values that change together, such as a key's ID and its secret, are never seen half changed.
 - Names a pool's AWS credentials as a secret for each part (`credentialsSecrets`, with `accessKeyId` and `secretAccessKey`), replacing `credentialsSecret` and its JSON value.

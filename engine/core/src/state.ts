@@ -141,6 +141,10 @@ export interface Worker {
   // SQL. The session is null once it has expired.
   sessionId: number | null;
   state: WorkerState;
+  // Taken out of service for what its pool now is (replaced, restarted, or
+  // the pool removed), so that how it fares says nothing of the pool. SQL, as
+  // the reason for its latest state.
+  retired: boolean;
   // SQL. Null until the launch has landed.
   data: unknown;
   // The pool's launcher config when it was launched, which is that of the

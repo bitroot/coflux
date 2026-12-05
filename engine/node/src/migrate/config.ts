@@ -5,6 +5,7 @@
 // epoch, with its time and who made it (every pool change, in `main`), so the
 // history is read from all of them, each change once.
 
+import { storedDefinition } from "@coflux/core";
 import type { NodeSql } from "../sql.ts";
 import type { Epoch, Json, Obj, Principal } from "./epoch.ts";
 import { OldDb } from "./old.ts";
@@ -436,7 +437,7 @@ export function migratePools(sql: NodeSql, epochs: Epoch[], workspaces: Workspac
     JSON.stringify([epoch.workspace(row[workspaceColumn] as number), row[nameColumn]]);
   const definitionsIn = (from: Epoch[]) =>
     changes(from, "pools", "pool_definition_id", byPool("workspace_id", "name"), (epoch, row) =>
-      row["value"] === null ? null : JSON.stringify(poolDefinition(epoch, row["value"] as number)),
+      row["value"] === null ? null : storedDefinition(poolDefinition(epoch, row["value"] as number)),
     );
   const statesIn = (from: Epoch[]) =>
     changes(from, "pool_states", "state", byPool("workspace_id", "pool_name"), (_, row) =>

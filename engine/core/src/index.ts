@@ -33,4 +33,5 @@ export { migrate } from "./sql/migrate.ts";
 export { migrations } from "./schema.ts";
 export { HANDOFF_WAIT } from "./lifecycle.ts";
 export { buildKey } from "./steps.ts";
+export { storedDefinition } from "./pools.ts";
 export { CAUSES, type Cause, type Usage } from "./usage.ts";

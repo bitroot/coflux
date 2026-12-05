@@ -1702,7 +1702,8 @@ var poolsUndrainCmd = &cobra.Command{
 	Long: `Put a drained worker back into service, so that it takes work again.
 
 A worker that has already been asked to stop (having finished what it was
-running) can't be undrained.`,
+running) can't be undrained, nor can one that was drained because its pool
+changed, was restarted or was deleted.`,
 	Args: cobra.ExactArgs(2),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		return runPoolsChangeWorker(cmd, args, (*api.Client).UndrainWorker, "Undrained")

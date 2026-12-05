@@ -265,6 +265,21 @@ export function readDefinition(json: string): Obj {
 // Flags that are only kept when they're set.
 const TRUE_ONLY = new Set(["insecure", "assignPublicIp"]);
 
+// A definition as saving it would store it, for one that wasn't saved (one
+// migrated from Elixir): its launcher's settings by their current names, with
+// the flags that are only kept when they're set left out where they aren't,
+// and canonical. So that saving it again as it is isn't taken for a change,
+// let alone one to what its workers are started with.
+export function storedDefinition(definition: Obj): string {
+  const launcher = definition["launcher"];
+  if (!isObj(launcher)) return canonical(definition);
+  const kept: Obj = {};
+  for (const [field, value] of Object.entries(renameLegacy(launcher))) {
+    if (!TRUE_ONLY.has(field) || value === true) kept[field] = value;
+  }
+  return canonical({ ...definition, launcher: kept });
+}
+
 // A launcher type, which has to be one this engine is configured to launch
 // with: a type it knows of can still be one it can't use where it runs.
 function parseType(state: State, value: Json | undefined): Parsed<string> {

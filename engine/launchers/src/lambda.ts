@@ -138,19 +138,24 @@ export class LambdaLauncher implements WorkerLauncher {
           `The function's timeout is ${seconds}s; a worker needs at least ${MIN_TIMEOUT_MS / 1000}s`,
         );
       }
+      // Only a failed function won't be invoked. One that's pending (being
+      // created or changed) soon will be, and one that's inactive (from not
+      // being invoked for a while) is woken by an invocation, which launches
+      // retry until it is.
       const state = configuration["State"];
-      if (typeof state === "string" && state !== "Active") {
+      if (state === "Failed") {
         const reason = configuration["StateReason"];
         throw new LaunchFailure(
           "launch_function_not_ready",
-          `The function is ${state.toLowerCase()}${typeof reason === "string" ? `: ${reason}` : ""}`,
+          `The function has failed${typeof reason === "string" ? `: ${reason}` : ""}`,
         );
       }
       const name = configuration["FunctionArn"] ?? launcher["function"];
       const memory = configuration["MemorySize"];
+      const waiting = typeof state === "string" && state !== "Active" ? `, ${state.toLowerCase()}` : "";
       return {
         ok: true,
-        detail: `Function ${name}, timeout ${seconds}s${Number.isInteger(memory) ? `, memory ${memory} MB` : ""}`,
+        detail: `Function ${name}, timeout ${seconds}s${Number.isInteger(memory) ? `, memory ${memory} MB` : ""}${waiting}`,
       };
     } catch (error) {
       const { code, detail } = error instanceof LaunchFailure ? error : launchError(failureOf(error));

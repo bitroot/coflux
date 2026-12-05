@@ -159,6 +159,9 @@ function changeWorkerState(state: State, body: Body, value: "active" | "draining
   if (result === "stopping") {
     return failure(409, "stopping", { message: "The worker has already been asked to stop" });
   }
+  if (result === "retired") {
+    return failure(409, "retired", { message: "The worker was launched from the pool as it no longer is" });
+  }
   return { status: 204 };
 }
 

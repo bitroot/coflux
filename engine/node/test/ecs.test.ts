@@ -514,6 +514,27 @@ test("an ECS pool is checked against its task definition and cluster, without ru
       { ok: true, detail: "Task definition worker-task:3, container worker, cluster test-cluster" },
     ],
     [
+      "describing the task definition isn't allowed, which a launch naming its container doesn't need",
+      {
+        DescribeTaskDefinition: () => [400, { __type: "AccessDeniedException", message: "No." }],
+        DescribeClusters: () => active,
+      },
+      { containerName: "app" },
+      {
+        ok: true,
+        detail: `Task definition ${CLUSTER.taskDefinition} (not allowed to describe it), container app, cluster test-cluster`,
+      },
+    ],
+    [
+      "describing the task definition isn't allowed, which a launch not naming its container needs",
+      {
+        DescribeTaskDefinition: () => [400, { __type: "AccessDeniedException", message: "No." }],
+        DescribeClusters: () => active,
+      },
+      {},
+      { ok: false, error: "launch_forbidden", detail: "No." },
+    ],
+    [
       "awsvpc without subnets",
       { DescribeTaskDefinition: () => definition(), DescribeClusters: () => active },
       {},

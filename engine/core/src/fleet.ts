@@ -145,6 +145,12 @@ export function refreshPool(state: State, workspaceId: number, name: string): vo
 const poolOf = (state: State, worker: Worker) =>
   state.pools.get(worker.workspaceId)?.get(worker.pool);
 
+// The pool that how a worker fares says something of: none for one that's
+// been retired, which was launched as the pool no longer is. So an old
+// worker's failure doesn't back off a pool that's been put right, nor its
+// becoming ready clear the failures of one that hasn't.
+const poolFor = (state: State, worker: Worker) => (worker.retired ? undefined : poolOf(state, worker));
+
 const launcherIn = (definition: Obj): Obj | null =>
   isObj(definition["launcher"]) ? definition["launcher"] : null;
 
@@ -459,9 +465,9 @@ export function declared(state: State, session: Session): void {
   session.idleAt = state.now();
   const worker = workerOf(state, session);
   if (!worker) return;
-  const pool = poolOf(state, worker);
+  const pool = poolFor(state, worker);
   clearFailures(state, pool);
-  // One that's being replaced says nothing about those in its place.
+  // One that's draining says nothing about those that will take its place.
   if (pool && worker.state === "active") noteDeclared(state, pool, session);
 }
 
@@ -481,6 +487,7 @@ interface WorkerRow {
   pool: string;
   session_id: number | null;
   state: number;
+  reason: string | null;
   data: string | null;
   // The pool as it was when the worker was launched.
   definition: string | null;
@@ -494,6 +501,8 @@ interface WorkerRow {
 // A worker's state, as its latest change has it, for a query of `workers w`.
 const WORKER_STATE = `COALESCE((SELECT state FROM worker_states WHERE worker_id = w.id
   ORDER BY version DESC LIMIT 1), 0)`;
+const WORKER_REASON = `(SELECT reason FROM worker_states WHERE worker_id = w.id
+  ORDER BY version DESC LIMIT 1)`;
 
 // After the sessions: pools, and every worker that's still active.
 export function loadFleet(state: State): void {
@@ -505,7 +514,8 @@ export function loadFleet(state: State): void {
     cache(state, row);
   }
   for (const row of state.sql.all<WorkerRow>(
-    `SELECT id, external_id, workspace_id, pool, session_id, ${WORKER_STATE} AS state, data,
+    `SELECT id, external_id, workspace_id, pool, session_id, ${WORKER_STATE} AS state,
+       ${WORKER_REASON} AS reason, data,
        (SELECT definition FROM pool_versions WHERE workspace_id = w.workspace_id
           AND name = w.pool AND version = w.pool_version) AS definition,
        expires_at, signalled_at, stop_requested_at, detail, created_at
@@ -521,6 +531,7 @@ export function loadFleet(state: State): void {
       createdAt: row.created_at,
       sessionId: session ? session.id : null,
       state: STATES[row.state] ?? "active",
+      retired: row.reason !== null && (RETIRING as readonly string[]).includes(row.reason),
       data: row.data === null ? null : JSON.parse(row.data),
       launcher: row.definition === null ? null : launcherIn(readDefinition(row.definition)),
       expiresAt: row.expires_at,
@@ -708,6 +719,7 @@ function launch(state: State, pool: Pool): void {
     createdAt: now,
     sessionId: session.id,
     state: "active",
+    retired: false,
     data: null,
     launcher,
     expiresAt: null,
@@ -758,7 +770,7 @@ export function launched(state: State, externalId: string, result: LaunchResult)
 
 function land(state: State, worker: Worker, result: LaunchResult): void {
   const now = state.now();
-  const pool = poolOf(state, worker);
+  const pool = poolFor(state, worker);
   if (!result.ok) {
     state.sql.run(
       "UPDATE workers SET started_at = ?, start_error = ? WHERE id = ?",
@@ -785,8 +797,7 @@ function land(state: State, worker: Worker, result: LaunchResult): void {
     worker.id,
   );
   // How long its workers live for keeps work they couldn't finish off the pool.
-  // (Not a retired worker's, which was launched as the pool no longer is.)
-  if (pool && expiresAt !== null && worker.state === "active") {
+  if (pool && expiresAt !== null) {
     const lifetimeMs = expiresAt - (result.launchedAt ?? worker.createdAt);
     if (pool.launches.lifetimeMs !== lifetimeMs) {
       saveLaunches(state, pool, { ...pool.launches, lifetimeMs });
@@ -934,6 +945,9 @@ type StateReason =
   | "replaced"
   | "restarted";
 
+// The reasons that take a worker out of service for what its pool now is.
+const RETIRING = ["replaced", "restarted", "removed"] as const;
+
 // Appended, as each change to a worker's state is (see the schema).
 function setWorkerState(
   state: State,
@@ -941,8 +955,12 @@ function setWorkerState(
   value: WorkerState,
   reason: StateReason,
 ): void {
-  if (worker.state === value) return;
+  // Retiring one that's already draining (asked for, or idle) is still a
+  // change: it's then not the pool's as it is.
+  const retiring = (RETIRING as readonly string[]).includes(reason);
+  if (worker.state === value && (!retiring || worker.retired)) return;
   worker.state = value;
+  worker.retired = retiring;
   state.sql.run(
     `INSERT INTO worker_states (worker_id, version, state, reason, created_at, created_by)
      VALUES (?, (SELECT COALESCE(MAX(version), 0) + 1 FROM worker_states WHERE worker_id = ?),
@@ -1021,7 +1039,7 @@ function sweep(state: State, worker: Worker, now: number): void {
     // would, and is stopped as a failure, however cleanly it then exits.
     if (worker.data !== null) {
       worker.lostError = lostReason(state, worker.sessionId);
-      if (worker.lostError) recordFailure(state, poolOf(state, worker), worker.lostError);
+      if (worker.lostError) recordFailure(state, poolFor(state, worker), worker.lostError);
     }
     worker.sessionId = null;
     state.touchWorkers(worker.workspaceId, worker.pool);
@@ -1030,7 +1048,7 @@ function sweep(state: State, worker: Worker, now: number): void {
   // command or working directory typically, and counts against its pool as a
   // failed launch would.
   if (session?.readyDeadline != null && now > session.readyDeadline) {
-    recordFailure(state, poolOf(state, worker), "no_targets");
+    recordFailure(state, poolFor(state, worker), "no_targets");
     return deactivate(state, worker, "no_targets", null);
   }
   if (worker.data === null) {
@@ -1103,7 +1121,7 @@ export function polled(state: State, externalId: string, result: PollResult): vo
     const session = sessionOf(state, worker);
     const unready = session !== undefined && !ready(session);
     if (result.error !== null && (result.error.startsWith("launch_") || unready)) {
-      recordFailure(state, poolOf(state, worker), result.error);
+      recordFailure(state, poolFor(state, worker), result.error);
     }
     // One given up on for never becoming ready was stopped for it, so its
     // exit is whatever the stop made it, and what it was last waiting on says
@@ -1442,20 +1460,22 @@ export function fleetDeadline(state: State): number {
 
 // Asked for through the API: a worker drained as though it had gone idle, or
 // undrained, put back into service. One that's already been asked to leave
-// can't be: nothing takes that back. Not found for one there isn't, or that
-// isn't the pool's named.
+// can't be: nothing takes that back. Nor can one that's been retired, which
+// was launched as its pool no longer is. Not found for one there isn't, or
+// that isn't the pool's named.
 export function changeWorker(
   state: State,
   workspaceId: number,
   externalId: string,
   value: WorkerState,
   pool?: string,
-): "ok" | "not_found" | "stopping" {
+): "ok" | "not_found" | "stopping" | "retired" {
   const worker = findWorker(state, externalId);
   if (!worker || worker.workspaceId !== workspaceId) return "not_found";
   if (pool !== undefined && worker.pool !== pool) return "not_found";
   const stopping = worker.signalledAt !== null || worker.stopRequested || worker.stopping;
   if (value === "active" && stopping) return "stopping";
+  if (value === "active" && worker.retired) return "retired";
   setWorkerState(state, worker, value, "requested");
   return "ok";
 }
@@ -1477,7 +1497,7 @@ export function retireWorkers(
   let retired = 0;
   for (const worker of state.fleet.values()) {
     if (worker.workspaceId !== workspaceId || worker.pool !== name) continue;
-    if (worker.state !== "active") continue;
+    if (worker.retired) continue;
     setWorkerState(state, worker, "draining", reason);
     retired++;
   }

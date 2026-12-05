@@ -50,7 +50,7 @@ the pools' modules are registered. Last, the workers of a lambda or ecs
 pool are replaced (`coflux pools restart`): those run what the function or
 the task definition says, which the pool may not have changed for.
 
-Connection options (--host, --token, --workspace, --project) are passed
+Connection options (--host, --token, --workspace) are passed
 through to `coflux`; otherwise it reads its usual configuration. The CLI
 used is `coflux` on the PATH, or $COFLUX_BIN.
 """
@@ -576,7 +576,6 @@ def main():
     )
     parser.add_argument("--host")
     parser.add_argument("--token")
-    parser.add_argument("--project")
     parser.add_argument("-w", "--workspace")
     options = parser.parse_args()
     dry_run = options.dry_run
@@ -598,7 +597,7 @@ def main():
         fail(f"{path.name} defines no pools")
 
     coflux_args = []
-    for option in ("host", "token", "project", "workspace"):
+    for option in ("host", "token", "workspace"):
         if value := getattr(options, option):
             coflux_args += [f"--{option}", value]
 

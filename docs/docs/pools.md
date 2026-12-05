@@ -435,8 +435,8 @@ These fields apply to all launcher types:
 | `env` | Environment variables (e.g., `--set env.KEY=VALUE`) |
 | `envSecrets` | Environment variables set from secrets (e.g., `--set envSecrets.API_KEY=api-key`) |
 
-A setting that's a map (`env`, `envSecrets`, `labels`, `annotations`,
-`nodeSelector`, `resources`) is changed a key at a time, and the rest of it
+A setting that's a map (`env`, `envSecrets`, `credentialsSecrets`, `labels`,
+`annotations`, `nodeSelector`, `resources`) is changed a key at a time, and the rest of it
 is left as it is:
 
 ```bash
@@ -626,6 +626,10 @@ coflux pools update mypool --set image=myorg/myapp:v2
 A change to the rest of a pool (`maxWorkers`, `idleTimeout` and so on) applies
 to its workers as they are.
 
+The workers being replaced don't count towards how the pool is doing: one that
+fails as it goes (an image that couldn't be pulled, say, which the change put
+right) doesn't hold back launching the new ones.
+
 Some changes are made where the pool doesn't say: a new image pushed under the
 same tag, a new revision of an ECS task definition that the pool names by its
 family, or new code for a Lambda function. The engine can't see those, so say
@@ -688,7 +692,7 @@ coflux pools create mypool-old --from mypool@2
 
 A worker that's draining is given no more work, and once it has finished what
 it's running, it's asked to stop. The engine drains workers itself when they've
-been idle for the pool's `idleTimeoutMs`, have run their `maxExecutions`, or are
+been idle for the pool's `idleTimeout`, have run their `maxExecutions`, or are
 about to be ended by their launcher (a Lambda invocation's timeout). Disabling
 or deleting a pool drains all of its workers, and stops those that haven't
 connected straight away.
@@ -697,7 +701,8 @@ connected straight away.
 the rest of the pool; the pool launches another if there's work waiting.
 `coflux pools undrain` puts it back into service, which is only possible until
 it has been asked to stop. A worker in a disabled pool can't be undrained: the
-pool drains it again.
+pool drains it again. Nor can one that was drained because its pool was changed,
+restarted or deleted, as it was launched from the pool as it no longer is.
 
 ### When work isn't being taken
 
@@ -733,8 +738,8 @@ its launcher what it can without starting anything:
 | `process` | The directory exists, and the engine's CLI can be run |
 | `docker` | The Docker host is reachable, has the image (a launch doesn't pull it), and the image has an entrypoint |
 | `kubernetes` | The job is created as a dry run, which the cluster checks as it would a real one, permissions and admission included |
-| `ecs` | The credentials work, the task definition and its container exist, the cluster is active, and the pool has subnets if the task definition uses `awsvpc` networking |
-| `lambda` | The credentials work, the function exists and is active, and its timeout is long enough for a worker |
+| `ecs` | The credentials work, the task definition and its container exist, the cluster is active, and the pool has subnets if the task definition uses `awsvpc` networking. A pool that names its container needn't be allowed to describe the task definition (a launch doesn't), and nor need any pool to describe the cluster |
+| `lambda` | The credentials work, the function exists and hasn't failed, and its timeout is long enough for a worker. One that's inactive from not having been invoked for a while is fine: an invocation wakes it |
 
 A check that fails says why with the error a launch would have failed with,
 and the command exits with an error. It also warns of a pool that's disabled,
@@ -757,7 +762,7 @@ pool 'mypool' wouldn't launch: launch_image_not_found
 Nothing was changed. Use --no-check to save it anyway.
 ```
 
-`--no-check` (on `pools create`, `update`, `enable` and `import`) saves it
+`--no-check` (on `pools create`, `update`, `enable`, `restore` and `import`) saves it
 without asking, for a pool that's set up before what it launches is there. A
 disabled pool isn't checked until it's enabled, and an import is refused as a
 whole if any of its pools wouldn't launch.

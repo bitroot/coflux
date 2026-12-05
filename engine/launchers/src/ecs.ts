@@ -94,10 +94,22 @@ export class EcsLauncher implements WorkerLauncher {
   async check({ launcher }: CheckRequest): Promise<CheckResult> {
     try {
       const connection = await this.connect(launcher);
-      const definition = await this.taskDefinition(connection, launcher);
-      const names = containerNames(definition);
-      const container = typeof launcher["containerName"] === "string" ? launcher["containerName"] : names[0];
-      if (container === undefined || !names.includes(container)) {
+      const named = typeof launcher["containerName"] === "string" ? launcher["containerName"] : undefined;
+      let definition: Task | null;
+      try {
+        definition = await this.taskDefinition(connection, launcher);
+      } catch (error) {
+        // A launch with its container named doesn't describe the task
+        // definition, so may well not be allowed to: being refused says nothing.
+        const failure = failureOf(error);
+        if (named === undefined || failure.kind !== "api" || failure.type !== "AccessDeniedException") {
+          throw error;
+        }
+        definition = null;
+      }
+      const names = definition ? containerNames(definition) : [];
+      const container = named ?? names[0];
+      if (container === undefined || (definition && !names.includes(container))) {
         throw new LaunchFailure(
           "launch_no_container",
           container === undefined ? null : `The task definition has no container named ${container}`,
@@ -106,16 +118,18 @@ export class EcsLauncher implements WorkerLauncher {
       const cluster = launcher["cluster"] as string;
       await this.checkCluster(connection, cluster);
       const subnets = launcher["subnets"];
-      if (definition["networkMode"] === "awsvpc" && !(Array.isArray(subnets) && subnets.length > 0)) {
+      if (definition?.["networkMode"] === "awsvpc" && !(Array.isArray(subnets) && subnets.length > 0)) {
         throw new LaunchFailure(
           "launch_invalid",
           "The task definition uses awsvpc networking, so the pool needs subnets",
         );
       }
       const revision =
-        typeof definition["family"] === "string" && definition["revision"] !== undefined
-          ? `${definition["family"]}:${definition["revision"]}`
-          : String(launcher["taskDefinition"]);
+        definition === null
+          ? `${String(launcher["taskDefinition"])} (not allowed to describe it)`
+          : typeof definition["family"] === "string" && definition["revision"] !== undefined
+            ? `${definition["family"]}:${definition["revision"]}`
+            : String(launcher["taskDefinition"]);
       return { ok: true, detail: `Task definition ${revision}, container ${container}, cluster ${cluster}` };
     } catch (error) {
       const { code, detail } =
