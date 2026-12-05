@@ -10,6 +10,7 @@ and a stand-in for the Lambda API that runs the shipped handler.
 
 import json
 import os
+import subprocess
 import time
 from contextlib import contextmanager
 
@@ -94,22 +95,23 @@ def _ecs_fields(fake):
         "taskDefinition=worker-task",
         "region=us-east-1",
         f"endpoint={fake.endpoint}",
-        "credentialsSecret=aws-test",
+        *_AWS_CREDENTIALS,
         'subnets=["subnet-1", "subnet-2"]',
         "securityGroups=sg-1",
         "assignPublicIp=true",
     ]
 
 
+_AWS_CREDENTIALS = [
+    "credentialsSecrets.accessKeyId=aws-test-id",
+    "credentialsSecrets.secretAccessKey=aws-test-key",
+]
+
+
 def _ecs_credentials(host):
-    """Set the secret that ``_ecs_fields`` names."""
-    # In the shape `aws configure export-credentials` produces.
-    cli.secrets_set(
-        "aws-test",
-        json.dumps({"AccessKeyId": "AKIATEST", "SecretAccessKey": "test-secret-key"}),
-        workspaces="*",
-        host=host,
-    )
+    """Set the secrets that ``_AWS_CREDENTIALS`` names."""
+    cli.secrets_set("aws-test-id", "AKIATEST", workspaces="*", host=host)
+    cli.secrets_set("aws-test-key", "test-secret-key", workspaces="*", host=host)
 
 
 def _create_pool(pool_env, pool_name, adapter=None, sets=(), **kwargs):
@@ -186,7 +188,7 @@ def _wait_for_worker(host, pool_name, predicate, timeout=30):
     deadline = time.time() + timeout
     workers = {}
     while time.time() < deadline:
-        workers = cli.pools_launches(pool_name, host=host)
+        workers = cli.pools_workers(pool_name, host=host)
         for worker in workers.values():
             if predicate(worker):
                 return worker
@@ -219,6 +221,41 @@ class TestPoolLifecycle:
 
         cli.pools_delete("test-pool", host=host)
         assert "test-pool" not in cli.pools_list(host=host)
+
+    def test_check(self, pool_env):
+        """A pool's check asks its launcher whether it could launch a worker,
+        without launching one, and one that couldn't fails as a launch would.
+        It's made as a pool is saved, too, and one that fails isn't."""
+        host = pool_env["host"]
+        _create_pool(
+            pool_env, "test-pool", adapter=_adapter(pool_env), modules=["test"]
+        )
+        check = cli.pools_check("test-pool", host=host)
+        assert check["ok"] is True, check
+        assert check["detail"]
+        assert cli.pools_workers("test-pool", host=host) == {}
+
+        def create(check):
+            if pool_env["launcher"] == "process":
+                cli.pools_create(
+                    "broken",
+                    type="process",
+                    process_dir="/nonexistent",
+                    check=check,
+                    host=host,
+                )
+                return "launch_process_failed"
+            _create_pool(pool_env, "broken", sets=["cluster=missing"], check=check)
+            return "launch_cluster_not_found"
+
+        with pytest.raises(subprocess.CalledProcessError) as refused:
+            create(check=True)
+        assert "pool 'broken' wouldn't launch" in refused.value.stderr
+        assert "broken" not in cli.pools_list(host=host)
+        error = create(check=False)
+        check = cli.pools_check("broken", host=host)
+        assert check["ok"] is False
+        assert check["error"] == error
 
 
 class TestLaunchedWorkers:
@@ -305,8 +342,8 @@ class TestPoolModules:
         result_b = poll_result(resp_b["runId"], host, timeout=_RESULT_TIMEOUT)
         assert result_b["value"]["data"] == "from_b"
 
-        launches = cli.pools_launches("test-pool", host=host)
-        assert len(launches) == 1
+        workers = cli.pools_workers("test-pool", host=host)
+        assert len(workers) == 1
 
 
 class TestPoolSecrets:
@@ -427,16 +464,11 @@ def _setup_lambda_pool(
         f"function={fake.function_name}",
         "region=us-east-1",
         f"endpoint={fake.endpoint}",
-        "credentialsSecret=aws-test",
+        *_AWS_CREDENTIALS,
         f"adapter={json.dumps(adapter)}",
         *sets,
     ]
-    cli.secrets_set(
-        "aws-test",
-        json.dumps({"AccessKeyId": "AKIATEST", "SecretAccessKey": "test-secret-key"}),
-        workspaces="*",
-        host=host,
-    )
+    _ecs_credentials(host)
 
     args = ["pools", "create", pool_name, "--type", "lambda"]
     for field in fields:
@@ -467,8 +499,9 @@ class TestLambdaLauncher:
         result = poll_result(resp["runId"], host, timeout=_RESULT_TIMEOUT)
         assert result["value"]["data"] == "hello world"
 
-        [configuration] = fake.requests_for("configuration")
-        assert configuration["method"] == "GET"
+        # Asked for as the pool's saved, to check it, and again to launch.
+        configurations = fake.requests_for("configuration")
+        assert [c["method"] for c in configurations] == ["GET", "GET"]
 
         [invoke] = fake.requests_for("invocations")
         headers = invoke["headers"]

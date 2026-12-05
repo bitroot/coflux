@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/bitroot/coflux/cli/internal/adapter"
+	"github.com/bitroot/coflux/cli/internal/tags"
 	"github.com/bitroot/coflux/cli/internal/workertest"
 )
 
@@ -28,7 +29,7 @@ func TestWorkerConnectsWithASessionInItsWorkspace(t *testing.T) {
 	_ = json.Unmarshal(sessions[0].Body, &body)
 	jsonEqual(t, "create_session", body, map[string]any{
 		"workspaceId": "W1",
-		"provides":    map[string]any{"gpu": []any{"A100"}, "fast": []any{"true"}},
+		"provides":    map[string]any{"gpu": []any{"A100"}, "fast": true},
 		"accepts":     map[string]any{"region": []any{"eu"}},
 	})
 
@@ -121,7 +122,7 @@ func TestManifestsAreRegisteredWhenAsked(t *testing.T) {
 		Defer:       &adapter.DeferConfig{Params: []any{1.0}},
 		DelayMs:     &delay,
 		Memo:        true,
-		Requires:    map[string][]string{"gpu": {"A100"}},
+		Requires:    tags.Set{"gpu": {List: []string{"A100"}}},
 		TimeoutMs:   5000,
 		Streams:     &adapter.StreamsConfig{},
 		Concurrency: &adapter.ConcurrencyConfig{Limit: 2},

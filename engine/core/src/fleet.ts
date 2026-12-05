@@ -10,13 +10,22 @@
 // when a stop is due again, is only in memory: losing that costs a poll or a
 // stop asked twice, which launchers take in their stride.
 
-import type { Launcher, LaunchResult, PollResult, StopResult } from "./host.ts";
-import { type Principal, principalJson } from "./auth.ts";
+import type {
+  CheckRequest,
+  CheckResult,
+  Launcher,
+  LaunchResult,
+  PollResult,
+  StopResult,
+} from "./host.ts";
+import { type Principal, parsePrincipal, principalJson, sessionToken } from "./auth.ts";
 import { abandon } from "./lifecycle.ts";
 import { POOLS, readDefinition } from "./pools.ts";
 import { resolveSecret } from "./secrets.ts";
+import { canMeet } from "./tags.ts";
 import { sha256, toHex } from "./hash.ts";
 import type { Launches, Pool, Queued, Session, State, Tags, Worker, WorkerState } from "./state.ts";
+import { targetKey } from "./state.ts";
 import { workspaceName } from "./workspaces.ts";
 import type { Json } from "./topics.ts";
 
@@ -99,6 +108,7 @@ const isObj = (value: unknown): value is Obj =>
 interface PoolRow {
   workspace_id: number;
   name: string;
+  version: number;
   definition: string;
   disabled: number;
   launches: string | null;
@@ -110,10 +120,12 @@ function cache(state: State, row: PoolRow): void {
   pools.set(row.name, {
     workspaceId: row.workspace_id,
     name: row.name,
+    version: row.version,
     definition: readDefinition(row.definition),
     disabled: row.disabled === 1,
     launches: row.launches ? (JSON.parse(row.launches) as Launches) : {},
     launchedAt: pools.get(row.name)?.launchedAt ?? null,
+    undeclared: pools.get(row.name)?.undeclared ?? new Map(),
   });
 }
 
@@ -133,8 +145,16 @@ export function refreshPool(state: State, workspaceId: number, name: string): vo
 const poolOf = (state: State, worker: Worker) =>
   state.pools.get(worker.workspaceId)?.get(worker.pool);
 
-const launcherOf = (pool: Pool): Obj | null =>
-  isObj(pool.definition["launcher"]) ? pool.definition["launcher"] : null;
+// The pool that how a worker fares says something of: none for one that's
+// been retired, which was launched as the pool no longer is. So an old
+// worker's failure doesn't back off a pool that's been put right, nor its
+// becoming ready clear the failures of one that hasn't.
+const poolFor = (state: State, worker: Worker) => (worker.retired ? undefined : poolOf(state, worker));
+
+const launcherIn = (definition: Obj): Obj | null =>
+  isObj(definition["launcher"]) ? definition["launcher"] : null;
+
+const launcherOf = (pool: Pool): Obj | null => launcherIn(pool.definition);
 
 // One of a pool's lifecycle settings, as the pool has it, or as its launcher
 // type defaults it.
@@ -186,23 +206,14 @@ function hostsModule(pool: Pool, module: string): boolean {
   );
 }
 
-function tagsMatch(have: Tags, want: Tags): boolean {
-  return Object.entries(want).every(([key, values]) =>
-    (have[key] ?? []).some((value) => values.includes(value)),
-  );
-}
-
 function poolMatches(pool: Pool, requires: Tags): boolean {
   const provides = (pool.definition["provides"] ?? {}) as Tags;
   const accepts = (pool.definition["accepts"] ?? {}) as Tags;
-  const offers: Tags = { ...provides };
-  for (const [key, values] of Object.entries(accepts)) {
-    offers[key] = [...new Set([...(offers[key] ?? []), ...values])];
-  }
-  return tagsMatch(offers, requires) && tagsMatch(requires, accepts);
+  return canMeet(provides, accepts, requires);
 }
 
 function saveLaunches(state: State, pool: Pool, launches: Launches): void {
+  const failing = JSON.stringify(failingValue(pool));
   pool.launches = launches;
   state.sql.run(
     "UPDATE pools SET launches = ? WHERE workspace_id = ? AND name = ?",
@@ -210,6 +221,8 @@ function saveLaunches(state: State, pool: Pool, launches: Launches): void {
     pool.workspaceId,
     pool.name,
   );
+  // (A throttle's hold, or how long its workers live, isn't shown.)
+  if (JSON.stringify(failingValue(pool)) !== failing) state.touchPool(pool.workspaceId, pool.name);
 }
 
 const backoffMs = (failures: number) =>
@@ -219,12 +232,27 @@ const backoffMs = (failures: number) =>
 // workers failed at once: the launches of one pass fail together, so a
 // failure that lands while the pool is already backing off is part of the
 // one that started it.
-function recordFailure(state: State, pool: Pool | undefined): void {
+function recordFailure(state: State, pool: Pool | undefined, error: string): void {
   if (!pool) return;
   const now = state.now();
   const { failures = 0, failedAt = 0, lifetimeMs } = pool.launches;
   if (failures > 0 && now < failedAt + backoffMs(failures)) return;
-  saveLaunches(state, pool, { failures: failures + 1, failedAt: now, lifetimeMs });
+  saveLaunches(state, pool, { failures: failures + 1, failedAt: now, error, lifetimeMs });
+}
+
+// How a pool's launches are failing, as its topics say: how many times
+// running, what the latest was, and when it's next tried. Null for one that
+// isn't, which is every pool that has launched a worker that became ready
+// since it last failed.
+function failingValue(pool: Pool): Obj | null {
+  const { failures = 0, failedAt = 0, error } = pool.launches;
+  if (failures === 0) return null;
+  return { failures, error: error ?? null, retryAt: failedAt + backoffMs(failures) };
+}
+
+export function poolFailing(state: State, workspaceId: number, name: string): Obj | null {
+  const pool = state.pools.get(workspaceId)?.get(name);
+  return pool ? failingValue(pool) : null;
 }
 
 // Throttling says nothing's wrong with the pool, only that the launcher wants
@@ -246,6 +274,52 @@ function clearFailures(state: State, pool: Pool | undefined): void {
   const { failures, throttles, lifetimeMs } = pool.launches;
   if (failures === undefined && throttles === undefined) return;
   saveLaunches(state, pool, lifetimeMs === undefined ? {} : { lifetimeMs });
+}
+
+// A pool that's been changed, or enabled, may well have been put right, so
+// it's tried again at once rather than left to wait out its failures.
+export function forgetFailures(state: State, workspaceId: number, name: string): void {
+  const pool = state.pools.get(workspaceId)?.get(name);
+  // Nor is it left to wait out the time since it last launched one, or to
+  // hold off from what its workers came up without.
+  if (pool) {
+    pool.launchedAt = null;
+    pool.undeclared.clear();
+  }
+  clearFailures(state, pool);
+}
+
+// A pool launches for what it hosts, which it knows by module, and a worker
+// can come up without a target in one: its code is older than the manifest, or
+// its image hasn't the module. That worker doesn't take what it was launched
+// for, and left at that the pool would launch another, and another. So the
+// pool holds off launching for the target, for longer each time, as it does
+// when a launch fails. It's for that target alone: the worker is a good one
+// for the rest of what the pool hosts.
+function noteDeclared(state: State, pool: Pool, session: Session): void {
+  const now = state.now();
+  let changed = false;
+  for (const key of [...pool.undeclared.keys()]) {
+    if (session.targets.has(key)) changed = pool.undeclared.delete(key) || changed;
+  }
+  for (const queue of state.queues.values()) {
+    const head = queue[0];
+    if (!head || head.workspaceId !== pool.workspaceId) continue;
+    const key = targetKey(head.workspaceId, head.module, head.target);
+    if (session.targets.has(key) || undeclaredUntil(pool, key) > now) continue;
+    if (!hostsModule(pool, head.module)) continue;
+    if (!poolMatches(pool, head.options.effectiveRequires ?? {})) continue;
+    pool.undeclared.set(key, { count: (pool.undeclared.get(key)?.count ?? 0) + 1, at: now });
+    changed = true;
+  }
+  // The queue says so.
+  if (changed) state.touchWorkers(pool.workspaceId, pool.name);
+}
+
+// Until when a pool is holding off launching for a target, if it is.
+function undeclaredUntil(pool: Pool, key: string): number {
+  const missed = pool.undeclared.get(key);
+  return missed ? missed.at + backoffMs(missed.count) : -Infinity;
 }
 
 // Sessions
@@ -307,7 +381,7 @@ export function openSession(
     idleAt: now,
   };
   state.addSession(session);
-  return { session, token: `${externalId}.${secret}` };
+  return { session, token: sessionToken(state.config, externalId, secret) };
 }
 
 // Whether a session has ever been in a position to take work: it connected,
@@ -335,13 +409,18 @@ function idleTimeoutMs(state: State, worker: Worker): number {
 // Whether a session may be given this execution, as far as its worker goes. A
 // launched worker can connect before its launch has landed, and isn't given
 // anything until it has, as only then is its expiry known.
-export function workerTakes(state: State, session: Session, queued: Queued, now: number): boolean {
+export function workerTakes(
+  state: State,
+  session: Session,
+  queued: Pick<Queued, "options">,
+  now: number,
+): boolean {
   if (session.workerId === null) return true;
   const worker = state.fleet.get(session.workerId);
   if (!worker || worker.state !== "active" || worker.data === null) return false;
   if (worker.expiresAt !== null && worker.expiresAt - now < MIN_REMAINING_MS) return false;
   const pool = poolOf(state, worker);
-  if (!pool) return true;
+  if (!pool) return false;
   return !pool.disabled && !spent(pool, session) && withinMaxDuration(pool, queued.options.timeoutMs);
 }
 
@@ -385,7 +464,11 @@ export function declared(state: State, session: Session): void {
   session.readyDeadline = null;
   session.idleAt = state.now();
   const worker = workerOf(state, session);
-  if (worker) clearFailures(state, poolOf(state, worker));
+  if (!worker) return;
+  const pool = poolFor(state, worker);
+  clearFailures(state, pool);
+  // One that's draining says nothing about those that will take its place.
+  if (pool && worker.state === "active") noteDeclared(state, pool, session);
 }
 
 // A worker that has connected but not said what it can run is given until a
@@ -404,17 +487,22 @@ interface WorkerRow {
   pool: string;
   session_id: number | null;
   state: number;
+  reason: string | null;
   data: string | null;
-  launcher: string | null;
+  // The pool as it was when the worker was launched.
+  definition: string | null;
   expires_at: number | null;
   signalled_at: number | null;
   stop_requested_at: number | null;
+  detail: string | null;
   created_at: number;
 }
 
 // A worker's state, as its latest change has it, for a query of `workers w`.
 const WORKER_STATE = `COALESCE((SELECT state FROM worker_states WHERE worker_id = w.id
   ORDER BY version DESC LIMIT 1), 0)`;
+const WORKER_REASON = `(SELECT reason FROM worker_states WHERE worker_id = w.id
+  ORDER BY version DESC LIMIT 1)`;
 
 // After the sessions: pools, and every worker that's still active.
 export function loadFleet(state: State): void {
@@ -426,8 +514,11 @@ export function loadFleet(state: State): void {
     cache(state, row);
   }
   for (const row of state.sql.all<WorkerRow>(
-    `SELECT id, external_id, workspace_id, pool, session_id, ${WORKER_STATE} AS state, data,
-       launcher, expires_at, signalled_at, stop_requested_at, created_at
+    `SELECT id, external_id, workspace_id, pool, session_id, ${WORKER_STATE} AS state,
+       ${WORKER_REASON} AS reason, data,
+       (SELECT definition FROM pool_versions WHERE workspace_id = w.workspace_id
+          AND name = w.pool AND version = w.pool_version) AS definition,
+       expires_at, signalled_at, stop_requested_at, detail, created_at
      FROM workers w WHERE deactivated_at IS NULL`,
   )) {
     const session = row.session_id === null ? undefined : state.sessions.get(row.session_id);
@@ -440,8 +531,9 @@ export function loadFleet(state: State): void {
       createdAt: row.created_at,
       sessionId: session ? session.id : null,
       state: STATES[row.state] ?? "active",
+      retired: row.reason !== null && (RETIRING as readonly string[]).includes(row.reason),
       data: row.data === null ? null : JSON.parse(row.data),
-      launcher: row.launcher === null ? null : (JSON.parse(row.launcher) as Obj),
+      launcher: row.definition === null ? null : launcherIn(readDefinition(row.definition)),
       expiresAt: row.expires_at,
       signalledAt: row.signalled_at,
       stopRequested: row.stop_requested_at !== null,
@@ -451,10 +543,27 @@ export function loadFleet(state: State): void {
       pollingSince: null,
       pollFailures: 0,
       firstPollFailureAt: null,
+      detail: row.detail,
+      lostError:
+        row.session_id !== null && !session && row.data !== null
+          ? lostReason(state, row.session_id)
+          : null,
     };
     state.fleet.set(worker.id, worker);
     state.workerIds.set(worker.externalId, worker.id);
   }
+}
+
+// Why a worker whose session has expired is given up on, if it never got as
+// far as being ready: it never connected, or went before saying what it can
+// run. Null for one that was ready, which is stopped as any other would be.
+function lostReason(state: State, sessionId: number): string | null {
+  const row = state.sql.get<{ activated_at: number | null; target_set_id: number | null }>(
+    "SELECT activated_at, target_set_id FROM sessions WHERE id = ?",
+    sessionId,
+  );
+  if (!row || row.target_set_id !== null) return null;
+  return row.activated_at === null ? "not_connected" : "disconnected";
 }
 
 // Launching
@@ -469,18 +578,41 @@ function uuid(state: State): string {
 
 type Resolved = { ok: Launcher } | { error: string; detail: string; reason: string };
 
+// Whom a launcher is acting for, as a host with an identity of its own says it
+// in a token: what a role's trust policy is written against, so it's by name.
+// Neither name can have a colon in it.
+const launcherSubject = (workspace: string, pool: string) =>
+  `workspace:${workspace}:pool:${pool}`;
+
 // The launcher config with its secrets' values, for one call and then
 // forgotten. A secret that doesn't resolve fails as the launcher would have.
-function resolveLauncher(state: State, workspaceId: number, config: Obj | null): Resolved {
+function resolveLauncher(
+  state: State,
+  workspaceId: number,
+  pool: string,
+  config: Obj | null,
+): Resolved {
   if (!config) return { error: "launch_no_launcher", detail: "", reason: "no_launcher" };
+  // A pool can't be saved with one here, so this is one that was already: it
+  // isn't used, as that's the engine being sent wherever the pool says.
+  if (config["endpoint"] !== undefined && state.config.launcherEndpoints === false) {
+    return {
+      error: "launch_endpoint_unsupported",
+      detail: "The pool's endpoint can't be used on this engine",
+      reason: "endpoint_unsupported",
+    };
+  }
   const workspace = workspaceName(state, workspaceId) ?? "";
-  const launcher: Launcher = { ...(config as Launcher) };
+  const launcher: Launcher = {
+    ...(config as Launcher),
+    subject: launcherSubject(workspace, pool),
+  };
   const read = (name: string): { value: string } | Resolved => {
     const found = resolveSecret(state, workspace, name);
     if (found === "not_found") {
       return {
         error: "launch_secret_missing",
-        detail: `secret not found: ${name}`,
+        detail: `Secret not found: ${name}`,
         reason: `secret_missing:${name}`,
       };
     }
@@ -488,7 +620,7 @@ function resolveLauncher(state: State, workspaceId: number, config: Obj | null):
     if (found === "no_secret") {
       return {
         error: "launch_secret_missing",
-        detail: "secrets need COFLUX_SECRET to be configured",
+        detail: "Secrets need COFLUX_SECRET to be configured",
         reason: "no_secret",
       };
     }
@@ -499,13 +631,13 @@ function resolveLauncher(state: State, workspaceId: number, config: Obj | null):
     if (!("value" in found)) return found;
     launcher.token = found.value;
   }
-  if (typeof config["credentialsSecret"] === "string") {
-    const name = config["credentialsSecret"];
-    const found = read(name);
-    if (!("value" in found)) return found;
-    const credentials = awsCredentials(found.value);
-    if (!credentials) return invalidSecret(name);
-    launcher.credentials = credentials;
+  if (isObj(config["credentialsSecrets"])) {
+    const names = config["credentialsSecrets"];
+    const accessKeyId = read(names["accessKeyId"] as string);
+    if (!("value" in accessKeyId)) return accessKeyId;
+    const secretAccessKey = read(names["secretAccessKey"] as string);
+    if (!("value" in secretAccessKey)) return secretAccessKey;
+    launcher.credentials = { accessKeyId: accessKeyId.value, secretAccessKey: secretAccessKey.value };
   }
   if (isObj(config["envSecrets"])) {
     const env: { [name: string]: string } = { ...(isObj(config["env"]) ? config["env"] : {}) } as {
@@ -523,39 +655,24 @@ function resolveLauncher(state: State, workspaceId: number, config: Obj | null):
 
 const invalidSecret = (name: string): Resolved => ({
   error: "launch_secret_invalid",
-  detail: `secret can't be used: ${name}`,
+  detail: `Secret can't be used: ${name}`,
   reason: `secret_invalid:${name}`,
 });
 
-// AWS credentials as JSON, in the shape `aws configure export-credentials`
-// produces, or the same keys in camelCase.
-function awsCredentials(value: string): Launcher["credentials"] | null {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(value);
-  } catch {
-    return null;
-  }
-  if (!isObj(parsed)) return null;
-  const accessKeyId = parsed["AccessKeyId"] ?? parsed["accessKeyId"];
-  const secretAccessKey = parsed["SecretAccessKey"] ?? parsed["secretAccessKey"];
-  const sessionToken = parsed["SessionToken"] ?? parsed["sessionToken"];
-  if (typeof accessKeyId !== "string" || typeof secretAccessKey !== "string") return null;
-  return typeof sessionToken === "string" && sessionToken !== ""
-    ? { accessKeyId, secretAccessKey, sessionToken }
-    : { accessKeyId, secretAccessKey };
-}
+// Where a pool's workers connect to.
+const engineHostOf = (state: State, launcher: Obj | Launcher): string =>
+  typeof launcher["engineHost"] === "string"
+    ? launcher["engineHost"]
+    : (state.config.engineHost ?? "localhost:7777");
 
 // What a launched worker needs to connect, plus the pool's own environment.
-function launchEnv(state: State, workspace: string, token: string, launcher: Launcher) {
+// Without a token for one that's only being checked.
+function launchEnv(state: State, workspace: string, token: string | null, launcher: Launcher) {
   const env: { [name: string]: string } = {
-    COFLUX_HOST:
-      typeof launcher["engineHost"] === "string"
-        ? launcher["engineHost"]
-        : (state.config.engineHost ?? "localhost:7777"),
+    COFLUX_HOST: engineHostOf(state, launcher),
     COFLUX_WORKSPACE: workspace,
-    COFLUX_SESSION: token,
   };
+  if (token !== null) env["COFLUX_SESSION"] = token;
   if (state.config.project) env["COFLUX_PROJECT"] = state.config.project;
   if (Array.isArray(launcher["adapter"])) {
     env["COFLUX_WORKER_ADAPTER"] = (launcher["adapter"] as string[]).join(",");
@@ -585,13 +702,13 @@ function launch(state: State, pool: Pool): void {
   const externalId = uuid(state);
   const launcher = launcherOf(pool);
   const { id } = state.sql.get<{ id: number }>(
-    `INSERT INTO workers (external_id, workspace_id, pool, session_id, launcher, created_at)
+    `INSERT INTO workers (external_id, workspace_id, pool, session_id, pool_version, created_at)
      VALUES (?, ?, ?, ?, ?, ?) RETURNING id`,
     externalId,
     pool.workspaceId,
     pool.name,
     session.id,
-    launcher && JSON.stringify(launcher),
+    pool.version,
     now,
   )!;
   const worker: Worker = {
@@ -602,6 +719,7 @@ function launch(state: State, pool: Pool): void {
     createdAt: now,
     sessionId: session.id,
     state: "active",
+    retired: false,
     data: null,
     launcher,
     expiresAt: null,
@@ -613,12 +731,14 @@ function launch(state: State, pool: Pool): void {
     pollingSince: null,
     pollFailures: 0,
     firstPollFailureAt: null,
+    detail: null,
+    lostError: null,
   };
   session.workerId = id;
   state.fleet.set(id, worker);
   state.workerIds.set(externalId, id);
   state.touchWorkers(pool.workspaceId, pool.name);
-  const resolved = resolveLauncher(state, pool.workspaceId, launcher);
+  const resolved = resolveLauncher(state, pool.workspaceId, pool.name, launcher);
   if ("error" in resolved) {
     land(state, worker, { ok: false, error: resolved.error, detail: resolved.detail || null });
     return;
@@ -650,7 +770,7 @@ export function launched(state: State, externalId: string, result: LaunchResult)
 
 function land(state: State, worker: Worker, result: LaunchResult): void {
   const now = state.now();
-  const pool = poolOf(state, worker);
+  const pool = poolFor(state, worker);
   if (!result.ok) {
     state.sql.run(
       "UPDATE workers SET started_at = ?, start_error = ? WHERE id = ?",
@@ -661,7 +781,7 @@ function land(state: State, worker: Worker, result: LaunchResult): void {
     // Deactivating takes the worker, which is the pool's only record of having
     // tried, so the failure is counted first.
     if (result.error === "launch_throttled") recordThrottled(state, pool);
-    else recordFailure(state, pool);
+    else recordFailure(state, pool, result.error);
     deactivate(state, worker, result.error, result.detail ?? null);
     return;
   }
@@ -702,7 +822,7 @@ function deactivate(state: State, worker: Worker, error: string | null, logs: st
   const session = sessionOf(state, worker);
   if (session) {
     state.sql.run(
-      "UPDATE sessions SET expired_at = ?, executions = ? WHERE id = ?",
+      "UPDATE sessions SET expired_at = ?, secret_hash = '', executions = ? WHERE id = ?",
       now,
       session.executions,
       session.id,
@@ -718,10 +838,115 @@ function deactivate(state: State, worker: Worker, error: string | null, logs: st
   state.touchWorkers(worker.workspaceId, worker.pool);
 }
 
+// Checking
+
+// How long a check's result is kept for the request that asked for it, which
+// makes it straight away, unless it's lost.
+const CHECK_TTL_MS = 60_000;
+
+// Launchers that run workers somewhere else, which can't reach an engine on
+// this machine's loopback address.
+const REMOTE_LAUNCHERS = new Set(["ecs", "lambda", "kubernetes"]);
+
+// What the engine can see is wrong with a pool without asking its launcher.
+export type CheckWarning = { code: string; detail?: string };
+
+// Checking a pool: the launch its launcher is asked about, under a key for its
+// result, or the result already, for one that can't get as far as asking.
+export type PoolCheck = { warnings: CheckWarning[] } & (
+  | { key: string; request: CheckRequest }
+  | { result: CheckResult }
+);
+
+// Undefined for a pool there isn't.
+export function poolCheck(state: State, workspaceId: number, name: string): PoolCheck | undefined {
+  const pool = state.pools.get(workspaceId)?.get(name);
+  return pool && definitionCheck(state, workspaceId, name, pool.definition, pool.disabled);
+}
+
+// The check of a pool as it is, or as a save would leave it. The key changes
+// with the definition, so that a result is only for the pool as it was checked.
+export function definitionCheck(
+  state: State,
+  workspaceId: number,
+  name: string,
+  definition: Obj,
+  disabled: boolean,
+): PoolCheck {
+  const pool: Pool = {
+    workspaceId,
+    name,
+    version: 0,
+    definition,
+    disabled,
+    launches: {},
+    launchedAt: null,
+    undeclared: new Map(),
+  };
+  const warnings = checkWarnings(state, pool);
+  const resolved = resolveLauncher(state, workspaceId, name, launcherOf(pool));
+  if ("error" in resolved) {
+    return { warnings, result: { ok: false, error: resolved.error, detail: resolved.detail || null } };
+  }
+  const workspace = workspaceName(state, workspaceId) ?? "";
+  const key = `${workspaceId}\0${name}\0${sha256(JSON.stringify(pool.definition))}`;
+  return {
+    warnings,
+    key,
+    request: {
+      pool: name,
+      launcher: resolved.ok,
+      env: launchEnv(state, workspace, null, resolved.ok),
+      args: workerArgs(pool),
+    },
+  };
+}
+
+function checkWarnings(state: State, pool: Pool): CheckWarning[] {
+  const warnings: CheckWarning[] = [];
+  if (pool.disabled) warnings.push({ code: "pool_disabled" });
+  const launcher = launcherOf(pool);
+  const type = launcher?.["type"];
+  if (launcher && typeof type === "string" && REMOTE_LAUNCHERS.has(type)) {
+    const host = engineHostOf(state, launcher);
+    if (/^(localhost|127\.|\[::1\])/i.test(host)) {
+      warnings.push({ code: "engine_host_local", detail: host });
+    }
+  }
+  return warnings;
+}
+
+// The host has made a check.
+export function checked(state: State, key: string, result: CheckResult): void {
+  const now = state.now();
+  for (const [other, { at }] of state.checks) {
+    if (now - at > CHECK_TTL_MS) state.checks.delete(other);
+  }
+  state.checks.set(key, { result, at: now });
+}
+
+// A check's result, for the request that asked for it, which has it once.
+export function takeCheck(state: State, key: string): CheckResult | undefined {
+  const entry = state.checks.get(key);
+  state.checks.delete(key);
+  return entry?.result;
+}
+
 // The pass
 
 // Why a worker's state changed: someone asked, or else why the engine drained it.
-type StateReason = "requested" | "idle" | "expiring" | "spent";
+type StateReason =
+  | "requested"
+  | "idle"
+  | "expiring"
+  | "spent"
+  | "disabled"
+  | "removed"
+  | "replaced"
+  | "restarted";
+
+// The reasons that take a worker out of service for what its pool now is.
+const RETIRING = ["replaced", "restarted", "removed"] as const;
 
 // Appended, as each change to a worker's state is (see the schema).
 function setWorkerState(
@@ -730,8 +955,12 @@ function setWorkerState(
   value: WorkerState,
   reason: StateReason,
 ): void {
-  if (worker.state === value) return;
+  // Retiring one that's already draining (asked for, or idle) is still a
+  // change: it's then not the pool's as it is.
+  const retiring = (RETIRING as readonly string[]).includes(reason);
+  if (worker.state === value && (!retiring || worker.retired)) return;
   worker.state = value;
+  worker.retired = retiring;
   state.sql.run(
     `INSERT INTO worker_states (worker_id, version, state, reason, created_at, created_by)
      VALUES (?, (SELECT COALESCE(MAX(version), 0) + 1 FROM worker_states WHERE worker_id = ?),
@@ -755,21 +984,28 @@ function nextPollAt(worker: Worker, session: Session | undefined): number {
   return worker.lastPollAt + (session?.conn ? CONNECTED_POLL_MS : DISCONNECTED_POLL_MS);
 }
 
-// When an active worker is due to be drained: once it's about to be ended,
-// and, once it's ready, as soon as it's idle and spent, or idle for its
-// pool's timeout.
+// When an active worker is due to be drained: once it's about to be ended;
+// as soon as it's idle, ready or not, if its pool has been disabled or
+// removed; and, once it's ready, as soon as it's idle and spent, or idle for
+// its pool's timeout.
 function drainAt(state: State, worker: Worker, session: Session | undefined): number {
   if (worker.state !== "active" || worker.data === null || !session) return Infinity;
   const end = worker.expiresAt === null ? Infinity : worker.expiresAt - EXPIRY_MARGIN_MS;
-  if (!ready(session) || session.running.size > 0) return end;
-  if (spent(poolOf(state, worker), session)) return -Infinity;
+  if (session.running.size > 0) return end;
+  const pool = poolOf(state, worker);
+  if (!pool || pool.disabled) return -Infinity;
+  if (!ready(session)) return end;
+  if (spent(pool, session)) return -Infinity;
   return Math.min(end, session.idleAt + idleTimeoutMs(state, worker));
 }
 
 // Which of `drainAt`'s reasons it is, once it's due.
 function drainReason(state: State, worker: Worker, session: Session, now: number): StateReason {
   if (expiring(worker, now)) return "expiring";
-  return spent(poolOf(state, worker), session) ? "spent" : "idle";
+  const pool = poolOf(state, worker);
+  if (!pool) return "removed";
+  if (pool.disabled) return "disabled";
+  return spent(pool, session) ? "spent" : "idle";
 }
 
 // When a stop is next due, if one could be: a worker that's lost its session
@@ -798,6 +1034,13 @@ export function runFleet(state: State): boolean {
 function sweep(state: State, worker: Worker, now: number): void {
   let session = sessionOf(state, worker);
   if (!session && worker.sessionId !== null) {
+    // A worker that never became ready (one that couldn't reach the engine,
+    // or was never scheduled) counts against its pool, as a failed launch
+    // would, and is stopped as a failure, however cleanly it then exits.
+    if (worker.data !== null) {
+      worker.lostError = lostReason(state, worker.sessionId);
+      if (worker.lostError) recordFailure(state, poolFor(state, worker), worker.lostError);
+    }
     worker.sessionId = null;
     state.touchWorkers(worker.workspaceId, worker.pool);
   }
@@ -805,7 +1048,7 @@ function sweep(state: State, worker: Worker, now: number): void {
   // command or working directory typically, and counts against its pool as a
   // failed launch would.
   if (session?.readyDeadline != null && now > session.readyDeadline) {
-    recordFailure(state, poolOf(state, worker));
+    recordFailure(state, poolFor(state, worker), "no_targets");
     return deactivate(state, worker, "no_targets", null);
   }
   if (worker.data === null) {
@@ -832,7 +1075,12 @@ function sweep(state: State, worker: Worker, now: number): void {
 
 function poll(state: State, worker: Worker, now: number): void {
   worker.lastPollAt = now;
-  const resolved = resolveLauncher(state, worker.workspaceId, workerLauncher(state, worker));
+  const resolved = resolveLauncher(
+    state,
+    worker.workspaceId,
+    worker.pool,
+    workerLauncher(state, worker),
+  );
   if ("error" in resolved) return pollFailed(state, worker);
   worker.pollingSince = now;
   state.effects.push({
@@ -843,8 +1091,9 @@ function poll(state: State, worker: Worker, now: number): void {
   });
 }
 
-// What it was launched with. One launched before that was kept has only the
-// pool's, while it lasts.
+// What it was launched with: the launcher of the version of its pool that it
+// was launched from. One that isn't known to be from any has only the pool's,
+// while it lasts.
 const workerLauncher = (state: State, worker: Worker) => {
   if (worker.launcher) return worker.launcher;
   const pool = poolOf(state, worker);
@@ -858,6 +1107,12 @@ export function polled(state: State, externalId: string, result: PollResult): vo
   if (result.status === "running") {
     worker.pollFailures = 0;
     worker.firstPollFailureAt = null;
+    const detail = result.detail ?? null;
+    if (detail !== worker.detail) {
+      worker.detail = detail;
+      state.sql.run("UPDATE workers SET detail = ? WHERE id = ?", detail, worker.id);
+      state.touchWorkers(worker.workspaceId, worker.pool);
+    }
   } else if (result.status === "exited") {
     // The launcher may only now know that the launch itself failed, which
     // counts against the pool as it would have at launch. So does a worker
@@ -865,10 +1120,17 @@ export function polled(state: State, externalId: string, result: PollResult): vo
     // would otherwise be launched again, and fail again, straight away.
     const session = sessionOf(state, worker);
     const unready = session !== undefined && !ready(session);
-    if (result.error?.startsWith("launch_") || (result.error !== null && unready)) {
-      recordFailure(state, poolOf(state, worker));
+    if (result.error !== null && (result.error.startsWith("launch_") || unready)) {
+      recordFailure(state, poolFor(state, worker), result.error);
     }
-    deactivate(state, worker, result.error, result.logs);
+    // One given up on for never becoming ready was stopped for it, so its
+    // exit is whatever the stop made it, and what it was last waiting on says
+    // more.
+    if (worker.lostError !== null && (result.error === null || worker.stopRequested)) {
+      deactivate(state, worker, worker.lostError, result.logs ?? worker.detail);
+    } else {
+      deactivate(state, worker, result.error, result.logs);
+    }
   } else {
     pollFailed(state, worker);
   }
@@ -918,7 +1180,12 @@ function stopThroughLauncher(state: State, worker: Worker, now: number): void {
     worker.id,
   );
   state.touchWorkers(worker.workspaceId, worker.pool);
-  const resolved = resolveLauncher(state, worker.workspaceId, workerLauncher(state, worker));
+  const resolved = resolveLauncher(
+    state,
+    worker.workspaceId,
+    worker.pool,
+    workerLauncher(state, worker),
+  );
   if ("error" in resolved) return stopFailed(state, worker, resolved.reason);
   worker.stopping = true;
   worker.stopRetryAt = null;
@@ -965,13 +1232,23 @@ function planLaunches(state: State, now: number): void {
     const head = queue[0];
     if (!head || !state.gives(head.workspaceId)) continue;
     const requires = head.options.effectiveRequires ?? {};
-    const candidates = [...(state.pools.get(head.workspaceId)?.values() ?? [])].filter(
-      (pool) =>
-        !pool.disabled &&
-        launcherOf(pool) !== null &&
-        hostsModule(pool, head.module) &&
-        poolMatches(pool, requires),
-    );
+    const key = targetKey(head.workspaceId, head.module, head.target);
+    const candidates = [...(state.pools.get(head.workspaceId)?.values() ?? [])]
+      .filter(
+        (pool) =>
+          !pool.disabled &&
+          launcherOf(pool) !== null &&
+          hostsModule(pool, head.module) &&
+          poolMatches(pool, requires),
+      )
+      // Not one whose workers come up without the target, until it's due
+      // another try.
+      .filter((pool) => {
+        const until = undeclaredUntil(pool, key);
+        if (until <= now) return true;
+        state.nextLaunchAt = Math.min(state.nextLaunchAt ?? Infinity, until);
+        return false;
+      });
     if (candidates.length === 0) continue;
     // Spread between the pools that would take each, as far as matters: past
     // what a pool could launch for, more demand changes nothing, and stopping
@@ -1005,6 +1282,8 @@ function planLaunches(state: State, now: number): void {
 }
 
 interface Counts {
+  // What a pool's `maxWorkers` is a limit on: those in service, and those on
+  // their way out with nothing left to finish.
   active: number;
   // On their way to taking work: not landed, or not yet ready.
   pending: number;
@@ -1019,14 +1298,23 @@ function poolCounts(state: State): Map<Pool, Counts> {
     const pool = poolOf(state, worker);
     if (!pool) continue;
     const session = sessionOf(state, worker);
-    const pending = session && (worker.data === null || !ready(session)) ? 1 : 0;
+    // One that's been taken out of service is on its way to taking nothing,
+    // and is no reason to hold back the launch of one in its place.
+    const serving = worker.state === "active";
+    // Nor does it count towards its pool's limit while it has work to finish:
+    // that can be waiting on work that only another worker will take, and
+    // would never finish if this one kept that worker from being launched.
+    // With nothing left, it's about to be gone, and counts until it is.
+    if (!serving && session && session.running.size > 0) continue;
+    const pending = session && serving && (worker.data === null || !ready(session)) ? 1 : 0;
+    const latestAt = serving ? worker.createdAt : null;
     const c = counts.get(pool);
     if (!c) {
-      counts.set(pool, { active: 1, pending, latestAt: worker.createdAt });
+      counts.set(pool, { active: 1, pending, latestAt });
     } else {
       c.active++;
       c.pending += pending;
-      c.latestAt = Math.max(c.latestAt ?? 0, worker.createdAt);
+      if (latestAt !== null) c.latestAt = Math.max(c.latestAt ?? 0, latestAt);
     }
   }
   return counts;
@@ -1079,6 +1367,81 @@ function launchDueAt(pool: Pool, counts: Counts): number {
   return Math.max(interval, backoff, holdUntil);
 }
 
+// What an execution is waiting on where no worker can take it, as far as the
+// workspace's pools go, as the queue says it: a reason, and the pools it's
+// about. The pools that would take it are those that host its module, provide
+// what it requires, and take work as long as it may be; `busy` says there are
+// workers that would take it, with no room.
+//
+// - `starting`: a worker is on its way, or is about to be launched (at
+//   `retryAt`, if a pool is holding off).
+// - `failing`: launches are failing, the latest with `error`, and are next
+//   tried at `retryAt`.
+// - `undeclared`: the pools' workers come up without the target, and one is
+//   next tried at `retryAt`.
+// - `full`: the pools have as many workers as they may.
+// - `busy`: there are only workers started some other way, and they're full.
+// - `disabled`: the pools that would take it are disabled.
+// - `too_long`: its timeout is past what the pools take.
+// - `requires`: pools host its module, but none provides what it requires.
+// - `none`: nothing hosts its module at all.
+export function poolsGate(
+  state: State,
+  queued: Pick<Queued, "workspaceId" | "module" | "target" | "options">,
+  busy: boolean,
+  now: number,
+): Json {
+  const gate = (reason: string, pools: Pool[], more: Obj = {}): Json => ({
+    type: "workers",
+    reason,
+    pools: pools.map((pool) => pool.name).sort(),
+    ...more,
+  });
+  const hosting = [...(state.pools.get(queued.workspaceId)?.values() ?? [])].filter(
+    (pool) => launcherOf(pool) !== null && hostsModule(pool, queued.module),
+  );
+  const matching = hosting.filter((pool) =>
+    poolMatches(pool, queued.options.effectiveRequires ?? {}),
+  );
+  const taking = matching.filter((pool) => withinMaxDuration(pool, queued.options.timeoutMs));
+  const willing = taking.filter((pool) => !pool.disabled);
+  if (willing.length === 0) {
+    if (busy) return gate("busy", []);
+    if (taking.length > 0) return gate("disabled", taking);
+    if (matching.length > 0) return gate("too_long", matching);
+    return hosting.length > 0 ? gate("requires", hosting) : gate("none", []);
+  }
+  // Those whose workers have the target, as far as is known. With none, it's
+  // waiting on one that's holding off to try again.
+  const key = targetKey(queued.workspaceId, queued.module, queued.target);
+  const enabled = willing.filter((pool) => undeclaredUntil(pool, key) <= now);
+  if (enabled.length === 0) {
+    const retryAt = Math.min(...willing.map((pool) => undeclaredUntil(pool, key)));
+    return gate("undeclared", willing, { retryAt });
+  }
+  const counts = poolCounts(state);
+  const count = (pool: Pool) => counts.get(pool) ?? EMPTY;
+  const starting = enabled.filter((pool) => count(pool).pending > 0);
+  if (starting.length > 0) return gate("starting", starting);
+  // Failing only if every pool that could launch for it is: one that isn't
+  // will.
+  const working = enabled.filter((pool) => failingValue(pool) === null);
+  if (working.length === 0) {
+    const [next] = enabled
+      .map((pool) => ({ pool, failing: failingValue(pool)! }))
+      .sort((a, b) => (a.failing["retryAt"] as number) - (b.failing["retryAt"] as number));
+    const { error, retryAt } = next!.failing;
+    return gate("failing", enabled, { error: error ?? null, retryAt: retryAt ?? null });
+  }
+  const open = working.filter((pool) => {
+    const max = poolSetting(pool, "maxWorkers");
+    return typeof max !== "number" || count(pool).active < max;
+  });
+  if (open.length === 0) return gate("full", working);
+  const dueAt = Math.min(...open.map((pool) => launchDueAt(pool, count(pool))));
+  return gate("starting", open, dueAt > now ? { retryAt: dueAt } : {});
+}
+
 // The earliest any worker needs looking at, for the timer.
 export function fleetDeadline(state: State): number {
   let at = state.nextLaunchAt ?? Infinity;
@@ -1096,23 +1459,97 @@ export function fleetDeadline(state: State): number {
 }
 
 // Asked for through the API: a worker drained as though it had gone idle, or
-// put back into service.
+// undrained, put back into service. One that's already been asked to leave
+// can't be: nothing takes that back. Nor can one that's been retired, which
+// was launched as its pool no longer is. Not found for one there isn't, or
+// that isn't the pool's named.
 export function changeWorker(
   state: State,
   workspaceId: number,
   externalId: string,
   value: WorkerState,
-): boolean {
+  pool?: string,
+): "ok" | "not_found" | "stopping" | "retired" {
   const worker = findWorker(state, externalId);
-  if (!worker || worker.workspaceId !== workspaceId) return false;
+  if (!worker || worker.workspaceId !== workspaceId) return "not_found";
+  if (pool !== undefined && worker.pool !== pool) return "not_found";
+  const stopping = worker.signalledAt !== null || worker.stopRequested || worker.stopping;
+  if (value === "active" && stopping) return "stopping";
+  if (value === "active" && worker.retired) return "retired";
   setWorkerState(state, worker, value, "requested");
-  return true;
+  return "ok";
+}
+
+// Takes a pool's workers out of service, for others to be launched in their
+// place as there's work: because what a worker is started with has changed
+// (`replaced`), or because it was asked for (`restarted`), as it is when what's
+// changed is somewhere the pool can't see, like the image a tag names. Or for
+// none, as the pool's been deleted (`removed`), so that a busy one isn't taken
+// up by a pool made again under the name. Each is drained: given nothing more,
+// and stopped once it's done what it has, or at once if it has nothing. How
+// many there were.
+export function retireWorkers(
+  state: State,
+  workspaceId: number,
+  name: string,
+  reason: "replaced" | "restarted" | "removed",
+): number {
+  let retired = 0;
+  for (const worker of state.fleet.values()) {
+    if (worker.workspaceId !== workspaceId || worker.pool !== name) continue;
+    if (worker.retired) continue;
+    setWorkerState(state, worker, "draining", reason);
+    retired++;
+  }
+  // The next is in place of these, not one more so soon after them. Nor is how
+  // long these lived for any guide to how long it will: what's changed may be
+  // just that (a function's timeout), or the pool may not be Lambda any more.
+  const pool = state.pools.get(workspaceId)?.get(name);
+  if (pool) {
+    pool.launchedAt = null;
+    if (pool.launches.lifetimeMs !== undefined) {
+      const { lifetimeMs: _, ...launches } = pool.launches;
+      saveLaunches(state, pool, launches);
+    }
+  }
+  return retired;
 }
 
 // What sessions say about the workers they belong to.
 export function sessionWorker(state: State, session: Session): { pool: string; state: string } | null {
   const worker = workerOf(state, session);
   return worker ? { pool: worker.pool, state: worker.state } : null;
+}
+
+// Where executions ran, by the session each was given to: the session, who
+// asked for it, and for a pool's worker, the worker and its pool. From the
+// database, in one query, as it's asked of sessions long gone as well as live
+// ones, and of as many as a run's steps were spread over. A session there's no
+// row for any more is left out.
+export function sessionOrigins(state: State, sessionIds: number[]): Map<number, Obj> {
+  const origins = new Map<number, Obj>();
+  if (sessionIds.length === 0) return origins;
+  const rows = state.sql.all<{
+    id: number;
+    external_id: string;
+    created_by: string | null;
+    worker: string | null;
+    pool: string | null;
+  }>(
+    `SELECT s.id, s.external_id, s.created_by, w.external_id AS worker, w.pool
+     FROM sessions s LEFT JOIN workers w ON w.session_id = s.id
+     WHERE s.id IN (SELECT value FROM json_each(?))`,
+    JSON.stringify([...new Set(sessionIds)]),
+  );
+  for (const row of rows) {
+    origins.set(row.id, {
+      id: row.external_id,
+      createdBy: parsePrincipal(row.created_by),
+      poolName: row.pool,
+      workerId: row.worker,
+    });
+  }
+  return origins;
 }
 
 interface TopicRow {
@@ -1127,6 +1564,8 @@ interface TopicRow {
   deactivated_at: number | null;
   error: string | null;
   logs: string | null;
+  detail: string | null;
+  pool_version: number | null;
   session: string | null;
   executions: number | null;
 }
@@ -1137,8 +1576,8 @@ export function workersValue(state: State, workspaceId: number, pool: string): O
   const value: Obj = {};
   for (const row of state.sql.all<TopicRow>(
     `SELECT w.id, w.external_id, ${WORKER_STATE} AS state, w.created_at, w.started_at,
-       w.start_error, w.stopping_at, w.stop_error, w.deactivated_at, w.error, w.logs,
-       s.external_id AS session, s.executions
+       w.start_error, w.stopping_at, w.stop_error, w.deactivated_at, w.error, w.logs, w.detail,
+       w.pool_version, s.external_id AS session, s.executions
      FROM workers w LEFT JOIN sessions s ON s.id = w.session_id
      WHERE w.workspace_id = ? AND w.pool = ?
      ORDER BY w.id DESC LIMIT ?`,
@@ -1165,6 +1604,9 @@ export function workersValue(state: State, workspaceId: number, pool: string): O
       sessionId: row.session,
       connected: session?.conn != null,
       executions: session?.executions ?? row.executions ?? 0,
+      detail: row.detail,
+      // The version of the pool it was launched from, where that's known.
+      poolVersion: row.pool_version,
     };
   }
   return value;

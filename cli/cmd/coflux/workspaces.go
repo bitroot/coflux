@@ -26,6 +26,7 @@ func init() {
 var workspacesListCmd = &cobra.Command{
 	Use:   "list",
 	Short: "List workspaces",
+	Args:  noArgs,
 	RunE:  runWorkspacesList,
 }
 
@@ -120,6 +121,7 @@ var (
 var workspacesUpdateCmd = &cobra.Command{
 	Use:   "update",
 	Short: "Update a workspace",
+	Args:  noWorkspaceArg,
 	RunE:  runWorkspacesUpdate,
 }
 
@@ -185,6 +187,7 @@ func runWorkspacesUpdate(cmd *cobra.Command, args []string) error {
 var workspacesArchiveCmd = &cobra.Command{
 	Use:   "archive",
 	Short: "Archive a workspace",
+	Args:  noWorkspaceArg,
 	RunE:  runWorkspacesArchive,
 }
 
@@ -216,6 +219,7 @@ func runWorkspacesArchive(cmd *cobra.Command, args []string) error {
 var workspacesPauseCmd = &cobra.Command{
 	Use:   "pause",
 	Short: "Pause a workspace",
+	Args:  noWorkspaceArg,
 	RunE:  runWorkspacesPause,
 }
 
@@ -247,6 +251,7 @@ func runWorkspacesPause(cmd *cobra.Command, args []string) error {
 var workspacesResumeCmd = &cobra.Command{
 	Use:   "resume",
 	Short: "Resume a paused workspace",
+	Args:  noWorkspaceArg,
 	RunE:  runWorkspacesResume,
 }
 

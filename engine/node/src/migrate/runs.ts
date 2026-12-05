@@ -100,7 +100,7 @@ export interface Collected {
 function effectiveRequires(run: Tags, step: Tags): Tags {
   const merged = { ...run, ...step };
   for (const [key, values] of Object.entries(merged)) {
-    if (values.length === 0) delete merged[key];
+    if (values !== true && values.length === 0) delete merged[key];
   }
   return merged;
 }

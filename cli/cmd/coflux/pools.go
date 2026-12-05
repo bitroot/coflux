@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,11 +13,13 @@ import (
 	"reflect"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/BurntSushi/toml"
 	"github.com/bitroot/coflux/cli/internal/api"
+	"github.com/bitroot/coflux/cli/internal/tags"
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
 )
@@ -32,9 +35,16 @@ func init() {
 	poolsCmd.AddCommand(poolsCreateCmd)
 	poolsCmd.AddCommand(poolsUpdateCmd)
 	poolsCmd.AddCommand(poolsDeleteCmd)
-	poolsCmd.AddCommand(poolsLaunchesCmd)
+	poolsCmd.AddCommand(newPoolsWorkersCmd("workers"))
+	poolsCmd.AddCommand(newPoolsWorkersCmd("launches"))
 	poolsCmd.AddCommand(poolsDisableCmd)
 	poolsCmd.AddCommand(poolsEnableCmd)
+	poolsCmd.AddCommand(poolsRestartCmd)
+	poolsCmd.AddCommand(poolsVersionsCmd)
+	poolsCmd.AddCommand(poolsRestoreCmd)
+	poolsCmd.AddCommand(poolsCheckCmd)
+	poolsCmd.AddCommand(poolsDrainCmd)
+	poolsCmd.AddCommand(poolsUndrainCmd)
 	poolsCmd.AddCommand(poolsExportCmd)
 	poolsCmd.AddCommand(poolsImportCmd)
 }
@@ -43,6 +53,7 @@ func init() {
 var poolsListCmd = &cobra.Command{
 	Use:   "list",
 	Short: "List pools",
+	Args:  noArgs,
 	RunE:  runPoolsList,
 }
 
@@ -95,23 +106,66 @@ func runPoolsList(cmd *cobra.Command, args []string) error {
 		}
 		provides := encodeProvides(pool["provides"])
 		accepts := encodeProvides(pool["accepts"])
-		rows = append(rows, []string{name, launcher, modules, provides, accepts})
+		// An enabled pool whose launches are failing is as good as one that's
+		// not there, so it's said here as its state.
+		state := getString(pool, "state")
+		if _, failing := pool["failing"].(map[string]any); failing && state == "active" {
+			state = "failing"
+		}
+		rows = append(rows, []string{name, state, launcher, modules, provides, accepts})
 	}
 
-	printTable([]string{"Name", "Launcher", "Modules", "Provides", "Accepts"}, rows)
+	printTable([]string{"Name", "State", "Launcher", "Modules", "Provides", "Accepts"}, rows)
 	return nil
 }
 
 // pools get
 var poolsGetCmd = &cobra.Command{
-	Use:   "get <name>",
+	Use:   "get <name>[@<version>]",
 	Short: "Get pool configuration",
-	Args:  cobra.ExactArgs(1),
-	RunE:  runPoolsGet,
+	Long: `Show a pool's configuration, as it is, or as it was at one of its versions
+(see 'pools versions'):
+
+  coflux pools get mypool
+  coflux pools get mypool@7`,
+	Args: cobra.ExactArgs(1),
+	RunE: runPoolsGet,
+}
+
+// splitPoolVersion reads a pool named with one of its versions, as
+// "<name>@<version>": the name, and the version, or zero if none's given.
+func splitPoolVersion(arg string) (string, int, error) {
+	name, version, found := strings.Cut(arg, "@")
+	if !found {
+		return arg, 0, nil
+	}
+	number, err := strconv.Atoi(version)
+	if err != nil || number < 1 || name == "" {
+		return "", 0, fmt.Errorf("invalid pool version '%s' (expected <name>@<version>, such as mypool@7)", arg)
+	}
+	return name, number, nil
+}
+
+// poolAtVersion gets a pool as it was at one of its versions.
+func poolAtVersion(ctx context.Context, client *api.Client, workspaceID, name string, version int) (map[string]any, error) {
+	versions, err := client.GetPoolVersions(ctx, workspaceID, name, 1, version+1)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get pool '%s': %w", name, err)
+	}
+	if len(versions) == 0 || versions[0].Version != version {
+		return nil, fmt.Errorf("pool '%s' has no version %d", name, version)
+	}
+	if versions[0].Pool == nil {
+		return nil, fmt.Errorf("pool '%s' was deleted at version %d", name, version)
+	}
+	return versions[0].Pool, nil
 }
 
 func runPoolsGet(cmd *cobra.Command, args []string) error {
-	name := args[0]
+	name, version, err := splitPoolVersion(args[0])
+	if err != nil {
+		return err
+	}
 
 	workspace, err := requireWorkspace()
 	if err != nil {
@@ -128,13 +182,31 @@ func runPoolsGet(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
-	pool, err := client.GetPool(cmd.Context(), workspaceID, name)
-	if err != nil {
-		return fmt.Errorf("failed to get pool '%s': %w", name, err)
+	var pool map[string]any
+	if version > 0 {
+		pool, err = poolAtVersion(cmd.Context(), client, workspaceID, name, version)
+		if err != nil {
+			return err
+		}
+	} else {
+		pool, err = client.GetPool(cmd.Context(), workspaceID, name)
+		if err != nil {
+			return fmt.Errorf("failed to get pool '%s': %w", name, err)
+		}
 	}
 
 	if isOutput("json") {
 		return outputJSON(pool)
+	}
+
+	if state := getString(pool, "state"); state != "" {
+		fmt.Printf("State: %s\n", state)
+	}
+	if version := getFloat64(pool, "version"); version > 0 {
+		fmt.Printf("Version: %d\n", int(version))
+	}
+	if failing, ok := pool["failing"].(map[string]any); ok {
+		fmt.Printf("Failing: %s\n", describeFailing(failing))
 	}
 
 	// Modules (none means the pool hosts everything its workers find)
@@ -191,6 +263,9 @@ func runPoolsGet(cmd *cobra.Command, args []string) error {
 		if dockerHost := getString(launcher, "dockerHost"); dockerHost != "" {
 			fmt.Printf("Docker host: %s\n", dockerHost)
 		}
+		if mode := getString(launcher, "networkMode"); mode != "" {
+			fmt.Printf("Network mode: %s\n", mode)
+		}
 		if ns := getString(launcher, "namespace"); ns != "" {
 			fmt.Printf("Namespace: %s\n", ns)
 		}
@@ -212,6 +287,30 @@ func runPoolsGet(cmd *cobra.Command, args []string) error {
 		}
 		if secret := getString(launcher, "tokenSecret"); secret != "" {
 			fmt.Printf("Token secret: %s\n", secret)
+		}
+		if caCert := getString(launcher, "caCert"); caCert != "" {
+			fmt.Printf("CA certificate: %s\n", caCert)
+		}
+		if secrets := getStringSlice(launcher, "imagePullSecrets"); len(secrets) > 0 {
+			fmt.Printf("Image pull secrets: %s\n", strings.Join(secrets, ", "))
+		}
+		if deadline := getFloat64(launcher, "activeDeadlineSeconds"); deadline > 0 {
+			fmt.Printf("Active deadline: %ds\n", int(deadline))
+		}
+		printSettings("Resources", launcher["resources"])
+		printSettings("Node selector", launcher["nodeSelector"])
+		printSettings("Labels", launcher["labels"])
+		printSettings("Annotations", launcher["annotations"])
+		for _, field := range []struct{ name, key string }{
+			{"Tolerations", "tolerations"},
+			{"Host aliases", "hostAliases"},
+			{"Volumes", "volumes"},
+			{"Volume mounts", "volumeMounts"},
+		} {
+			if items, ok := launcher[field.key].([]any); ok && len(items) > 0 {
+				encoded, _ := json.Marshal(items)
+				fmt.Printf("%s: %s\n", field.name, encoded)
+			}
 		}
 		if function := getString(launcher, "function"); function != "" {
 			fmt.Printf("Function: %s\n", function)
@@ -248,8 +347,10 @@ func runPoolsGet(cmd *cobra.Command, args []string) error {
 		if version := getString(launcher, "platformVersion"); version != "" {
 			fmt.Printf("Platform version: %s\n", version)
 		}
-		if secret := getString(launcher, "credentialsSecret"); secret != "" {
-			fmt.Printf("Credentials secret: %s\n", secret)
+		if secrets, ok := launcher["credentialsSecrets"].(map[string]any); ok {
+			fmt.Printf("Credentials:\n")
+			fmt.Printf("  Access key ID: <%s>\n", secrets["accessKeyId"])
+			fmt.Printf("  Secret access key: <%s>\n", secrets["secretAccessKey"])
 		}
 		if roleArn := getString(launcher, "roleArn"); roleArn != "" {
 			fmt.Printf("Role ARN: %s\n", roleArn)
@@ -257,6 +358,7 @@ func runPoolsGet(cmd *cobra.Command, args []string) error {
 		if externalID := getString(launcher, "roleExternalId"); externalID != "" {
 			fmt.Printf("Role external ID: %s\n", externalID)
 		}
+		printIdentity(cmd.Context(), client, launcher, workspace, name)
 		if endpoint := getString(launcher, "endpoint"); endpoint != "" {
 			fmt.Printf("Endpoint: %s\n", endpoint)
 		}
@@ -284,39 +386,313 @@ func runPoolsGet(cmd *cobra.Command, args []string) error {
 	return nil
 }
 
-// pools launches
-var poolsLaunchesWatch bool
+// awsAudience is whom the engine's tokens for AWS are addressed to.
+const awsAudience = "sts.amazonaws.com"
 
-var poolsLaunchesCmd = &cobra.Command{
-	Use:   "launches <pool> [worker-id]",
-	Short: "Show pool launches",
-	Long: `Show launches for a pool. Without a worker ID, lists all workers.
-With a worker ID, shows details for that specific launch.
+// printIdentity prints whom the engine's tokens say a pool is, where its role
+// would be assumed with one: an ECS or Lambda pool with no credentials of its
+// own, on an engine that signs tokens. It's what the role's trust policy is
+// written against, so it's shown before there's a role as well.
+func printIdentity(ctx context.Context, client *api.Client, launcher map[string]any, workspace, pool string) {
+	if t := getString(launcher, "type"); t != "ecs" && t != "lambda" {
+		return
+	}
+	if _, ok := launcher["credentialsSecrets"].(map[string]any); ok {
+		return
+	}
+	// Left out if the engine can't be asked: the pool is still the pool.
+	issuer, err := client.IdentityIssuer(ctx)
+	if err != nil || issuer == "" {
+		return
+	}
+	fmt.Printf("Identity:\n")
+	fmt.Printf("  Issuer: %s\n", issuer)
+	fmt.Printf("  Audience: %s\n", awsAudience)
+	fmt.Printf("  Subject: workspace:%s:pool:%s\n", workspace, pool)
+}
 
-Use --watch to stream live updates.`,
-	Args: cobra.RangeArgs(1, 2),
-	RunE: runPoolsLaunches,
+// pools versions
+var poolsVersionsLimit int
+
+var poolsVersionsCmd = &cobra.Command{
+	Use:   "versions <name>",
+	Short: "List a pool's versions",
+	Long: `List a pool's versions, newest first. Each time a pool is saved, enabled,
+disabled or deleted is a version of it, with who made it and what it changed.
+A deleted pool's versions are kept.
+
+'pools get <name>@<version>' shows the pool as it was at one, and
+'pools restore <name>@<version>' puts it back to that.`,
+	Args: cobra.ExactArgs(1),
+	RunE: runPoolsVersions,
 }
 
 func init() {
-	poolsLaunchesCmd.Flags().BoolVar(&poolsLaunchesWatch, "watch", false, "Watch for changes")
+	poolsVersionsCmd.Flags().IntVar(&poolsVersionsLimit, "limit", 50, "How many versions to list")
+	poolsRestoreCmd.Flags().Bool("no-check", false, "Save it without asking its launcher whether it could launch")
 }
 
-func runPoolsLaunches(cmd *cobra.Command, args []string) error {
+func runPoolsVersions(cmd *cobra.Command, args []string) error {
+	name := args[0]
+
+	workspace, err := requireWorkspace()
+	if err != nil {
+		return err
+	}
+
+	client, err := newClient()
+	if err != nil {
+		return err
+	}
+
+	workspaceID, err := resolveWorkspaceID(cmd.Context(), client, workspace)
+	if err != nil {
+		return err
+	}
+
+	if poolsVersionsLimit < 1 {
+		return fmt.Errorf("--limit must be at least 1")
+	}
+	versions, err := client.GetPoolVersions(cmd.Context(), workspaceID, name, poolsVersionsLimit, 0)
+	if err != nil {
+		return fmt.Errorf("failed to get pool '%s': %w", name, err)
+	}
+
+	if isOutput("json") {
+		return outputJSON(versions)
+	}
+
+	var rows [][]string
+	for _, version := range versions {
+		by := "-"
+		if version.CreatedBy != nil {
+			by = fmt.Sprintf("%s %s", getString(version.CreatedBy, "type"), getString(version.CreatedBy, "externalId"))
+		}
+		rows = append(rows, []string{
+			strconv.Itoa(version.Version),
+			formatTimestamp(version.CreatedAt / 1000),
+			by,
+			describePoolVersion(version),
+		})
+	}
+	printTable([]string{"Version", "When", "By", "Change"}, rows)
+	if len(versions) == 0 {
+		return nil
+	}
+	if oldest := versions[len(versions)-1].Version; oldest > 1 {
+		fmt.Printf("%s(%d earlier; --limit for more)%s\n", colorDim, oldest-1, colorReset)
+	}
+	return nil
+}
+
+// describePoolVersion says how a version came about, and what it changed.
+func describePoolVersion(version api.PoolVersion) string {
+	const shown = 3
+	var changes []string
+	for i, change := range version.Changes {
+		if i == shown {
+			changes = append(changes, fmt.Sprintf("and %d more", len(version.Changes)-shown))
+			break
+		}
+		changes = append(changes, describePoolChange(change))
+	}
+	summary := strings.Join(changes, ", ")
+	switch version.Change {
+	case "updated":
+		return summary
+	case "restored":
+		text := "restored"
+		if version.RestoredFrom != nil {
+			text += fmt.Sprintf(" from %d", *version.RestoredFrom)
+		}
+		if summary != "" {
+			text += ": " + summary
+		}
+		return text
+	}
+	return version.Change
+}
+
+// describePoolChange says what became of one setting, named as 'pools update
+// --set' names it: a launcher's settings by themselves, and a duration as one.
+func describePoolChange(change api.PoolChange) string {
+	name := strings.TrimPrefix(change.Path, "launcher.")
+	show := func(value any) string {
+		switch v := value.(type) {
+		case string:
+			return v
+		case float64:
+			if strings.HasSuffix(name, "Ms") {
+				return formatDurationMs(int64(v))
+			}
+			return strconv.FormatFloat(v, 'f', -1, 64)
+		}
+		encoded, _ := json.Marshal(value)
+		return string(encoded)
+	}
+	before, after := show(change.Before), show(change.After)
+	name = strings.TrimSuffix(name, "Ms")
+	switch {
+	case change.Before == nil:
+		return fmt.Sprintf("%s set to %s", name, after)
+	case change.After == nil:
+		return fmt.Sprintf("%s unset (was %s)", name, before)
+	}
+	return fmt.Sprintf("%s: %s → %s", name, before, after)
+}
+
+// pools restore
+var poolsRestoreCmd = &cobra.Command{
+	Use:   "restore <name>@<version>",
+	Short: "Put a pool back to how it was at a version",
+	Long: `Put a pool back to how it was at one of its versions (see 'pools versions'),
+as a new version of it. It's saved as any change to it is: its launcher is
+asked first whether it could launch it (unless --no-check), and its workers
+are replaced if what they're started with is different. Whether the pool is
+enabled is left as it is.
+
+A pool that's been deleted is made again:
+
+  coflux pools restore mypool@7`,
+	Args: cobra.ExactArgs(1),
+	RunE: runPoolsRestore,
+}
+
+func runPoolsRestore(cmd *cobra.Command, args []string) error {
+	name, version, err := splitPoolVersion(args[0])
+	if err != nil {
+		return err
+	}
+	if version == 0 {
+		return fmt.Errorf("which version of '%s' to restore isn't given (as %s@<version>; see 'coflux pools versions %s')", name, name, name)
+	}
+
+	workspace, err := requireWorkspace()
+	if err != nil {
+		return err
+	}
+
+	client, err := newClient()
+	if err != nil {
+		return err
+	}
+
+	workspaceID, err := resolveWorkspaceID(cmd.Context(), client, workspace)
+	if err != nil {
+		return err
+	}
+
+	restored, err := client.RestorePool(cmd.Context(), workspaceID, name, version, checkFlag(cmd))
+	var warnings []api.PoolSaveWarning
+	if restored != nil {
+		warnings = restored.Warnings
+	}
+	if err := savedPools(warnings, err); err != nil {
+		if err.Error() == "not_found" {
+			return fmt.Errorf("pool '%s' has no version %d", name, version)
+		}
+		if err.Error() == "version_deleted" {
+			return fmt.Errorf("pool '%s' was deleted at version %d, which isn't something to restore it to", name, version)
+		}
+		return err
+	}
+
+	if !restored.Changed {
+		fmt.Printf("Pool '%s' is already as it was at version %d.\n", name, version)
+		return nil
+	}
+	fmt.Printf("Restored pool '%s' to version %d, as version %d.\n", name, version, restored.Version)
+	return nil
+}
+
+// describeFailing says how a pool's launches are failing: how many in a row,
+// what the latest was, and when it's next tried.
+func describeFailing(failing map[string]any) string {
+	count := int(getFloat64(failing, "failures"))
+	text := fmt.Sprintf("%d launches in a row", count)
+	if count == 1 {
+		text = "its last launch"
+	}
+	if failure := getString(failing, "error"); failure != "" {
+		text += " (" + failure + ")"
+	}
+	if wait := int64(getFloat64(failing, "retryAt")) - time.Now().UnixMilli(); wait > 0 {
+		text += ", next tried in " + formatDurationMs((wait+999)/1000*1000)
+	}
+	return text
+}
+
+// printSettings prints a launcher setting that's a map, a line for each of
+// its values, named as it would be on --set (resources.limits.memory).
+func printSettings(title string, value any) {
+	settings, ok := value.(map[string]any)
+	if !ok || len(settings) == 0 {
+		return
+	}
+	fmt.Printf("%s:\n", title)
+	printSettingLines("", settings)
+}
+
+func printSettingLines(prefix string, settings map[string]any) {
+	for _, key := range sortedKeys(settings) {
+		if nested, ok := settings[key].(map[string]any); ok {
+			printSettingLines(prefix+key+".", nested)
+		} else {
+			fmt.Printf("  %s%s=%v\n", prefix, key, settings[key])
+		}
+	}
+}
+
+// pools workers (and the deprecated pools launches)
+var poolsWorkersWatch bool
+
+func newPoolsWorkersCmd(use string) *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   use + " <pool> [worker-id]",
+		Short: "Show a pool's workers",
+		Long: `Show a pool's workers, newest first, including those that have stopped or
+failed to start. With a worker ID, shows the details of that worker.
+
+Use --watch to stream live updates.`,
+		Args: cobra.RangeArgs(1, 2),
+		RunE: runPoolsWorkers,
+	}
+	cmd.Flags().BoolVar(&poolsWorkersWatch, "watch", false, "Watch for changes")
+
+	if use == "launches" {
+		cmd.Hidden = true
+		cmd.Short = "Deprecated: use 'coflux pools workers'"
+		cmd.SetHelpFunc(func(c *cobra.Command, args []string) {
+			warnLaunchesCommand()
+			c.Parent().HelpFunc()(c, args)
+		})
+	}
+	return cmd
+}
+
+func warnLaunchesCommand() {
+	fmt.Fprintln(os.Stderr, "warning: 'coflux pools launches' is deprecated; use 'coflux pools workers'")
+}
+
+func runPoolsWorkers(cmd *cobra.Command, args []string) error {
+	if cmd.Name() == "launches" {
+		warnLaunchesCommand()
+	}
+
 	poolName := args[0]
 
 	if len(args) == 2 {
-		return runPoolsLaunchDetail(cmd, poolName, args[1])
+		return runPoolsWorkerDetail(cmd, poolName, args[1])
 	}
 
-	if poolsLaunchesWatch {
-		return runPoolsLaunchFollow(cmd, poolName)
+	if poolsWorkersWatch {
+		return runPoolsWorkerFollow(cmd, poolName)
 	}
 
-	return runPoolsLaunchList(cmd, poolName)
+	return runPoolsWorkerList(cmd, poolName)
 }
 
-func runPoolsLaunchList(cmd *cobra.Command, poolName string) error {
+func runPoolsWorkerList(cmd *cobra.Command, poolName string) error {
 	workspace, err := requireWorkspace()
 	if err != nil {
 		return err
@@ -349,7 +725,7 @@ func runPoolsLaunchList(cmd *cobra.Command, poolName string) error {
 	return nil
 }
 
-func runPoolsLaunchFollow(cmd *cobra.Command, poolName string) error {
+func runPoolsWorkerFollow(cmd *cobra.Command, poolName string) error {
 	workspace, err := requireWorkspace()
 	if err != nil {
 		return err
@@ -382,10 +758,11 @@ func runPoolsLaunchFollow(cmd *cobra.Command, poolName string) error {
 }
 
 type workerRow struct {
-	id     string
-	status string
-	error  string
-	ts     int64
+	id      string
+	status  string
+	error   string
+	ts      int64
+	version int
 }
 
 func buildWorkerRows(workers map[string]any) []workerRow {
@@ -396,7 +773,12 @@ func buildWorkerRows(workers map[string]any) []workerRow {
 			continue
 		}
 		status, errMsg, ts := workerStatus(w)
-		rows = append(rows, workerRow{id: id, status: status, error: errMsg, ts: ts})
+		// What the launcher last said of one that's still going (what its
+		// pod is waiting on, say), where there's no error to show.
+		if errMsg == "" && getFloat64(w, "deactivatedAt") == 0 {
+			errMsg = firstLine(getString(w, "detail"), 100)
+		}
+		rows = append(rows, workerRow{id: id, status: status, error: errMsg, ts: ts, version: int(getFloat64(w, "poolVersion"))})
 	}
 	// Sort by timestamp descending (most recent first)
 	sort.Slice(rows, func(i, j int) bool {
@@ -408,20 +790,26 @@ func buildWorkerRows(workers map[string]any) []workerRow {
 func renderWorkerLines(data map[string]any) []string {
 	workers, _ := data["workers"].(map[string]any)
 	if workers == nil {
-		return []string{colorDim + "No launches." + colorReset}
+		return []string{colorDim + "No workers." + colorReset}
 	}
 
 	rows := buildWorkerRows(workers)
 
 	if len(rows) == 0 {
-		return []string{colorDim + "No launches." + colorReset}
+		return []string{colorDim + "No workers." + colorReset}
 	}
 
 	var lines []string
 	for _, r := range rows {
 		ts := colorDim + formatMillis(r.ts) + colorReset
 		statusStr := formatWorkerStatus(r.status)
-		line := fmt.Sprintf("%s  %s  %s", ts, r.id, statusStr)
+		// The version of the pool it was launched from, which tells those from
+		// before a change from those since.
+		id := r.id
+		if r.version > 0 {
+			id += fmt.Sprintf("  v%d", r.version)
+		}
+		line := fmt.Sprintf("%s  %s  %s", ts, id, statusStr)
 		if r.error != "" {
 			line += "  " + r.error
 		}
@@ -454,6 +842,10 @@ func workerStatus(w map[string]any) (status, errMsg string, ts int64) {
 	}
 	if startedAt > 0 {
 		ts = int64(startedAt)
+		// Taken out of service: given nothing more, and stopped once it's done.
+		if state, _ := w["state"].(string); state == "draining" {
+			return "draining", "", ts
+		}
 		if connected {
 			return "running", "", ts
 		}
@@ -476,6 +868,8 @@ func formatWorkerStatus(status string) string {
 		return colorBlue + "◆ Started" + colorReset
 	case "starting":
 		return colorDim + "◇ Starting" + colorReset
+	case "draining":
+		return colorYellow + "◆ Draining" + colorReset
 	case "stopping":
 		return colorYellow + "◆ Stopping" + colorReset
 	case "stopped":
@@ -487,7 +881,7 @@ func formatWorkerStatus(status string) string {
 	}
 }
 
-func runPoolsLaunchDetail(cmd *cobra.Command, poolName, workerID string) error {
+func runPoolsWorkerDetail(cmd *cobra.Command, poolName, workerID string) error {
 	workspace, err := requireWorkspace()
 	if err != nil {
 		return err
@@ -548,12 +942,33 @@ func runPoolsLaunchDetail(cmd *cobra.Command, poolName, workerID string) error {
 	if connected, ok := w["connected"].(bool); ok {
 		fmt.Printf("Connected:      %v\n", connected)
 	}
+	if version := getFloat64(w, "poolVersion"); version > 0 {
+		fmt.Printf("Pool version:   %d\n", int(version))
+	}
+	if session := getString(w, "sessionId"); session != "" {
+		fmt.Printf("Session:        %s\n", session)
+	}
+	if executions, ok := w["executions"].(float64); ok {
+		fmt.Printf("Executions:     %d\n", int(executions))
+	}
+	if detail := getString(w, "detail"); detail != "" {
+		fmt.Printf("Detail:         %s\n", detail)
+	}
 
 	if logs, _ := w["logs"].(string); logs != "" {
 		fmt.Printf("\nLogs:\n%s%s%s\n", colorDim, logs, colorReset)
 	}
 
 	return nil
+}
+
+// firstLine is the first line of some text, cut to a length that fits a row.
+func firstLine(text string, max int) string {
+	line, _, _ := strings.Cut(text, "\n")
+	if runes := []rune(line); len(runes) > max {
+		return string(runes[:max-1]) + "…"
+	}
+	return line
 }
 
 func formatMillis(ms int64) string {
@@ -599,13 +1014,20 @@ lambda).
 Use --set to set field values. Values are parsed as JSON if valid, otherwise
 treated as strings.
 
+Use --from in place of --type to make it from another pool, as that one is, or
+as it was at one of its versions (see 'pools versions'), with --set and --unset
+for what's to be different. The other pool can be one that's been deleted, by
+a version it had.
+
 Examples:
   coflux pools create my-pool --type kubernetes --set image=foo:latest --set namespace=default
   coflux pools create my-pool --type docker --set image=myapp:v1 --modules mod1,mod2
   coflux pools create my-pool --type process --set directory=/app --set concurrency=5
   coflux pools create my-pool --type ecs --set cluster=workers --set taskDefinition=myapp --set region=eu-west-2 --set subnets=subnet-1
   coflux pools create my-pool --type lambda --set function=coflux-worker --set region=eu-west-2
-  coflux pools create my-pool --type ecs ... --set launchPolicy=demand --set maxWorkers=20`,
+  coflux pools create my-pool --type ecs ... --set launchPolicy=demand --set maxWorkers=20
+  coflux pools create staging --from my-pool --set image=myapp:staging --unset maxWorkers
+  coflux pools create my-pool-v7 --from my-pool@7`,
 	Args: cobra.ExactArgs(1),
 	RunE: runPoolsCreate,
 }
@@ -633,11 +1055,15 @@ Examples:
 func init() {
 	// pools create flags
 	poolsCreateCmd.Flags().String("type", "", "Launcher type (kubernetes, docker, process, ecs, lambda)")
-	_ = poolsCreateCmd.MarkFlagRequired("type")
+	poolsCreateCmd.Flags().String("from", "", "A pool to make it from, as <name> or <name>@<version>, in place of --type")
+	poolsCreateCmd.Flags().StringArray("unset", nil, "With --from, a field to leave unset")
+	poolsCreateCmd.MarkFlagsOneRequired("type", "from")
+	poolsCreateCmd.MarkFlagsMutuallyExclusive("type", "from")
 	poolsCreateCmd.Flags().StringArray("set", nil, "Set a field value (key=value)")
 	poolsCreateCmd.Flags().StringSliceP("modules", "m", nil, "Modules to be hosted (a name covers its submodules; default: all)")
 	poolsCreateCmd.Flags().StringSlice("provides", nil, "Features that workers provide")
 	poolsCreateCmd.Flags().StringSlice("accepts", nil, "Tags that executions must have")
+	poolsCreateCmd.Flags().Bool("no-check", false, "Save it without asking its launcher whether it could launch")
 
 	// pools update flags
 	poolsUpdateCmd.Flags().StringArray("set", nil, "Set a field value (key=value)")
@@ -647,6 +1073,7 @@ func init() {
 	poolsUpdateCmd.Flags().StringSlice("accepts", nil, "Tags that executions must have")
 	poolsUpdateCmd.Flags().Bool("no-provides", false, "Clear provides")
 	poolsUpdateCmd.Flags().Bool("no-accepts", false, "Clear accepts")
+	poolsUpdateCmd.Flags().Bool("no-check", false, "Save it without asking its launcher whether it could launch")
 }
 
 // parseSetValue parses the value part of a --set flag.
@@ -724,7 +1151,7 @@ var launcherFields = map[string]bool{
 	"cluster": true, "taskDefinition": true, "region": true,
 	"containerName": true, "launchType": true, "capacityProvider": true,
 	"subnets": true, "securityGroups": true, "assignPublicIp": true,
-	"platformVersion": true, "credentialsSecret": true, "roleArn": true,
+	"platformVersion": true, "credentialsSecrets": true, "roleArn": true,
 	"roleExternalId": true, "endpoint": true,
 	"function": true, "qualifier": true,
 	"engineHost": true, "engineSecure": true, "adapter": true,
@@ -755,12 +1182,20 @@ func renameLegacyLauncherFields(launcher map[string]any) {
 // mapSubkeyFields lists launcher fields that support dotted sub-key access
 // (e.g. labels.team=ml, annotations.prometheus.io/scrape=true).
 var mapSubkeyFields = map[string]bool{
-	"env":          true,
-	"envSecrets":   true,
-	"labels":       true,
-	"annotations":  true,
-	"nodeSelector": true,
-	"resources":    true,
+	"env":                true,
+	"envSecrets":         true,
+	"credentialsSecrets": true,
+	"labels":             true,
+	"annotations":        true,
+	"nodeSelector":       true,
+	"resources":          true,
+}
+
+// nestedSubkeyFields lists those whose sub-keys are paths in turn
+// (resources.limits.memory). The others' are names, which can have dots of
+// their own (annotations.prometheus.io/scrape).
+var nestedSubkeyFields = map[string]bool{
+	"resources": true,
 }
 
 // isValidFieldName checks if a field name (possibly with dotted prefix) is valid.
@@ -839,6 +1274,12 @@ func collectFieldOps(cmd *cobra.Command) ([]poolFieldOp, error) {
 			ops = append(ops, poolFieldOp{action: "set", key: field, value: ms})
 			continue
 		}
+		// A variable or a label is text whatever it looks like: PORT=8080 is
+		// "8080", and scrape=true is "true".
+		if base, _, ok := strings.Cut(key, "."); ok && mapSubkeyFields[base] && !nestedSubkeyFields[base] {
+			ops = append(ops, poolFieldOp{action: "set", key: key, value: val})
+			continue
+		}
 		ops = append(ops, poolFieldOp{action: "set", key: key, value: parseSetValue(val)})
 	}
 
@@ -906,12 +1347,24 @@ func applyOps(ops []poolFieldOp, includeLauncher bool) map[string]any {
 			if !ok {
 				m = make(map[string]any)
 			}
+			launcher[base] = m
+			if nestedSubkeyFields[base] {
+				path := strings.Split(sub, ".")
+				for _, part := range path[:len(path)-1] {
+					next, ok := m[part].(map[string]any)
+					if !ok {
+						next = make(map[string]any)
+						m[part] = next
+					}
+					m = next
+				}
+				sub = path[len(path)-1]
+			}
 			if op.action == "set" {
 				m[sub] = op.value
 			} else {
 				m[sub] = nil
 			}
-			launcher[base] = m
 		} else {
 			// Launcher-level field
 			hasLauncher = true
@@ -956,6 +1409,32 @@ func runPoolsCreate(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
+	// From another pool, what's given is how it's to differ.
+	if from, _ := cmd.Flags().GetString("from"); from != "" {
+		source, version, err := splitPoolVersion(from)
+		if err != nil {
+			return err
+		}
+		warnings, err := client.CreatePoolFrom(cmd.Context(), workspaceID, name, source, version, applyOps(ops, true), checkFlag(cmd))
+		if err := savedPools(warnings, err); err != nil {
+			// (The engine says it's the pool to make it from that isn't there.)
+			switch {
+			case strings.HasPrefix(err.Error(), "not_found") && version > 0:
+				return fmt.Errorf("pool '%s' has no version %d", source, version)
+			case strings.HasPrefix(err.Error(), "not_found"):
+				return fmt.Errorf("pool '%s' not found", source)
+			case err.Error() == "version_deleted":
+				return fmt.Errorf("pool '%s' was deleted at version %d", source, version)
+			}
+			return err
+		}
+		fmt.Printf("Created pool '%s', from '%s'.\n", name, from)
+		return nil
+	}
+	if unset, _ := cmd.Flags().GetStringArray("unset"); len(unset) > 0 {
+		return fmt.Errorf("--unset is for a pool made from another (--from)")
+	}
+
 	// Build the pool definition
 	pool := applyOps(ops, true)
 
@@ -967,7 +1446,7 @@ func runPoolsCreate(cmd *cobra.Command, args []string) error {
 	launcher["type"] = launcherType
 	pool["launcher"] = launcher
 
-	if err := client.CreatePool(cmd.Context(), workspaceID, name, pool); err != nil {
+	if err := savedPools(client.CreatePool(cmd.Context(), workspaceID, name, pool, checkFlag(cmd))); err != nil {
 		return err
 	}
 
@@ -1006,7 +1485,7 @@ func runPoolsUpdate(cmd *cobra.Command, args []string) error {
 	// Build the patch (only includes fields that were explicitly set/unset)
 	pool := applyOps(ops, true)
 
-	if err := client.UpdatePool(cmd.Context(), workspaceID, name, pool); err != nil {
+	if err := savedPools(client.UpdatePool(cmd.Context(), workspaceID, name, pool, checkFlag(cmd))); err != nil {
 		return err
 	}
 
@@ -1043,7 +1522,7 @@ func runPoolsDelete(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
-	if err := client.UpdatePool(cmd.Context(), workspaceID, name, nil); err != nil {
+	if _, err := client.UpdatePool(cmd.Context(), workspaceID, name, nil, true); err != nil {
 		return err
 	}
 
@@ -1086,13 +1565,93 @@ func runPoolsDisable(cmd *cobra.Command, args []string) error {
 	return nil
 }
 
+// pools restart
+var poolsRestartCmd = &cobra.Command{
+	Use:   "restart <name>",
+	Short: "Replace a pool's workers",
+	Long: `Replace a pool's workers. Each is given no more work and stopped once it has
+finished what it's running, and others are launched as there's work for them.
+
+Changing what a pool's workers are started with (its launcher, modules, provides
+or accepts) does this by itself. Use it when that has changed somewhere the pool
+doesn't say: a new image behind the same tag, a new revision of an ECS task
+definition, or new code for a Lambda function.`,
+	Args: cobra.ExactArgs(1),
+	RunE: runPoolsRestart,
+}
+
+func runPoolsRestart(cmd *cobra.Command, args []string) error {
+	name := args[0]
+
+	workspace, err := requireWorkspace()
+	if err != nil {
+		return err
+	}
+
+	client, err := newClient()
+	if err != nil {
+		return err
+	}
+
+	workspaceID, err := resolveWorkspaceID(cmd.Context(), client, workspace)
+	if err != nil {
+		return err
+	}
+
+	if err := client.RestartPool(cmd.Context(), workspaceID, name); err != nil {
+		return err
+	}
+
+	fmt.Printf("Restarted pool '%s'.\n", name)
+	return nil
+}
+
 // pools enable
 var poolsEnableCmd = &cobra.Command{
 	Use:   "enable <name>",
 	Short: "Enable a pool",
-	Long:  `Enable a previously disabled pool. The pool will resume accepting new executions and launching workers.`,
-	Args:  cobra.ExactArgs(1),
-	RunE:  runPoolsEnable,
+	Long: `Enable a previously disabled pool. The pool will resume accepting new executions and launching workers.
+
+The pool's launcher is asked first whether it could launch a worker, and the
+pool is left disabled if it couldn't (see 'pools check'). Use --no-check to
+enable it anyway.`,
+	Args: cobra.ExactArgs(1),
+	RunE: runPoolsEnable,
+}
+
+func init() {
+	poolsEnableCmd.Flags().Bool("no-check", false, "Save it without asking its launcher whether it could launch")
+}
+
+// checkFlag is whether a save is to be checked: it is unless --no-check.
+func checkFlag(cmd *cobra.Command) bool {
+	skip, _ := cmd.Flags().GetBool("no-check")
+	return !skip
+}
+
+// savedPools reports on a save of pools. One that was refused because a pool
+// wouldn't launch says how to make it anyway, and one made without a
+// launcher having been asked says so, as a warning.
+func savedPools(warnings []api.PoolSaveWarning, err error) error {
+	var wont *api.PoolsWontLaunch
+	if errors.As(err, &wont) {
+		return fmt.Errorf("%w\nNothing was changed. Use --no-check to save it anyway.", err)
+	}
+	if err != nil {
+		return err
+	}
+	for _, warning := range warnings {
+		reason := ""
+		if warning.Error != "" {
+			reason = " (" + warning.Error
+			if warning.Detail != "" {
+				reason += ": " + warning.Detail
+			}
+			reason += ")"
+		}
+		fmt.Fprintf(os.Stderr, "warning: pool '%s' wasn't checked: its launcher couldn't be asked%s\n", warning.Pool, reason)
+	}
+	return nil
 }
 
 func runPoolsEnable(cmd *cobra.Command, args []string) error {
@@ -1113,12 +1672,163 @@ func runPoolsEnable(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
-	if err := client.EnablePool(cmd.Context(), workspaceID, name); err != nil {
+	if err := savedPools(client.EnablePool(cmd.Context(), workspaceID, name, checkFlag(cmd))); err != nil {
 		return err
 	}
 
 	fmt.Printf("Enabled pool '%s'.\n", name)
 	return nil
+}
+
+// pools drain, pools undrain
+var poolsDrainCmd = &cobra.Command{
+	Use:   "drain <pool> <worker-id>",
+	Short: "Drain one of a pool's workers",
+	Long: `Drain one of a pool's workers: it's given no more work, and once it has finished
+what it's running, it's asked to stop. The pool launches another worker if
+there's work waiting for one.
+
+Until the worker has been asked to stop, 'pools undrain' puts it back into service.
+Worker IDs are listed by 'pools workers'.`,
+	Args: cobra.ExactArgs(2),
+	RunE: func(cmd *cobra.Command, args []string) error {
+		return runPoolsChangeWorker(cmd, args, (*api.Client).DrainWorker, "Draining")
+	},
+}
+
+var poolsUndrainCmd = &cobra.Command{
+	Use:   "undrain <pool> <worker-id>",
+	Short: "Put a drained worker back into service",
+	Long: `Put a drained worker back into service, so that it takes work again.
+
+A worker that has already been asked to stop (having finished what it was
+running) can't be undrained, nor can one that was drained because its pool
+changed, was restarted or was deleted.`,
+	Args: cobra.ExactArgs(2),
+	RunE: func(cmd *cobra.Command, args []string) error {
+		return runPoolsChangeWorker(cmd, args, (*api.Client).UndrainWorker, "Undrained")
+	},
+}
+
+func runPoolsChangeWorker(
+	cmd *cobra.Command,
+	args []string,
+	change func(*api.Client, context.Context, string, string, string) error,
+	done string,
+) error {
+	pool, worker := args[0], args[1]
+
+	workspace, err := requireWorkspace()
+	if err != nil {
+		return err
+	}
+
+	client, err := newClient()
+	if err != nil {
+		return err
+	}
+
+	workspaceID, err := resolveWorkspaceID(cmd.Context(), client, workspace)
+	if err != nil {
+		return err
+	}
+
+	if err := change(client, cmd.Context(), workspaceID, pool, worker); err != nil {
+		return err
+	}
+
+	fmt.Printf("%s worker '%s' of pool '%s'.\n", done, worker, pool)
+	return nil
+}
+
+// pools check
+var poolsCheckCmd = &cobra.Command{
+	Use:   "check <name>",
+	Short: "Check that a pool can launch workers",
+	Long: `Check that a pool can launch workers, without launching one.
+
+The engine asks the pool's launcher only what it can without starting anything:
+that its secrets resolve and its credentials work, and that the task definition,
+function, image or directory it names is there. A Kubernetes pool's job is
+created as a dry run, which the cluster checks as it would a real one.
+
+Exits with an error if a launch would fail.`,
+	Args: cobra.ExactArgs(1),
+	RunE: runPoolsCheck,
+}
+
+// What the engine's check warnings mean. Anything not listed is printed by
+// its code.
+var poolCheckWarnings = map[string]string{
+	"pool_disabled":     "The pool is disabled, so it won't launch anything.",
+	"engine_host_local": "Workers will connect to %s, which they can't reach from where they run. Set the pool's engineHost.",
+}
+
+func runPoolsCheck(cmd *cobra.Command, args []string) error {
+	name := args[0]
+
+	workspace, err := requireWorkspace()
+	if err != nil {
+		return err
+	}
+
+	client, err := newClient()
+	if err != nil {
+		return err
+	}
+
+	workspaceID, err := resolveWorkspaceID(cmd.Context(), client, workspace)
+	if err != nil {
+		return err
+	}
+
+	check, err := client.CheckPool(cmd.Context(), workspaceID, name)
+	if err != nil {
+		return err
+	}
+
+	if isOutput("json") {
+		if err := outputJSON(check); err != nil {
+			return err
+		}
+	} else {
+		for _, line := range poolCheckLines(name, check) {
+			fmt.Println(line)
+		}
+	}
+	// What was wrong has been said, in the output.
+	if !check.OK {
+		return exitStatus(1)
+	}
+	return nil
+}
+
+func poolCheckLines(name string, check *api.PoolCheck) []string {
+	var lines []string
+	if check.OK {
+		lines = append(lines, fmt.Sprintf("%s✓%s Pool '%s' can launch workers.", colorGreen, colorReset, name))
+	} else {
+		lines = append(lines, fmt.Sprintf("%s✗%s Pool '%s' can't launch workers: %s", colorRed, colorReset, name, check.Error))
+	}
+	if check.Detail != "" {
+		for _, line := range strings.Split(check.Detail, "\n") {
+			lines = append(lines, "  "+line)
+		}
+	}
+	for _, warning := range check.Warnings {
+		text, ok := poolCheckWarnings[warning.Code]
+		switch {
+		case !ok:
+			text = warning.Code
+			if warning.Detail != "" {
+				text += ": " + warning.Detail
+			}
+		case strings.Contains(text, "%s"):
+			text = fmt.Sprintf(text, warning.Detail)
+		}
+		lines = append(lines, fmt.Sprintf("%s!%s %s", colorYellow, colorReset, text))
+	}
+	return lines
 }
 
 // pools export
@@ -1129,6 +1839,7 @@ var poolsExportOnly []string
 var poolsExportCmd = &cobra.Command{
 	Use:   "export",
 	Short: "Export pool configuration",
+	Args:  noArgs,
 	Long: `Export all pool configurations for the workspace as TOML. Writes to stdout by default.
 
 Pools refer to secrets by name, so an export never contains a secret's value.
@@ -1138,7 +1849,7 @@ Importing it elsewhere needs the same secrets to exist there.`,
 
 func init() {
 	poolsExportCmd.Flags().StringVarP(&poolsExportOutput, "output", "o", "", "Output file (default: stdout)")
-	poolsExportCmd.Flags().StringSliceVar(&poolsExportOnly, "only", nil, "Export only named pools")
+	poolsExportCmd.Flags().StringSliceVar(&poolsExportOnly, "only", nil, "Export only named pools (one named as <name>@<version> is as it was at that version)")
 }
 
 func runPoolsExport(cmd *cobra.Command, args []string) error {
@@ -1167,8 +1878,20 @@ func runPoolsExport(cmd *cobra.Command, args []string) error {
 	// Filter by --only if specified
 	if len(poolsExportOnly) > 0 {
 		onlySet := make(map[string]bool)
-		for _, name := range poolsExportOnly {
+		for _, only := range poolsExportOnly {
+			name, version, err := splitPoolVersion(only)
+			if err != nil {
+				return err
+			}
 			onlySet[name] = true
+			// One named with a version is as it was then, whatever it is now.
+			if version > 0 {
+				pool, err := poolAtVersion(cmd.Context(), client, workspaceID, name, version)
+				if err != nil {
+					return err
+				}
+				pools[name] = exportedPool(pool)
+			}
 		}
 		for name := range pools {
 			if !onlySet[name] {
@@ -1232,6 +1955,7 @@ func init() {
 	poolsImportCmd.Flags().BoolVar(&poolsImportDryRun, "dry-run", false, "Show changes without applying")
 	poolsImportCmd.Flags().BoolVar(&poolsImportYes, "yes", false, "Skip confirmation prompt")
 	poolsImportCmd.Flags().StringSliceVar(&poolsImportOnly, "only", nil, "Only apply changes to named pools")
+	poolsImportCmd.Flags().Bool("no-check", false, "Save them without asking their launchers whether they could launch")
 }
 
 func runPoolsImport(cmd *cobra.Command, args []string) error {
@@ -1356,7 +2080,7 @@ func runPoolsImport(cmd *cobra.Command, args []string) error {
 	}
 
 	// Apply
-	if err := client.UpdatePools(cmd.Context(), workspaceID, desiredPools, result.ETag); err != nil {
+	if err := savedPools(client.UpdatePools(cmd.Context(), workspaceID, desiredPools, result.ETag, checkFlag(cmd))); err != nil {
 		if errors.Is(err, api.ErrConflict) {
 			return fmt.Errorf("pool configuration has changed since plan was generated, re-run to see updated plan")
 		}
@@ -1399,26 +2123,7 @@ func runPoolsImport(cmd *cobra.Command, args []string) error {
 // Helper functions
 
 func encodeProvides(provides any) string {
-	if provides == nil {
-		return ""
-	}
-	m, ok := provides.(map[string]any)
-	if !ok {
-		return ""
-	}
-	var parts []string
-	for _, k := range sortedKeys(m) {
-		if values, ok := m[k].([]any); ok {
-			var vals []string
-			for _, val := range values {
-				if s, ok := val.(string); ok {
-					vals = append(vals, s)
-				}
-			}
-			parts = append(parts, fmt.Sprintf("%s:%s", k, strings.Join(vals, ",")))
-		}
-	}
-	return strings.Join(parts, " ")
+	return tags.FromJSON(provides).Format()
 }
 
 func printEngineHost(launcher map[string]any) {
@@ -1444,25 +2149,8 @@ func printEngineHost(launcher map[string]any) {
 	}
 }
 
-func parseProvides(args []string) map[string][]string {
-	result := make(map[string][]string)
-	for _, arg := range args {
-		for _, part := range strings.Split(arg, ";") {
-			if part == "" {
-				continue
-			}
-			var key, values string
-			if k, v, ok := strings.Cut(part, ":"); ok {
-				key = k
-				values = v
-			} else {
-				key = part
-				values = "true"
-			}
-			result[key] = append(result[key], strings.Split(values, ",")...)
-		}
-	}
-	return result
+func parseProvides(args []string) tags.Set {
+	return tags.Parse(args)
 }
 
 // TOML <-> API conversion
@@ -1552,7 +2240,7 @@ var camelToSnake = map[string]string{
 	"assignPublicIp":        "assign_public_ip",
 	"platformVersion":       "platform_version",
 	"tokenSecret":           "token_secret",
-	"credentialsSecret":     "credentials_secret",
+	"credentialsSecrets":    "credentials_secrets",
 	"roleArn":               "role_arn",
 	"roleExternalId":        "role_external_id",
 	"envSecrets":            "env_secrets",
@@ -1568,6 +2256,28 @@ func init() {
 	// Old names, read on import and renamed with the camelCase ones.
 	snakeToCamel["server_host"] = "serverHost"
 	snakeToCamel["server_secure"] = "serverSecure"
+}
+
+// exportedPool is a pool at one of its versions as an export gives a pool:
+// with tags and modules left out where it has none.
+func exportedPool(pool map[string]any) map[string]any {
+	exported := make(map[string]any, len(pool))
+	for key, value := range pool {
+		switch v := value.(type) {
+		case map[string]any:
+			if len(v) == 0 && (key == "provides" || key == "accepts") {
+				continue
+			}
+		case []any:
+			if len(v) == 0 && key == "modules" {
+				continue
+			}
+		case nil:
+			continue
+		}
+		exported[key] = value
+	}
+	return exported
 }
 
 func apiPoolToTOML(pool map[string]any) map[string]any {
@@ -1624,7 +2334,7 @@ func apiLauncherToTOML(launcher map[string]any) map[string]any {
 		if snakeKey, ok := camelToSnake[k]; ok {
 			key = snakeKey
 		}
-		if key == "env" || key == "env_secrets" {
+		if key == "env" || key == "env_secrets" || key == "credentials_secrets" {
 			if m, ok := v.(map[string]any); ok {
 				result[key] = inlineMap{m}
 				continue
@@ -1731,7 +2441,8 @@ func toStringSlice(v any) []string {
 	}
 }
 
-// toStringSliceMap converts TOML map values to map[string][]string
+// toStringSliceMap converts TOML map values to map[string][]string, except
+// that `true` (any value) is kept, and a `false` key is dropped
 func toStringSliceMap(v any) map[string]any {
 	m, ok := v.(map[string]any)
 	if !ok {
@@ -1739,6 +2450,12 @@ func toStringSliceMap(v any) map[string]any {
 	}
 	result := make(map[string]any)
 	for k, val := range m {
+		if b, ok := val.(bool); ok {
+			if b {
+				result[k] = true
+			}
+			continue
+		}
 		result[k] = toStringSlice(val)
 	}
 	return result
@@ -2116,24 +2833,17 @@ func formatMap(m map[string]any) string {
 	return "{" + strings.Join(parts, ", ") + "}"
 }
 
-func formatTagSet(tags map[string]any) string {
-	keys := sortedKeys(tags)
-	parts := make([]string, 0, len(keys))
-	for _, k := range keys {
-		if vals, ok := tags[k].([]any); ok {
-			var vs []string
-			for _, v := range vals {
-				vs = append(vs, fmt.Sprintf("%v", v))
-			}
-			parts = append(parts, k+":"+strings.Join(vs, ","))
-		}
-	}
-	return strings.Join(parts, " ")
+func formatTagSet(set map[string]any) string {
+	return tags.FromJSON(set).Format()
 }
 
 func getAnySlice(m map[string]any, key string) []any {
-	if v, ok := m[key].([]any); ok {
+	switch v := m[key].(type) {
+	case []any:
 		return v
+	case []string:
+		// (As a pool read from a file has its modules)
+		return toAnySlice(v)
 	}
 	return nil
 }

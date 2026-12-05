@@ -22,6 +22,7 @@ var (
 var setupCmd = &cobra.Command{
 	Use:   "setup",
 	Short: "Set up coflux.toml for this project",
+	Args:  noArgs,
 	Long: `Sets up the coflux.toml configuration file for this project.
 
 This command helps configure your project to work with Coflux by:

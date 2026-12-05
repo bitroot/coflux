@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"syscall"
+	"time"
 
 	topicalclient "github.com/bitroot/coflux/cli/internal/topical"
 	"golang.org/x/term"
@@ -22,6 +23,9 @@ type stepState struct {
 	Attempt  string // latest execution attempt (e.g., "1")
 	Status   string
 	Detail   string
+	// Whether what it's waiting on (its detail, while pending) won't pass by
+	// itself.
+	Stuck bool
 }
 
 // groupMember records a child step's membership in a group, keyed by the
@@ -38,7 +42,8 @@ type groupSummary struct {
 }
 
 // watchRun subscribes to the run topic and renders a live-updating tree of
-// step statuses (TTY only). Waits for all steps to complete. Returns exit code.
+// step statuses (TTY only), with why no worker has taken a step that's ready,
+// from the workspace's queue. Waits for all steps to complete. Returns exit code.
 func watchRun(ctx context.Context, host string, secure bool, token string, runID string, workspaceID string) (int, error) {
 	client, err := topicalclient.Connect(ctx, host, secure, token)
 	if err != nil {
@@ -48,6 +53,17 @@ func watchRun(ctx context.Context, host string, secure bool, token string, runID
 
 	sub := client.Subscribe("workspaces/"+workspaceID+"/runs/"+runID, nil)
 	defer sub.Unsubscribe()
+
+	// Going without the queue only loses the reasons, so an error from it
+	// (an engine that doesn't serve it to this token, say) isn't the run's.
+	queue := client.Subscribe("workspaces/"+workspaceID+"/queue", nil)
+	defer queue.Unsubscribe()
+	queueValues, queueErr := queue.Values(), queue.Err()
+	var waiting map[string]map[string]any
+
+	// A reason can count down to the next attempt.
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
 
 	// Ctrl+C detaches (stops watching) but leaves the workflow running
 	sigCtx, stop := signal.NotifyContext(ctx, syscall.SIGINT, syscall.SIGTERM)
@@ -77,7 +93,7 @@ func watchRun(ctx context.Context, host string, secure bool, token string, runID
 			}
 			lastData = data
 
-			linesDrawn = renderStepTree(data, lastRendered, linesDrawn, maxLines)
+			linesDrawn = renderStepTree(data, waiting, lastRendered, linesDrawn, maxLines)
 
 			exitCode, done := checkAllComplete(data)
 			if done {
@@ -87,9 +103,29 @@ func watchRun(ctx context.Context, host string, secure bool, token string, runID
 					for k := range lastRendered {
 						delete(lastRendered, k)
 					}
-					renderStepTree(lastData, lastRendered, linesDrawn, 0)
+					renderStepTree(lastData, waiting, lastRendered, linesDrawn, 0)
 				}
 				return exitCode, nil
+			}
+
+		case value, ok := <-queueValues:
+			if !ok {
+				queueValues, waiting = nil, nil
+				continue
+			}
+			if data, ok := value.(map[string]any); ok {
+				waiting = workersGates(data)
+			}
+			if lastData != nil {
+				linesDrawn = renderStepTree(lastData, waiting, lastRendered, linesDrawn, maxLines)
+			}
+
+		case <-queueErr:
+			queueValues, queueErr, waiting = nil, nil, nil
+
+		case <-ticker.C:
+			if lastData != nil && len(waiting) > 0 {
+				linesDrawn = renderStepTree(lastData, waiting, lastRendered, linesDrawn, maxLines)
 			}
 
 		case err, ok := <-sub.Err():
@@ -147,10 +183,27 @@ func waitForRootResult(ctx context.Context, host string, secure bool, token stri
 	}
 }
 
+// workersGates is why no worker has taken each execution in the queue that's
+// waiting for nothing else: its "workers" gate, by execution ID.
+func workersGates(queue map[string]any) map[string]map[string]any {
+	gates := map[string]map[string]any{}
+	for id, raw := range queue {
+		entry, _ := raw.(map[string]any)
+		dependencies, _ := entry["dependencies"].([]any)
+		for _, d := range dependencies {
+			if gate, ok := d.(map[string]any); ok && gate["type"] == "workers" {
+				gates[id] = gate
+			}
+		}
+	}
+	return gates
+}
+
 // renderStepTree redraws the step tree in place using ANSI escape codes.
-// maxLines caps the output height (0 = unlimited). Returns the number of lines
-// currently drawn.
-func renderStepTree(data map[string]any, lastRendered map[string]stepState, linesDrawn int, maxLines int) int {
+// waiting is the workers gate of each execution that has one. maxLines caps
+// the output height (0 = unlimited). Returns the number of lines currently
+// drawn.
+func renderStepTree(data map[string]any, waiting map[string]map[string]any, lastRendered map[string]stepState, linesDrawn int, maxLines int) int {
 	steps, _ := data["steps"].(map[string]any)
 	if steps == nil {
 		return linesDrawn
@@ -225,6 +278,11 @@ func renderStepTree(data map[string]any, lastRendered map[string]stepState, line
 		}
 
 		status, detail, latestAttempt := latestExecutionStatus(executions)
+		stuck := false
+		if gate, ok := waiting[stepID+":"+latestAttempt]; ok && status == "pending" {
+			reason, _ := gate["reason"].(string)
+			detail, stuck = describeWorkersGate(gate), stuckWithoutWorkers[reason]
+		}
 		currentStates[stepID] = stepState{
 			Module:   module,
 			Target:   target,
@@ -233,6 +291,7 @@ func renderStepTree(data map[string]any, lastRendered map[string]stepState, line
 			Attempt:  latestAttempt,
 			Status:   status,
 			Detail:   detail,
+			Stuck:    stuck,
 		}
 	}
 
@@ -388,6 +447,9 @@ func renderStepTree(data map[string]any, lastRendered map[string]stepState, line
 		}
 		indicator := statusIndicator(st.Status)
 		annotation := statusAnnotation(st.Status, st.Detail)
+		if st.Status == "pending" && st.Detail != "" {
+			annotation = waitingAnnotation(st.Detail, st.Stuck)
+		}
 		if annotation != "" {
 			fmt.Printf("\r%s%s %s%s\033[K\n", l.prefix, indicator, label, annotation)
 		} else {
@@ -736,6 +798,15 @@ func statusIndicator(status string) string {
 	default:
 		return colorDim + "●" + colorReset
 	}
+}
+
+// waitingAnnotation is the text shown beside a step that's ready and that no
+// worker has taken, given what it's waiting on.
+func waitingAnnotation(detail string, stuck bool) string {
+	if stuck {
+		return "  " + colorRed + "No worker: " + detail + colorReset
+	}
+	return "  " + colorDim + "Waiting on " + detail + colorReset
 }
 
 // statusAnnotation returns the text shown to the right of the target name.

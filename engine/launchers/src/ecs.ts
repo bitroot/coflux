@@ -12,6 +12,8 @@
 
 import { Aws, type AwsError, type Connection, commonLaunchError, describe, failureOf, unauthorized } from "./aws.ts";
 import type {
+  CheckRequest,
+  CheckResult,
   LaunchData,
   LaunchRequest,
   LaunchResult,
@@ -86,6 +88,56 @@ export class EcsLauncher implements WorkerLauncher {
     }
   }
 
+  // What a launch would find wrong short of running a task: the task
+  // definition and its container, the cluster, and networking that the task
+  // definition can't run without.
+  async check({ launcher }: CheckRequest): Promise<CheckResult> {
+    try {
+      const connection = await this.connect(launcher);
+      const named = typeof launcher["containerName"] === "string" ? launcher["containerName"] : undefined;
+      let definition: Task | null;
+      try {
+        definition = await this.taskDefinition(connection, launcher);
+      } catch (error) {
+        // A launch with its container named doesn't describe the task
+        // definition, so may well not be allowed to: being refused says nothing.
+        const failure = failureOf(error);
+        if (named === undefined || failure.kind !== "api" || failure.type !== "AccessDeniedException") {
+          throw error;
+        }
+        definition = null;
+      }
+      const names = definition ? containerNames(definition) : [];
+      const container = named ?? names[0];
+      if (container === undefined || (definition && !names.includes(container))) {
+        throw new LaunchFailure(
+          "launch_no_container",
+          container === undefined ? null : `The task definition has no container named ${container}`,
+        );
+      }
+      const cluster = launcher["cluster"] as string;
+      await this.checkCluster(connection, cluster);
+      const subnets = launcher["subnets"];
+      if (definition?.["networkMode"] === "awsvpc" && !(Array.isArray(subnets) && subnets.length > 0)) {
+        throw new LaunchFailure(
+          "launch_invalid",
+          "The task definition uses awsvpc networking, so the pool needs subnets",
+        );
+      }
+      const revision =
+        definition === null
+          ? `${String(launcher["taskDefinition"])} (not allowed to describe it)`
+          : typeof definition["family"] === "string" && definition["revision"] !== undefined
+            ? `${definition["family"]}:${definition["revision"]}`
+            : String(launcher["taskDefinition"]);
+      return { ok: true, detail: `Task definition ${revision}, container ${container}, cluster ${cluster}` };
+    } catch (error) {
+      const { code, detail } =
+        error instanceof LaunchFailure ? error : launchError(failureOf(error));
+      return { ok: false, error: code, detail };
+    }
+  }
+
   async stop(data: LaunchData, launcher: Launcher): Promise<StopResult> {
     const { taskArn, cluster } = data as TaskData;
     try {
@@ -122,7 +174,13 @@ export class EcsLauncher implements WorkerLauncher {
     if (task) {
       // Anything but stopped (provisioning, pending, running, or on its way to
       // stopped) hasn't finished yet.
-      if (task["lastStatus"] !== "STOPPED") return { status: "running" };
+      if (task["lastStatus"] !== "STOPPED") {
+        // Until it's running, what it's waiting on (provisioning, pending).
+        const status = task["lastStatus"];
+        return typeof status === "string" && status !== "RUNNING"
+          ? { status: "running", detail: status }
+          : { status: "running" };
+      }
       const error = stopError(task, containerName);
       const logs = error ? await this.failureLogs(task, containerName, connection) : null;
       return { status: "exited", error, logs };
@@ -138,6 +196,12 @@ export class EcsLauncher implements WorkerLauncher {
   // is called.
   private async containerName(connection: Connection, launcher: Launcher): Promise<string> {
     if (typeof launcher["containerName"] === "string") return launcher["containerName"];
+    const name = containerNames(await this.taskDefinition(connection, launcher))[0];
+    if (name === undefined) throw new LaunchFailure("launch_no_container");
+    return name;
+  }
+
+  private async taskDefinition(connection: Connection, launcher: Launcher): Promise<Task> {
     let body: { [key: string]: unknown };
     try {
       body = await this.request(connection, "DescribeTaskDefinition", {
@@ -152,11 +216,27 @@ export class EcsLauncher implements WorkerLauncher {
       }
       throw error;
     }
-    const definition = body["taskDefinition"];
-    const containers = isObject(definition) ? definition["containerDefinitions"] : undefined;
-    const name = Array.isArray(containers) && isObject(containers[0]) ? containers[0]["name"] : undefined;
-    if (typeof name !== "string") throw new LaunchFailure("launch_no_container");
-    return name;
+    return isObject(body["taskDefinition"]) ? (body["taskDefinition"] as Task) : {};
+  }
+
+  // A cluster that isn't there, or isn't active. Best-effort: describing it
+  // takes a permission launching doesn't, so being refused says nothing.
+  private async checkCluster(connection: Connection, cluster: string): Promise<void> {
+    let body: { [key: string]: unknown };
+    try {
+      body = await this.request(connection, "DescribeClusters", { clusters: [cluster] });
+    } catch (error) {
+      const failure = failureOf(error);
+      if (failure.kind === "api" && failure.type === "AccessDeniedException") return;
+      throw error;
+    }
+    const clusters = Array.isArray(body["clusters"]) ? (body["clusters"] as Task[]) : [];
+    const failures = Array.isArray(body["failures"]) ? (body["failures"] as Task[]) : [];
+    if (failures[0]?.["reason"] === "MISSING") throw new LaunchFailure("launch_cluster_not_found");
+    const status = clusters[0]?.["status"];
+    if (typeof status === "string" && status !== "ACTIVE") {
+      throw new LaunchFailure("launch_cluster_inactive", `The cluster is ${status.toLowerCase()}`);
+    }
   }
 
   private async runTask(
@@ -270,6 +350,14 @@ export class EcsLauncher implements WorkerLauncher {
       .trim();
     return text === "" ? null : truncateBytes(text, LOG_MAX_BYTES);
   }
+}
+
+function containerNames(definition: Task): string[] {
+  const containers = definition["containerDefinitions"];
+  if (!Array.isArray(containers)) return [];
+  return containers
+    .map((c) => (isObject(c) ? c["name"] : undefined))
+    .filter((name): name is string => typeof name === "string");
 }
 
 function findContainer(task: Task, containerName: string): Container | undefined {

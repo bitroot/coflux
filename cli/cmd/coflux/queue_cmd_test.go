@@ -8,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/bitroot/coflux/cli/internal/tags"
 )
 
 // queueEntry is an entry of the queue topic, as the engine gives it.
@@ -29,6 +31,21 @@ func TestQueueSaysWhyEachExecutionIsWaiting(t *testing.T) {
 	queue["Rq:2:1"] = queueTopicEntry("test", "item", nil, later)
 	queue["Rq:10:1"] = queueTopicEntry("test", "item", nil, nil, map[string]any{"type": "execution", "executionId": "Rq:2:1"})
 	queue["Rq:11:1"] = queueTopicEntry("other", "thing", nil, nil)
+	// An engine that says why no worker has taken what's ready.
+	workers := func(reason string, more map[string]any) map[string]any {
+		gate := map[string]any{"type": "workers", "reason": reason, "pools": []any{"gpu"}}
+		for key, value := range more {
+			gate[key] = value
+		}
+		return gate
+	}
+	soon := float64(time.Now().Add(90 * time.Second).UnixMilli())
+	queue["Rq:12:1"] = queueTopicEntry("other", "thing", nil, nil, workers("none", map[string]any{"pools": []any{}}))
+	queue["Rq:13:1"] = queueTopicEntry("test", "item", nil, nil, workers("failing", map[string]any{"error": "exit_code:1", "retryAt": soon}))
+	queue["Rq:14:1"] = queueTopicEntry("test", "item", nil, nil, workers("starting", nil))
+	queue["Rq:15:1"] = queueTopicEntry("test", "item", nil, nil, workers("disabled", map[string]any{"pools": []any{"gpu", "cpu"}}))
+	queue["Rq:16:1"] = queueTopicEntry("test", "item", nil, nil, workers("full", nil))
+	queue["Rq:17:1"] = queueTopicEntry("test", "item", nil, nil, workers("undeclared", map[string]any{"retryAt": soon}))
 	engine.Topic("workspaces/"+capturedWorkspace+"/queue", queue)
 	// The captured worker hosts test's targets, has run five executions,
 	// and is running none.
@@ -36,13 +53,19 @@ func TestQueueSaysWhyEachExecutionIsWaiting(t *testing.T) {
 
 	got := lines(plainText(mustRunCLI(t, engine, "queue", "--no-watch")))
 	want := []string{
-		"Execution   Target         Requires  Dependencies  Status",
-		"● R45Q:1:1  main (test)                            assigned",
-		"● Rq:1:1    main (test)                            unknown",
-		"● Rq:2:1    item (test)                            scheduled",
-		"● Rq:10:1   item (test)              Rq:2:1        waiting",
-		"● Rq:11:1   thing (other)                          no session",
-		"● Rybc:2:2  item (test)                            assigned",
+		"Execution   Target         Requires  Waiting on                                           Status",
+		"● R45Q:1:1  main (test)                                                                   assigned",
+		"● Rq:1:1    main (test)                                                                   unknown",
+		"● Rq:2:1    item (test)                                                                   scheduled",
+		"● Rq:10:1   item (test)              Rq:2:1                                               waiting",
+		"● Rq:11:1   thing (other)                                                                 no session",
+		"● Rq:12:1   thing (other)            no pool or worker hosts it                           no worker",
+		"● Rq:13:1   item (test)              pool gpu failing: exit_code:1, retrying in 1m30s     no worker",
+		"● Rq:14:1   item (test)              a worker starting (pool gpu)                         waiting",
+		"● Rq:15:1   item (test)              pools gpu, cpu disabled                              no worker",
+		"● Rq:16:1   item (test)              pool gpu at its worker limit                         waiting",
+		"● Rq:17:1   item (test)              workers of pool gpu don't run it, retrying in 1m30s  no worker",
+		"● Rybc:2:2  item (test)                                                                   assigned",
 	}
 	if !slices.Equal(got, want) {
 		t.Errorf("output:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
@@ -55,6 +78,24 @@ func TestQueueSaysWhenItIsEmpty(t *testing.T) {
 	engine.Topic("workspaces/"+capturedWorkspace+"/sessions", map[string]any{})
 	if got := mustRunCLI(t, engine, "queue", "--no-watch"); got != "Queue is empty.\n" {
 		t.Errorf("output = %q", got)
+	}
+}
+
+// Output that isn't a terminal (here, captured) gets a snapshot, as a script
+// would want, rather than a watch that never ends.
+func TestQueueOutsideATerminalIsShownOnce(t *testing.T) {
+	engine := capturedEngine(t)
+	engine.Topic("workspaces/"+capturedWorkspace+"/queue", map[string]any{})
+	engine.Topic("workspaces/"+capturedWorkspace+"/sessions", map[string]any{})
+	done := make(chan string, 1)
+	go func() { done <- mustRunCLI(t, engine, "queue") }()
+	select {
+	case got := <-done:
+		if got != "Queue is empty.\n" {
+			t.Errorf("output = %q", got)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("still watching")
 	}
 }
 
@@ -74,7 +115,7 @@ func TestQueueStatus(t *testing.T) {
 	session := sessionEntry{
 		connected: true, concurrency: 2, executions: 1,
 		targetMap: map[string][]string{"m": {"t"}},
-		provides:  map[string][]string{"gpu": {"A100"}},
+		provides:  tags.Set{"gpu": {List: []string{"A100"}}},
 	}
 	tests := []struct {
 		name      string
@@ -86,9 +127,11 @@ func TestQueueStatus(t *testing.T) {
 		{"assigned", queueEntry{assignedAt: 1}, nil, "", queueStatusAssigned},
 		{"held back by a dependency, though paused", queueEntry{dependencies: []string{"x"}}, nil, "paused", queueStatusDependencies},
 		{"paused", queueEntry{}, nil, "paused", queueStatusPaused},
-		{"a session that can take it", queueEntry{module: "m", target: "t", requires: map[string][]string{"gpu": {"H100", "A100"}}}, []sessionEntry{session}, "", queueStatusUnknown},
+		{"a session that can take it", queueEntry{module: "m", target: "t", requires: tags.Set{"gpu": {List: []string{"H100", "A100"}}}}, []sessionEntry{session}, "", queueStatusUnknown},
+		{"a session with any value of what it requires", queueEntry{module: "m", target: "t", requires: tags.Set{"gpu": {Any: true}}}, []sessionEntry{session}, "", queueStatusUnknown},
 		{"no session with the target", queueEntry{module: "m", target: "other"}, []sessionEntry{session}, "", queueStatusNoSession},
-		{"no session providing what it requires", queueEntry{module: "m", target: "t", requires: map[string][]string{"gpu": {"H100"}}}, []sessionEntry{session}, "", queueStatusNoSession},
+		{"no session providing what it requires", queueEntry{module: "m", target: "t", requires: tags.Set{"gpu": {List: []string{"H100"}}}}, []sessionEntry{session}, "", queueStatusNoSession},
+		{"no session providing any value of what it requires", queueEntry{module: "m", target: "t", requires: tags.Set{"region": {Any: true}}}, []sessionEntry{session}, "", queueStatusNoSession},
 		{"the session is full", queueEntry{module: "m", target: "t"}, []sessionEntry{{connected: true, concurrency: 1, executions: 1, targetMap: session.targetMap}}, "", queueStatusNoSession},
 		{"the session is draining", queueEntry{module: "m", target: "t"}, []sessionEntry{{connected: true, workerState: "draining", targetMap: session.targetMap}}, "", queueStatusNoSession},
 		{"the session is gone", queueEntry{module: "m", target: "t"}, []sessionEntry{{targetMap: session.targetMap}}, "", queueStatusNoSession},

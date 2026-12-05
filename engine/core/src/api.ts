@@ -29,23 +29,32 @@ import {
 } from "./fields.ts";
 import { sha256 } from "./hash.ts";
 import { IDEMPOTENCY_WINDOW_MS, startForced } from "./cold.ts";
-import { changeWorker, openSession } from "./fleet.ts";
+import { type PoolCheck, changeWorker, openSession, poolCheck, takeCheck } from "./fleet.ts";
 import { closeInput, inputValue, readInput, respondInput } from "./inputs.ts";
 import { cancel, executionKey, rerun } from "./lifecycle.ts";
 import { saveManifest } from "./manifests.ts";
 import {
+  type Gate,
   type PoolError,
+  type SaveWarning,
+  checksNeeded,
+  checksPassed,
+  copyPool,
   createPool,
+  unchecked,
   getPools,
   parsePool,
   parsePoolPatch,
   parsePools,
+  poolVersions,
   replacePools,
+  restartPool,
+  restorePool,
   setPoolEnabled,
   updatePool,
   validPoolName,
 } from "./pools.ts";
-import { deleteSecret, setSecret, validSecretName, validSecretValue } from "./secrets.ts";
+import { deleteSecret, setSecrets, validSecretName, validSecretValue } from "./secrets.ts";
 import type { State } from "./state.ts";
 import { QUEUE_GROUP } from "./state.ts";
 import { createToken, grants, parseScopes, revokeToken } from "./tokens.ts";
@@ -138,14 +147,22 @@ function createSession(state: State, body: Body): HttpResponse {
 }
 
 // Draining a worker as though it had gone idle, or putting it back.
+// A pool, if one's named, has to be the worker's.
 function changeWorkerState(state: State, body: Body, value: "active" | "draining"): HttpResponse {
   const workspace = workspaceId(state, body["workspaceId"]);
   if (workspace === undefined || typeof body["workerId"] !== "string") {
     return failure(404, "not_found");
   }
-  return changeWorker(state, workspace, body["workerId"], value)
-    ? { status: 204 }
-    : failure(404, "not_found");
+  const pool = typeof body["poolName"] === "string" ? body["poolName"] : undefined;
+  const result = changeWorker(state, workspace, body["workerId"], value, pool);
+  if (result === "not_found") return failure(404, "not_found");
+  if (result === "stopping") {
+    return failure(409, "stopping", { message: "The worker has already been asked to stop" });
+  }
+  if (result === "retired") {
+    return failure(409, "retired", { message: "The worker was launched from the pool as it no longer is" });
+  }
+  return { status: 204 };
 }
 
 // A JSON dict is told apart from the values the adapter encodes, as it is on the
@@ -424,7 +441,8 @@ function withWorkspace(
   return id === undefined ? failure(404, "not_found") : change(id);
 }
 
-const poolFailure = (e: PoolError) => failure(e.status, e.error, e.details);
+const poolFailure = (e: PoolError) =>
+  "invalid" in e ? badRequest(flatten("pool", e.invalid)) : failure(e.status, e.error, e.details);
 
 // A request's errors by field, with nested ones as dotted paths, so that a bad
 // region in a pool's launcher is `pool.launcher.region`.
@@ -445,8 +463,47 @@ function workspaceFor(
   return liveWorkspace(state, body["workspaceId"]);
 }
 
-function poolOperation(state: State, name: string, body: Body, ifMatch: string | null) {
+// The operations that save pools, which a launcher is asked about first (see
+// "Checking before saving" in pools.ts) unless they say not to (`check`).
+const POOL_SAVES = new Set([
+  "create_pool",
+  "update_pool",
+  "update_pools",
+  "enable_pool",
+  "restore_pool",
+]);
+
+type CheckNeeded = Extract<PoolCheck, { key: string }>;
+
+// The checks a request that saves pools needs made before it, for the host to
+// make: found by going as far as the save would, without making it.
+export function poolChecksNeeded(
+  state: State,
+  name: string,
+  body: Body,
+  ifMatch: string | null,
+): CheckNeeded[] {
+  if (!POOL_SAVES.has(name) || body["check"] === false) return [];
+  const [required, optional] = FIELDS[name]!;
+  if (checkFields(body, required, optional)) return [];
+  const needs: CheckNeeded[] = [];
+  poolOperation(state, name, body, ifMatch, checksNeeded(state, needs));
+  return needs;
+}
+
+function poolOperation(
+  state: State,
+  name: string,
+  body: Body,
+  ifMatch: string | null,
+  // In place of the checks the host has made, for finding which it needs to.
+  finding?: Gate,
+) {
   const workspace = workspaceFor(state, body);
+  const warnings: SaveWarning[] = [];
+  const gate = body["check"] === false ? unchecked : (finding ?? checksPassed(state, warnings));
+  // Saved, with anything worth saying of what was.
+  const saved = () => (warnings.length > 0 ? json(200, { warnings }) : { status: 204 });
   if (name === "get_pools") {
     if (!workspace) return failure(404, "not_found");
     const { pools, hash } = getPools(state, workspace.id);
@@ -457,31 +514,82 @@ function poolOperation(state: State, name: string, body: Body, ifMatch: string |
     const pools = parsePools(state, body["pools"]);
     if ("error" in pools) return badRequest(flatten("pools", pools.error));
     if (!workspace) return failure(404, "not_found");
-    const error = replacePools(state, workspace, pools.ok, ifMatch);
-    return error ? poolFailure(error) : { status: 204 };
+    const error = replacePools(state, workspace, pools.ok, ifMatch, gate);
+    return error ? poolFailure(error) : saved();
   }
   if (!validPoolName(body["poolName"])) return badRequest({ poolName: "invalid" });
   const poolName = body["poolName"];
   switch (name) {
     case "create_pool": {
+      // From another pool, where it says so (`from`, its name and perhaps
+      // one of its versions), with the pool it gives as changes to that.
+      const from = body["from"] as Body | null | undefined;
+      if (from != null) {
+        const version = from["version"] ?? null;
+        const valid =
+          typeof from === "object" &&
+          validPoolName(from["poolName"]) &&
+          (version === null || Number.isInteger(version));
+        if (!valid) return badRequest({ from: "invalid" });
+        const patch = parsePoolPatch(state, body["pool"] ?? {});
+        if ("error" in patch) return badRequest(flatten("pool", patch.error));
+        if (!workspace) return failure(404, "not_found");
+        const source = { name: from["poolName"] as string, version: version as number | null };
+        const error = copyPool(state, workspace, poolName, source, patch.ok ?? {}, gate);
+        return error ? poolFailure(error) : saved();
+      }
       const pool = parsePool(state, body["pool"]);
       if ("error" in pool) return badRequest(flatten("pool", pool.error));
       if (!workspace) return failure(404, "not_found");
-      const error = createPool(state, workspace, poolName, pool.ok);
-      return error ? poolFailure(error) : { status: 204 };
+      const error = createPool(state, workspace, poolName, pool.ok, gate);
+      return error ? poolFailure(error) : saved();
+    }
+    // Answered from the check the host made before the request (see
+    // `prefetch`), or without one for a pool that couldn't get that far.
+    case "check_pool": {
+      if (!workspace) return failure(404, "not_found");
+      const check = poolCheck(state, workspace.id, poolName);
+      if (!check) return failure(404, "not_found");
+      const result = "result" in check ? check.result : takeCheck(state, check.key);
+      if (!result) {
+        return failure(503, "unavailable", { message: "The pool's launcher couldn't be asked" });
+      }
+      return json(200, {
+        ok: result.ok,
+        error: result.ok ? null : result.error,
+        detail: result.detail ?? null,
+        warnings: check.warnings,
+      });
     }
     case "update_pool": {
       if (!("pool" in body)) return badRequest({ pool: "required" });
       const patch = parsePoolPatch(state, body["pool"]);
       if ("error" in patch) return badRequest(flatten("pool", patch.error));
       if (!workspace) return failure(404, "not_found");
-      const error = updatePool(state, workspace, poolName, patch.ok);
-      return error ? poolFailure(error) : { status: 204 };
+      const error = updatePool(state, workspace, poolName, patch.ok, gate);
+      return error ? poolFailure(error) : saved();
+    }
+    case "restart_pool": {
+      if (!workspace) return failure(404, "not_found");
+      return restartPool(state, workspace.id, poolName) ? { status: 204 } : failure(404, "not_found");
+    }
+    case "get_pool_versions": {
+      if (!workspace) return failure(404, "not_found");
+      const limit = Math.min(Math.max((body["limit"] as number | undefined) || 50, 1), 500);
+      const before = (body["before"] as number | undefined) ?? null;
+      const versions = poolVersions(state, workspace.id, poolName, limit, before);
+      return versions ? json(200, { versions }) : failure(404, "not_found");
+    }
+    case "restore_pool": {
+      if (!workspace) return failure(404, "not_found");
+      const result = restorePool(state, workspace, poolName, body["version"] as number, gate);
+      if (!("changed" in result)) return poolFailure(result);
+      return json(200, { ...result, ...(warnings.length > 0 ? { warnings } : {}) });
     }
     default: {
       if (!workspace) return failure(404, "not_found");
-      const found = setPoolEnabled(state, workspace.id, poolName, name === "enable_pool");
-      return found ? { status: 204 } : failure(404, "not_found");
+      const error = setPoolEnabled(state, workspace, poolName, name === "enable_pool", gate);
+      return error ? poolFailure(error) : saved();
     }
   }
 }
@@ -517,21 +625,33 @@ function adminOperation(state: State, name: string, body: Body, access: Access):
       if (result === "forbidden") return failure(403, "forbidden");
       return { status: 204 };
     }
-    case "set_secret": {
-      const errors: { [field: string]: string } = {};
-      const reason = (field: string) => (body[field] == null ? "required" : "invalid");
+    // Values by name, all for the same workspaces.
+    case "set_secrets": {
+      const errors: { [field: string]: Json } = {};
       const scopes = parseScopes(body["workspaces"]);
-      if (!validSecretName(body["name"])) errors["name"] = reason("name");
-      if (!validSecretValue(body["value"])) errors["value"] = reason("value");
-      if (!scopes) errors["workspaces"] = reason("workspaces");
+      if (!scopes) errors["workspaces"] = body["workspaces"] == null ? "required" : "invalid";
+      const values = body["values"];
+      if (values == null) {
+        errors["values"] = "required";
+      } else if (typeof values !== "object" || Array.isArray(values)) {
+        errors["values"] = "invalid";
+      } else if (Object.keys(values).length === 0) {
+        errors["values"] = "required";
+      } else {
+        const bad = Object.keys(values).find(
+          (name) => !validSecretName(name) || !validSecretValue(values[name]),
+        );
+        if (bad !== undefined) {
+          errors[`values.${bad}`] = validSecretName(bad) ? "invalid" : "malformed";
+        }
+      }
       if (Object.keys(errors).length > 0) return badRequest(errors);
-      const secretName = body["name"] as string;
-      const result = setSecret(state, access, scopes!, secretName, body["value"] as string);
+      const result = setSecrets(state, access, scopes!, values as { [name: string]: string });
       if (result === "forbidden") return failure(403, "forbidden");
       if (result === "no_secret") {
         return badRequest({ message: "Secrets require COFLUX_SECRET to be configured" });
       }
-      return json(200, { name: secretName, secrets: result });
+      return json(200, { secrets: result });
     }
     case "delete_secret": {
       const scopes = parseScopes(body["workspaces"]);
@@ -555,7 +675,7 @@ function adminOperation(state: State, name: string, body: Body, access: Access):
 const ADMIN = new Set([
   "create_token",
   "revoke_token",
-  "set_secret",
+  "set_secrets",
   "delete_secret",
   "rotate_epoch",
   "rotate_logs",
@@ -567,11 +687,16 @@ const POOLS = new Set([
   "get_pools",
   "enable_pool",
   "disable_pool",
+  "restart_pool",
+  "check_pool",
+  "get_pool_versions",
+  "restore_pool",
 ]);
 const INPUTS = new Set(["get_input", "respond_input", "dismiss_input"]);
 
 const WORKSPACE = { workspaceId: string() };
 const WORKER = { ...WORKSPACE, workerId: string() };
+const WORKER_OPTIONAL = { poolName: string() };
 
 // What each operation has to be sent, and may be, as far as their shapes go.
 // What's only checked against what's there, like names and paths, is left to the
@@ -586,8 +711,10 @@ const FIELDS: { [operation: string]: [{ [field: string]: Check }, { [field: stri
   archive_module: [{ ...WORKSPACE, moduleName: string() }],
   create_asset: [WORKSPACE],
   create_session: [WORKSPACE, { provides: tags, accepts: tags }],
-  stop_worker: [WORKER],
-  resume_worker: [WORKER],
+  drain_worker: [WORKER, WORKER_OPTIONAL],
+  undrain_worker: [WORKER, WORKER_OPTIONAL],
+  stop_worker: [WORKER, WORKER_OPTIONAL],
+  resume_worker: [WORKER, WORKER_OPTIONAL],
   submit_workflow: [
     { ...WORKSPACE, module: string(), target: string(), arguments: array },
     {
@@ -612,6 +739,9 @@ const FIELDS: { [operation: string]: [{ [field: string]: Check }, { [field: stri
   publish_catalog: [WORKSPACE],
   cancel_execution: [{ ...WORKSPACE, executionId: string() }],
   ...Object.fromEntries([...POOLS].map((name) => [name, [WORKSPACE]])),
+  ...Object.fromEntries([...POOL_SAVES].map((name) => [name, [WORKSPACE, { check: boolean }]])),
+  get_pool_versions: [WORKSPACE, { limit: integer, before: integer }],
+  restore_pool: [{ ...WORKSPACE, version: integer }, { check: boolean }],
 };
 
 // Why new work can't be asked for from outside, if it can't: the project's on
@@ -691,8 +821,12 @@ export function operation(
       return createAsset(state, body);
     case "create_session":
       return createSession(state, body);
+    // Also by the names they had before, which Studio still uses with older
+    // engines.
+    case "drain_worker":
     case "stop_worker":
       return changeWorkerState(state, body, "draining");
+    case "undrain_worker":
     case "resume_worker":
       return changeWorkerState(state, body, "active");
     case "submit_workflow":

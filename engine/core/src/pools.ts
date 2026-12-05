@@ -6,8 +6,17 @@
 // them, and a pool that names one its workspace can't see is refused when it's
 // saved, rather than found out when it's used.
 
-import { principalJson } from "./auth.ts";
-import { refreshPool, workersValue } from "./fleet.ts";
+import { parsePrincipal, principalJson } from "./auth.ts";
+import {
+  type PoolCheck,
+  definitionCheck,
+  forgetFailures,
+  poolFailing,
+  refreshPool,
+  retireWorkers,
+  takeCheck,
+  workersValue,
+} from "./fleet.ts";
 import { sha256 } from "./hash.ts";
 import { secretExists, validSecretName } from "./secrets.ts";
 import type { State } from "./state.ts";
@@ -22,6 +31,7 @@ type Parsed<T> = { ok: T } | { error: Json };
 
 const POOL_NAME = /^[a-z][a-z0-9_-]{0,19}$/i;
 const MODULE_NAME = /^[a-z_][a-z0-9_]*(\.[a-z_][a-z0-9_]*)*$/i;
+const KUBERNETES_NAMESPACE = /^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$/;
 const REGION = /^[a-z0-9-]{1,30}$/;
 const IAM_ROLE_ARN = /^arn:aws[a-z-]*:iam::\d{12}:role\/[\w+=,.@/-]+$/;
 const EXTERNAL_ID = /^[\w+=,.@:/-]{2,1224}$/;
@@ -54,7 +64,8 @@ interface StringRules {
   prefixes?: string[];
 }
 
-type Check = (value: Json) => string | null;
+// A reason, or reasons by field for a setting that's an object.
+type Check = (value: Json) => Json | null;
 
 const string =
   (rules: StringRules = {}): Check =>
@@ -113,6 +124,53 @@ const envMap =
     return entries.some(([k]) => k.startsWith("COFLUX_")) ? "reserved" : null;
   };
 
+// AWS credentials, as the secrets that hold each part. The key ID is a secret
+// too, so that a key can be replaced by setting both at once (see
+// `setSecrets`), and a launch never pairs one key's ID with another's secret.
+const CREDENTIALS_PARTS = ["accessKeyId", "secretAccessKey"];
+
+const awsCredentials: Check = (value) => {
+  if (!isObj(value)) return "invalid";
+  for (const part of Object.keys(value)) {
+    if (!CREDENTIALS_PARTS.includes(part)) return { [part]: "unknown_field" };
+  }
+  for (const part of CREDENTIALS_PARTS) {
+    const given = value[part];
+    if (given === undefined || given === null) return { [part]: "required" };
+    if (!validSecretName(given)) return { [part]: "malformed" };
+  }
+  return null;
+};
+
+// What a Kubernetes worker's container is given: `cpu` and `memory` to request,
+// a `gpu` count, and `limits` on CPU and memory. Each is a Kubernetes quantity,
+// as a string or a number. Nothing else is taken, as the launcher would leave
+// it out without saying so: Kubernetes' own `requests`, for one.
+const RESOURCES = ["cpu", "memory", "gpu"];
+const RESOURCE_LIMITS = ["cpu", "memory"];
+
+const quantity: Check = (value) =>
+  (typeof value === "string" && value !== "") || typeof value === "number" ? null : "invalid";
+
+const quantities = (value: Json, names: string[]): Json | null => {
+  if (!isObj(value)) return "invalid";
+  for (const [name, given] of Object.entries(value)) {
+    if (!names.includes(name)) return { [name]: "unknown_field" };
+    const reason = quantity(given);
+    if (reason) return { [name]: reason };
+  }
+  return null;
+};
+
+const kubernetesResources: Check = (value) => {
+  if (!isObj(value)) return "invalid";
+  const { limits, ...requests } = value;
+  const reason = quantities(requests, RESOURCES);
+  if (reason || limits === undefined) return reason;
+  const limited = quantities(limits, RESOURCE_LIMITS);
+  return limited && { limits: limited };
+};
+
 // [field, check, required]. Order is the order errors are reported in.
 type Spec = [string, Check, boolean?][];
 
@@ -125,7 +183,7 @@ const SPECS: { [type: string]: Spec } = {
   process: [["directory", string({ max: 500 }), true]],
   kubernetes: [
     ["image", string({ max: 200 }), true],
-    ["namespace", string({ max: 253 })],
+    ["namespace", string({ match: KUBERNETES_NAMESPACE })],
     ["serviceAccount", string({ max: 253 })],
     ["apiServer", string({ max: 500 })],
     ["tokenSecret", string({ secretName: true })],
@@ -136,7 +194,7 @@ const SPECS: { [type: string]: Spec } = {
     ["tolerations", list()],
     ["imagePullSecrets", stringList()],
     ["hostAliases", list()],
-    ["resources", object],
+    ["resources", kubernetesResources],
     ["labels", envMap(false)],
     ["annotations", envMap(false)],
     ["activeDeadlineSeconds", integer(1)],
@@ -154,7 +212,7 @@ const SPECS: { [type: string]: Spec } = {
     ["securityGroups", idList(5)],
     ["assignPublicIp", boolean],
     ["platformVersion", string({ max: 50 })],
-    ["credentialsSecret", string({ secretName: true })],
+    ["credentialsSecrets", awsCredentials],
     ["roleArn", string({ max: 2048, match: IAM_ROLE_ARN })],
     ["roleExternalId", string({ match: EXTERNAL_ID })],
     ["endpoint", string({ max: 500, prefixes: ["http://", "https://"] })],
@@ -163,7 +221,7 @@ const SPECS: { [type: string]: Spec } = {
     ["function", string({ nonEmpty: true, max: 170 }), true],
     ["region", string({ match: REGION }), true],
     ["qualifier", string({ match: LAMBDA_QUALIFIER })],
-    ["credentialsSecret", string({ secretName: true })],
+    ["credentialsSecrets", awsCredentials],
     ["roleArn", string({ max: 2048, match: IAM_ROLE_ARN })],
     ["roleExternalId", string({ match: EXTERNAL_ID })],
     ["endpoint", string({ max: 500, prefixes: ["http://", "https://"] })],
@@ -207,13 +265,45 @@ export function readDefinition(json: string): Obj {
 // Flags that are only kept when they're set.
 const TRUE_ONLY = new Set(["insecure", "assignPublicIp"]);
 
+// A definition as saving it would store it, for one that wasn't saved (one
+// migrated from Elixir): its launcher's settings by their current names, with
+// the flags that are only kept when they're set left out where they aren't,
+// and canonical. So that saving it again as it is isn't taken for a change,
+// let alone one to what its workers are started with.
+export function storedDefinition(definition: Obj): string {
+  const launcher = definition["launcher"];
+  if (!isObj(launcher)) return canonical(definition);
+  const kept: Obj = {};
+  for (const [field, value] of Object.entries(renameLegacy(launcher))) {
+    if (!TRUE_ONLY.has(field) || value === true) kept[field] = value;
+  }
+  return canonical({ ...definition, launcher: kept });
+}
+
+// A launcher type, which has to be one this engine is configured to launch
+// with: a type it knows of can still be one it can't use where it runs.
+function parseType(state: State, value: Json | undefined): Parsed<string> {
+  if (value === undefined || value === null) return { error: "required" };
+  if (typeof value !== "string" || !LAUNCHER_TYPES.includes(value)) return { error: "unknown_value" };
+  if (!(state.config.launcherTypes ?? []).includes(value)) return { error: "unsupported" };
+  return { ok: value };
+}
+
 function parseLauncher(state: State, value: Json): Parsed<Obj | null> {
   if (value === null) return { ok: null };
   if (!isObj(value)) return { error: "invalid" };
-  const type = value["type"] as string;
-  const allowed = state.config.launcherTypes ?? [];
-  if (!LAUNCHER_TYPES.includes(type) || !allowed.includes(type)) return { error: "invalid" };
+  const parsedType = parseType(state, value["type"]);
+  if ("error" in parsedType) return { error: { type: parsedType.error } };
+  const type = parsedType.ok;
   const input = renameLegacy({ ...value });
+  // A setting that isn't one for this type (a misspelling, typically) is
+  // refused rather than dropped, so that it isn't thought to have been set.
+  const specs = [...SPECS[type]!, ...COMMON];
+  for (const field of Object.keys(input)) {
+    if (field !== "type" && !specs.some(([name]) => name === field)) {
+      return { error: { [field]: "unknown_field" } };
+    }
+  }
   // A lone ID is accepted where a list is expected, so `--set subnets=subnet-1`
   // works without JSON.
   if (type === "ecs") {
@@ -222,7 +312,7 @@ function parseLauncher(state: State, value: Json): Parsed<Obj | null> {
     }
   }
   const launcher: Obj = { type };
-  for (const [field, check, required] of [...SPECS[type]!, ...COMMON]) {
+  for (const [field, check, required] of specs) {
     const given = input[field];
     if (given === undefined || given === null) {
       if (required) return { error: { [field]: "required" } };
@@ -243,6 +333,11 @@ function parseLauncher(state: State, value: Json): Parsed<Obj | null> {
     // An external ID is something to assume a role with, so it needs one.
     if (launcher["roleArn"] === undefined) return { error: { roleArn: "required" } };
   }
+  // Where a launcher's API is, is only a pool's to say where the engine may be
+  // sent anywhere.
+  if (launcher["endpoint"] !== undefined && state.config.launcherEndpoints === false) {
+    return { error: { endpoint: "unsupported" } };
+  }
   return { ok: launcher };
 }
 
@@ -262,10 +357,15 @@ function parseTagSet(value: Json): Parsed<Json> {
   const valid = Object.entries(tags).every(
     ([key, values]) =>
       /^[a-z0-9_-]{1,20}$/i.test(key) &&
-      values.length <= 10 &&
-      values.every((v) => /^[a-z0-9_-]{1,30}$/i.test(v)),
+      (values === true ||
+        (values.length <= 10 && values.every((v) => /^[a-z0-9_-]{1,30}$/i.test(v)))),
   );
-  return valid ? { ok: tags as unknown as Json } : { error: "invalid" };
+  if (!valid) return { error: "invalid" };
+  // (A key with no values, as `false` gives, is no tag at all)
+  for (const [key, values] of Object.entries(tags)) {
+    if (values !== true && values.length === 0) delete tags[key];
+  }
+  return { ok: tags as unknown as Json };
 }
 
 const parseIdleTimeout = (value: Json): Parsed<Json> =>
@@ -308,79 +408,27 @@ export function parsePool(state: State, value: Json | undefined): Parsed<Obj> {
 // A patch: only the keys present, with null meaning unset.
 const UNSET = "\0unset";
 
-const LAUNCHER_PATCH: { [field: string]: (value: Json) => boolean } = {
-  image: (v) => typeof v === "string",
-  dockerHost: (v) => typeof v === "string",
-  networkMode: (v) => typeof v === "string",
-  directory: (v) => typeof v === "string",
-  namespace: (v) => typeof v === "string",
-  serviceAccount: (v) => typeof v === "string",
-  apiServer: (v) => typeof v === "string",
-  tokenSecret: validSecretName,
-  caCert: (v) => typeof v === "string",
-  insecure: (v) => typeof v === "boolean",
-  imagePullPolicy: (v) => PULL_POLICIES.includes(v as string),
-  nodeSelector: isObj,
-  tolerations: Array.isArray,
-  imagePullSecrets: Array.isArray,
-  hostAliases: Array.isArray,
-  resources: isObj,
-  cluster: (v) => typeof v === "string",
-  taskDefinition: (v) => typeof v === "string",
-  region: (v) => typeof v === "string",
-  containerName: (v) => typeof v === "string",
-  launchType: (v) => ECS_LAUNCH_TYPES.includes(v as string),
-  capacityProvider: (v) => typeof v === "string",
-  subnets: (v) => typeof v === "string" || isStringList(v, 16),
-  securityGroups: (v) => typeof v === "string" || isStringList(v, 5),
-  assignPublicIp: (v) => typeof v === "boolean",
-  platformVersion: (v) => typeof v === "string",
-  credentialsSecret: validSecretName,
-  roleArn: (v) => typeof v === "string" && IAM_ROLE_ARN.test(v),
-  roleExternalId: (v) => typeof v === "string" && EXTERNAL_ID.test(v),
-  endpoint: (v) => typeof v === "string",
-  function: (v) => typeof v === "string" && v !== "",
-  qualifier: (v) => typeof v === "string" && LAMBDA_QUALIFIER.test(v),
-  engineHost: (v) => typeof v === "string",
-  engineSecure: (v) => typeof v === "boolean",
-  adapter: (v) => Array.isArray(v) && v.length > 0 && v.every((a) => typeof a === "string"),
-  concurrency: (v) => Number.isInteger(v) && (v as number) >= 1,
-  env: (v) =>
-    isObj(v) &&
-    Object.entries(v).every(
-      ([k, val]) => (typeof val === "string" || val === null) && !k.startsWith("COFLUX_"),
-    ),
-  envSecrets: (v) =>
-    isObj(v) &&
-    Object.entries(v).every(
-      ([k, val]) => (val === null || validSecretName(val)) && !k.startsWith("COFLUX_"),
-    ),
-};
+// Every launcher setting, of any type. A patch's values are checked once
+// they're applied, against the type the launcher is then.
+const LAUNCHER_FIELDS = new Set([...Object.values(SPECS).flat(), ...COMMON].map(([field]) => field));
 
 function parseLauncherPatch(state: State, given: Json): Parsed<Json> {
   if (given === null) return { ok: null };
   if (!isObj(given)) return { error: "invalid" };
-  const value = renameLegacy(given);
   const patch: Obj = {};
-  if ("type" in value) {
-    const type = value["type"] as string;
-    if (!LAUNCHER_TYPES.includes(type) || !(state.config.launcherTypes ?? []).includes(type)) {
-      return { error: "invalid" };
-    }
-    patch["type"] = type;
-  }
-  for (const [field, valid] of Object.entries(LAUNCHER_PATCH)) {
-    if (!(field in value)) continue;
-    const given = value[field]!;
-    if (given === null) {
+  for (const [field, value] of Object.entries(renameLegacy(given))) {
+    if (field === "type") {
+      const type = parseType(state, value);
+      if ("error" in type) return { error: { type: type.error } };
+      patch["type"] = type.ok;
+    } else if (value === null) {
+      // Anything can be unset, even what's no longer a setting.
       patch[field] = UNSET;
-      continue;
+    } else if (!LAUNCHER_FIELDS.has(field)) {
+      return { error: { [field]: "unknown_field" } };
+    } else {
+      patch[field] = value;
     }
-    if (!valid(given)) return { error: { [field]: "invalid" } };
-    patch[field] =
-      (field === "subnets" || field === "securityGroups") && typeof given === "string"
-        ? [given]
-        : given;
   }
   return { ok: patch };
 }
@@ -410,6 +458,31 @@ export function parsePoolPatch(state: State, value: Json | undefined): Parsed<Ob
   return { ok: patch };
 }
 
+// The launcher's settings that are maps. A patch changes one a key at a time,
+// rather than replacing it: what it names is set, or with null unset, and the
+// rest is left, so that one variable or one label can be changed without
+// saying the others over. The same goes for a map within one (a resource's
+// limits). One that's left with nothing in it is gone.
+const MERGED = new Set([
+  "env",
+  "envSecrets",
+  "credentialsSecrets",
+  "labels",
+  "annotations",
+  "nodeSelector",
+  "resources",
+]);
+
+function mergeMap(current: Json | undefined, patch: Obj): Obj | undefined {
+  const merged: Obj = { ...(isObj(current) ? current : {}) };
+  for (const [key, value] of Object.entries(patch)) {
+    const next = isObj(value) ? mergeMap(merged[key], value) : value;
+    if (next === null || next === undefined) delete merged[key];
+    else merged[key] = next;
+  }
+  return Object.keys(merged).length === 0 ? undefined : merged;
+}
+
 function applyPatch(existing: Obj, patch: Obj): Obj | "type_change" {
   const pool: Obj = { ...existing };
   for (const [field, value] of Object.entries(patch)) {
@@ -428,18 +501,13 @@ function applyPatch(existing: Obj, patch: Obj): Obj | "type_change" {
   if (type !== undefined && current?.["type"] !== undefined && type !== current["type"]) {
     return "type_change";
   }
-  // The environment maps merge by key, so a patch can set or unset one variable.
   const launcher: Obj = { ...current };
   for (const [field, value] of Object.entries(launcherPatch as Obj)) {
     if (value === UNSET) {
       delete launcher[field];
-    } else if ((field === "env" || field === "envSecrets") && isObj(value)) {
-      const merged: Obj = { ...(isObj(launcher[field]) ? (launcher[field] as Obj) : {}) };
-      for (const [k, v] of Object.entries(value)) {
-        if (v === null) delete merged[k];
-        else merged[k] = v;
-      }
-      if (Object.keys(merged).length === 0) delete launcher[field];
+    } else if (MERGED.has(field) && isObj(value)) {
+      const merged = mergeMap(launcher[field], value);
+      if (merged === undefined) delete launcher[field];
       else launcher[field] = merged;
     } else {
       launcher[field] = value;
@@ -454,7 +522,7 @@ function missingSecrets(state: State, workspaceName: string, pool: Obj): string[
   const launcher = isObj(pool["launcher"]) ? pool["launcher"] : {};
   const names = [
     launcher["tokenSecret"],
-    launcher["credentialsSecret"],
+    ...Object.values(isObj(launcher["credentialsSecrets"]) ? launcher["credentialsSecrets"] : {}),
     ...Object.values(isObj(launcher["envSecrets"]) ? launcher["envSecrets"] : {}),
   ].filter((n): n is string => typeof n === "string");
   return [...new Set(names)].filter((name) => !secretExists(state, workspaceName, name));
@@ -476,14 +544,16 @@ function canonical(value: Json): string {
 // launches are going is kept with the pool itself. Cross, so that it seeks each
 // pool's latest version, not scans them all.
 export const POOLS = `
-  SELECT p.workspace_id, p.name, v.definition, v.disabled, p.launches FROM pools p
+  SELECT p.workspace_id, p.name, v.version, v.definition, v.disabled, p.launches FROM pools p
   CROSS JOIN pool_versions v ON v.workspace_id = p.workspace_id AND v.name = p.name
     AND v.version = (SELECT MAX(version) FROM pool_versions
       WHERE workspace_id = p.workspace_id AND name = p.name)
     AND v.definition IS NOT NULL`;
 
 interface PoolRow {
+  workspace_id: number;
   name: string;
+  version: number;
   definition: string;
   disabled: number;
 }
@@ -502,12 +572,14 @@ function poolRow(state: State, workspaceId: number, name: string): PoolRow | und
 
 // Appends what the pool now is: its definition, or null once it's deleted. A
 // pool made again with a name that's been used carries on that one's history.
+// One that's made by going back to an earlier version says which.
 function savePool(
   state: State,
   workspaceId: number,
   name: string,
   definition: string | null,
   disabled: boolean,
+  restored: number | null = null,
 ): void {
   const now = state.now();
   state.sql.run(
@@ -518,9 +590,9 @@ function savePool(
   );
   state.sql.run(
     `INSERT INTO pool_versions (workspace_id, name, version, definition, disabled, created_at,
-       created_by)
+       created_by, restored)
      VALUES (?, ?, (SELECT COALESCE(MAX(version), 0) + 1 FROM pool_versions
-       WHERE workspace_id = ? AND name = ?), ?, ?, ?, ?)`,
+       WHERE workspace_id = ? AND name = ?), ?, ?, ?, ?, ?)`,
     workspaceId,
     name,
     workspaceId,
@@ -529,11 +601,13 @@ function savePool(
     disabled ? 1 : 0,
     now,
     principalJson(state.actor),
+    restored,
   );
   touchPool(state, workspaceId, name);
 }
 
-// What it had learnt about launching goes with it, as it would for a new pool.
+// What it had learnt about launching goes with it, as it would for a new pool,
+// and so do its workers.
 function deletePool(state: State, workspaceId: number, name: string): void {
   state.sql.run(
     `UPDATE pools SET launches = NULL
@@ -542,24 +616,149 @@ function deletePool(state: State, workspaceId: number, name: string): void {
     name,
   );
   savePool(state, workspaceId, name, null, false);
+  retireWorkers(state, workspaceId, name, "removed");
 }
 
 function touchPool(state: State, workspaceId: number, name: string): void {
   refreshPool(state, workspaceId, name);
-  const workspace = state.workspaces.get(workspaceId)!.externalId;
-  state.topics.touch(`workspaces/${workspace}/pools`, name);
-  state.topics.touch(`workspaces/${workspace}/pools/${name}`);
+  state.touchPool(workspaceId, name);
 }
 
-// A pool that's kept keeps whether it's disabled.
-function save(state: State, workspaceId: number, name: string, pool: Obj): void {
-  const disabled = poolRow(state, workspaceId, name)?.disabled === 1;
-  savePool(state, workspaceId, name, canonical(pool), disabled);
+// What a pool's workers are started with: how they're launched, the modules
+// they're told to host, and what their sessions provide and accept. The rest
+// (how many there may be, how long one is kept) applies to workers as they are.
+const startedWith = (pool: Obj): string =>
+  canonical([
+    pool["launcher"] ?? null,
+    pool["modules"] ?? [],
+    pool["provides"] ?? {},
+    pool["accepts"] ?? {},
+  ]);
+
+// A pool that's kept keeps whether it's disabled, but not what it had failed
+// at: it's been changed since. Nor its workers, where they were started with
+// something else: they're taken out of service, for ones as it now is.
+function save(
+  state: State,
+  workspaceId: number,
+  name: string,
+  pool: Obj,
+  restored: number | null = null,
+): void {
+  const before = poolRow(state, workspaceId, name);
+  savePool(state, workspaceId, name, canonical(pool), before?.disabled === 1, restored);
+  forgetFailures(state, workspaceId, name);
+  if (before && startedWith(readDefinition(before.definition)) !== startedWith(pool)) {
+    retireWorkers(state, workspaceId, name, "replaced");
+  }
+}
+
+// Takes a pool's workers out of service, as changing what they're started
+// with does, for when that's changed somewhere a pool doesn't say: the image
+// behind a tag, a task definition's latest revision, a function's code. And
+// it's tried again at once, as it is when it's changed. False for a pool there
+// isn't.
+export function restartPool(state: State, workspaceId: number, name: string): boolean {
+  if (!poolRow(state, workspaceId, name)) return false;
+  forgetFailures(state, workspaceId, name);
+  retireWorkers(state, workspaceId, name, "restarted");
+  return true;
 }
 
 type Workspace = { id: number; name: string };
 
-export type PoolError = { status: number; error: string; details?: Json };
+// A pool that can't be saved as it would be left, with what's wrong with it
+// as `invalid`, in the shape a parse gives.
+export type PoolError = { status: number; error: string; details?: Json } | { invalid: Json };
+
+// Checking before saving
+//
+// A save that would have a pool launch something else takes its workers out
+// of service for ones that have yet to be launched. So its launcher is asked
+// first whether it could launch the pool as it would be left, and a save that
+// it couldn't is refused, with nothing changed. That's for a pool that's new,
+// or enabled again, or whose workers the save would replace; not one that's
+// disabled, or has no launcher, which launches nothing.
+//
+// Only the host can ask a launcher, and it has to before the request, so a
+// save is gone through twice: once to find what it would leave to be asked
+// about (see `prefetch`), and then to be made, with the answers.
+
+// Settles the pools a save is about to leave that are worth asking about: an
+// error stops the save, before anything's changed. Every save goes through
+// it, with none to ask about if that's so, which is what keeps one that's
+// only being gone through from being made.
+export type Gate = (workspace: Workspace, pools: [string, Obj][]) => PoolError | null;
+
+// A save that isn't to be checked.
+export const unchecked: Gate = () => null;
+
+// What a check says that leaves it open whether a launch would work: the
+// launcher couldn't be reached, or wouldn't say. A save isn't held up by that.
+const UNSETTLED = new Set([
+  "launch_request_failed",
+  "launch_throttled",
+  "launch_server_error",
+  "launch_api_error",
+  "check_crashed",
+]);
+
+// What there is to say of a pool that's saved all the same: that it couldn't be
+// checked (`check_unavailable`), with the error if its launcher gave one.
+export type SaveWarning = { pool: string; code: string; error?: string; detail?: string };
+
+// For finding the checks a save needs, by going as far as it would without
+// making it: each that has no result waiting is added to `needs`.
+export function checksNeeded(
+  state: State,
+  needs: Extract<PoolCheck, { key: string }>[],
+): Gate {
+  return (workspace, pools) => {
+    for (const [name, pool] of pools) {
+      const check = definitionCheck(state, workspace.id, name, pool, false);
+      if ("key" in check && !state.checks.has(check.key)) needs.push(check);
+    }
+    return { status: 0, error: "unsaved" };
+  };
+}
+
+// For making a save: refused if a launcher says a pool wouldn't launch, with
+// what each said, and otherwise let through, with anything worth saying of it
+// added to `warnings`.
+export function checksPassed(state: State, warnings: SaveWarning[]): Gate {
+  return (workspace, pools) => {
+    const failed: Obj = {};
+    const found: SaveWarning[] = [];
+    for (const [name, pool] of pools) {
+      const check = definitionCheck(state, workspace.id, name, pool, false);
+      const result = "result" in check ? check.result : takeCheck(state, check.key);
+      if (!result) {
+        found.push({ pool: name, code: "check_unavailable" });
+      } else if (!result.ok && UNSETTLED.has(result.error)) {
+        const detail = result.detail ? { detail: result.detail } : {};
+        found.push({ pool: name, code: "check_unavailable", error: result.error, ...detail });
+      } else if (!result.ok) {
+        failed[name] = { error: result.error, detail: result.detail ?? null };
+      }
+    }
+    if (Object.keys(failed).length > 0) {
+      return { status: 422, error: "check_failed", details: { pools: failed } };
+    }
+    warnings.push(...found);
+    return null;
+  };
+}
+
+// Whether a pool would launch anything, as it's defined.
+const launches = (pool: Obj): boolean => isObj(pool["launcher"]);
+
+// Whether saving a pool as this would have it launch something else: it's
+// new, or its workers would be replaced. Not if it's disabled.
+function relaunches(row: PoolRow | undefined, pool: Obj): boolean {
+  if (!launches(pool)) return false;
+  if (!row) return true;
+  return row.disabled === 0 && startedWith(readDefinition(row.definition)) !== startedWith(pool);
+}
 
 const secretsNotFound = (names: string[]): PoolError => ({
   status: 400,
@@ -572,46 +771,211 @@ export function createPool(
   workspace: Workspace,
   name: string,
   pool: Obj,
+  gate: Gate,
 ): PoolError | null {
   const missing = missingSecrets(state, workspace.name, pool);
   if (missing.length > 0) return secretsNotFound(missing);
   if (poolRow(state, workspace.id, name)) return { status: 409, error: "already_exists" };
+  const refused = gate(workspace, relaunches(undefined, pool) ? [[name, pool]] : []);
+  if (refused) return refused;
   save(state, workspace.id, name, pool);
   return null;
 }
 
-// The check is against the definition the patch leaves, not the patch: one that
-// names no secret can still leave the pool naming one that's gone.
+// A pool made from another: as that one is, or as it was at one of its
+// versions (which may since have been deleted), with a patch on top, as an
+// update would apply it. It's created as any pool is.
+export function copyPool(
+  state: State,
+  workspace: Workspace,
+  name: string,
+  from: { name: string; version: number | null },
+  patch: Obj,
+  gate: Gate,
+): PoolError | null {
+  const source =
+    from.version === null
+      ? poolRow(state, workspace.id, from.name)
+      : state.sql.get<{ definition: string | null }>(
+          `SELECT definition FROM pool_versions
+           WHERE workspace_id = ? AND name = ? AND version = ?`,
+          workspace.id,
+          from.name,
+          from.version,
+        );
+  if (!source) return { status: 404, error: "not_found", details: { from: "not_found" } };
+  if (source.definition === null) return { status: 409, error: "version_deleted" };
+  const patched = applyPatch(readDefinition(source.definition), patch);
+  if (patched === "type_change") return { status: 409, error: "type_change" };
+  const parsed = parsePool(state, patched);
+  if ("error" in parsed) return { invalid: parsed.error };
+  return createPool(state, workspace, name, parsed.ok, gate);
+}
+
+// The checks are against the definition the patch leaves, not the patch: one
+// that names no secret can still leave the pool naming one that's gone.
 export function updatePool(
   state: State,
   workspace: Workspace,
   name: string,
   patch: Obj | null,
+  gate: Gate,
 ): PoolError | null {
   const row = poolRow(state, workspace.id, name);
   if (!row) return { status: 404, error: "not_found" };
   if (patch === null) {
+    const refused = gate(workspace, []);
+    if (refused) return refused;
     deletePool(state, workspace.id, name);
     return null;
   }
-  const pool = applyPatch(readDefinition(row.definition), patch);
-  if (pool === "type_change") return { status: 409, error: "type_change" };
+  const patched = applyPatch(readDefinition(row.definition), patch);
+  if (patched === "type_change") return { status: 409, error: "type_change" };
+  // What the patch leaves is checked as a whole pool would be: a value is
+  // only valid for some types, and a required setting can't be unset.
+  const parsed = parsePool(state, patched);
+  if ("error" in parsed) return { invalid: parsed.error };
+  const pool = parsed.ok;
   const missing = missingSecrets(state, workspace.name, pool);
   if (missing.length > 0) return secretsNotFound(missing);
-  if (canonical(pool) !== row.definition) save(state, workspace.id, name, pool);
+  if (canonical(pool) === row.definition) return null;
+  const refused = gate(workspace, relaunches(row, pool) ? [[name, pool]] : []);
+  if (refused) return refused;
+  save(state, workspace.id, name, pool);
   return null;
 }
 
+// A pool that's enabled is asked about as a new one is: it's about to launch.
 export function setPoolEnabled(
+  state: State,
+  workspace: Workspace,
+  name: string,
+  enabled: boolean,
+  gate: Gate,
+): PoolError | null {
+  const row = poolRow(state, workspace.id, name);
+  if (!row) return { status: 404, error: "not_found" };
+  if ((row.disabled === 0) === enabled) return null;
+  const pool = readDefinition(row.definition);
+  const refused = gate(workspace, enabled && launches(pool) ? [[name, pool]] : []);
+  if (refused) return refused;
+  savePool(state, workspace.id, name, row.definition, !enabled);
+  if (enabled) forgetFailures(state, workspace.id, name);
+  return null;
+}
+
+// Versions
+//
+// Every save of a pool, and each time it's enabled, disabled or deleted, is a
+// version of it, and all of them are kept. So a pool can be read as it was,
+// and put back to how it was, which is a save like any other: of an old
+// definition, as a new version.
+
+interface VersionRow {
+  version: number;
+  definition: string | null;
+  disabled: number;
+  created_at: number;
+  created_by: string | null;
+  restored: number | null;
+}
+
+// What differs between two definitions, a setting at a time, by its path. A
+// map is gone into, with one that isn't there taken as empty, so that a
+// variable added to an environment that had none is that variable; anything
+// else is the setting. Null for a setting that isn't set on that side.
+function differences(before: Json, after: Json, path = "", out: Obj[] = []): Obj[] {
+  const map = (value: Json) => value === null || isObj(value);
+  if ((isObj(before) || isObj(after)) && map(before) && map(after)) {
+    const from = isObj(before) ? before : {};
+    const to = isObj(after) ? after : {};
+    for (const key of [...new Set([...Object.keys(from), ...Object.keys(to)])].sort()) {
+      differences(from[key] ?? null, to[key] ?? null, path ? `${path}.${key}` : key, out);
+    }
+  } else if (canonical(before) !== canonical(after)) {
+    out.push({ path, before, after });
+  }
+  return out;
+}
+
+// How a version came about, going by the one before it.
+function changeOf(row: VersionRow, previous: VersionRow | undefined): string {
+  if (row.definition === null) return "deleted";
+  if (row.restored !== null) return "restored";
+  if (!previous || previous.definition === null) return "created";
+  if (row.definition !== previous.definition) return "updated";
+  return row.disabled ? "disabled" : "enabled";
+}
+
+// A pool's versions, newest first, below a number if one's given, including
+// those of a pool that's since been deleted: each with the pool as it then
+// was (null where it was deleted), how it came about, and what that changed
+// from the version before. Undefined for a pool there's never been.
+export function poolVersions(
   state: State,
   workspaceId: number,
   name: string,
-  enabled: boolean,
-): boolean {
-  const row = poolRow(state, workspaceId, name);
-  if (!row) return false;
-  if ((row.disabled === 0) !== enabled) savePool(state, workspaceId, name, row.definition, !enabled);
-  return true;
+  limit: number,
+  before: number | null,
+): Json[] | undefined {
+  // (And the one before the last of them, to compare it with.)
+  const rows = state.sql.all<VersionRow>(
+    `SELECT version, definition, disabled, created_at, created_by, restored FROM pool_versions
+     WHERE workspace_id = ? AND name = ? AND version < ? ORDER BY version DESC LIMIT ?`,
+    workspaceId,
+    name,
+    before ?? Number.MAX_SAFE_INTEGER,
+    limit + 1,
+  );
+  if (rows.length === 0 && before === null) return undefined;
+  return rows.slice(0, limit).map((row, index) => {
+    const previous = rows[index + 1];
+    const definition = row.definition === null ? null : readDefinition(row.definition);
+    const earlier = previous?.definition ? readDefinition(previous.definition) : null;
+    return {
+      version: row.version,
+      createdAt: row.created_at,
+      createdBy: parsePrincipal(row.created_by),
+      change: changeOf(row, previous),
+      restoredFrom: row.restored,
+      changes: definition && earlier ? differences(earlier, definition) : [],
+      pool: definition && shownPool(definition, row.disabled === 1, row.version),
+    };
+  });
+}
+
+// Puts a pool back to how it was at one of its versions, as a new version of
+// it, which is checked and saved as any other would be: it has to be valid as
+// things now stand, its launcher is asked first if it would launch something
+// else, and its workers are replaced if so. A pool that's been deleted is made
+// again. Whether it changed anything, and the version the pool is then at.
+export function restorePool(
+  state: State,
+  workspace: Workspace,
+  name: string,
+  version: number,
+  gate: Gate,
+): PoolError | { version: number; changed: boolean } {
+  const target = state.sql.get<{ definition: string | null }>(
+    "SELECT definition FROM pool_versions WHERE workspace_id = ? AND name = ? AND version = ?",
+    workspace.id,
+    name,
+    version,
+  );
+  if (!target) return { status: 404, error: "not_found" };
+  // (Deleting it is how a pool is put back to that.)
+  if (target.definition === null) return { status: 409, error: "version_deleted" };
+  const parsed = parsePool(state, readDefinition(target.definition));
+  if ("error" in parsed) return { invalid: parsed.error };
+  const pool = parsed.ok;
+  const missing = missingSecrets(state, workspace.name, pool);
+  if (missing.length > 0) return secretsNotFound(missing);
+  const row = poolRow(state, workspace.id, name);
+  if (row && canonical(pool) === row.definition) return { version: row.version, changed: false };
+  const refused = gate(workspace, relaunches(row, pool) ? [[name, pool]] : []);
+  if (refused) return refused;
+  save(state, workspace.id, name, pool, version);
+  return { version: poolRow(state, workspace.id, name)!.version, changed: true };
 }
 
 const poolsHash = (rows: PoolRow[]) =>
@@ -641,6 +1005,7 @@ export function replacePools(
   workspace: Workspace,
   pools: { [name: string]: Obj },
   expected: string | null,
+  gate: Gate,
 ): PoolError | null {
   for (const pool of Object.values(pools)) {
     const missing = missingSecrets(state, workspace.name, pool);
@@ -654,14 +1019,19 @@ export function replacePools(
       details: { message: "Pool configuration has changed" },
     };
   }
+  // All of them or none: one that wouldn't launch stops the lot.
+  const current = new Map(rows.map((r) => [r.name, r]));
+  const changed = Object.entries(pools).filter(
+    ([name, pool]) => current.get(name)?.definition !== canonical(pool),
+  );
+  const asked = changed.filter(([name, pool]) => relaunches(current.get(name), pool));
+  const refused = gate(workspace, asked);
+  if (refused) return refused;
   for (const row of rows) {
     if (Object.hasOwn(pools, row.name)) continue;
     deletePool(state, workspace.id, row.name);
   }
-  const current = new Map(rows.map((r) => [r.name, r.definition]));
-  for (const [name, pool] of Object.entries(pools)) {
-    if (current.get(name) !== canonical(pool)) save(state, workspace.id, name, pool);
-  }
+  for (const [name, pool] of changed) save(state, workspace.id, name, pool);
   return null;
 }
 
@@ -677,16 +1047,28 @@ export function parsePools(state: State, value: Json | undefined): Parsed<{ [nam
   return { ok: pools };
 }
 
-// As the topics show a pool.
-function poolValue(row: PoolRow): Json {
-  const { modules, provides, accepts, launcher, ...settings } = readDefinition(row.definition);
+// A pool as it's shown, at one of its versions.
+function shownPool(definition: Obj, disabled: boolean, version: number): Obj {
+  const { modules, provides, accepts, launcher, ...settings } = definition;
   return {
     modules: modules ?? [],
     provides: provides ?? {},
     accepts: accepts ?? {},
     launcher: launcher ?? null,
-    state: row.disabled ? "disabled" : "active",
+    state: disabled ? "disabled" : "active",
+    // Which of its versions this is, to tell a worker from an earlier one by.
+    version,
     ...settings,
+  };
+}
+
+// As the topics show a pool.
+function poolValue(state: State, row: PoolRow): Json {
+  const failing = poolFailing(state, row.workspace_id, row.name);
+  return {
+    ...shownPool(readDefinition(row.definition), row.disabled === 1, row.version),
+    // Only while its launches are failing.
+    ...(failing ? { failing } : {}),
   };
 }
 
@@ -697,13 +1079,13 @@ export function poolsTopic(state: State, workspace: string) {
       const id = liveWorkspaceId(state, workspace);
       if (id === undefined) return undefined;
       const value: Obj = {};
-      for (const row of poolRows(state, id)) value[row.name] = poolValue(row);
+      for (const row of poolRows(state, id)) value[row.name] = poolValue(state, row);
       return value;
     },
     part: (name: string) => {
       const id = liveWorkspaceId(state, workspace);
       const row = id === undefined ? undefined : poolRow(state, id, name);
-      return row && poolValue(row);
+      return row && poolValue(state, row);
     },
   };
 }
@@ -717,7 +1099,7 @@ export function poolTopic(state: State, workspace: string, name: string) {
       const id = liveWorkspaceId(state, workspace);
       if (id === undefined) return undefined;
       const row = poolRow(state, id, name);
-      return { pool: row ? poolValue(row) : null, workers: workersValue(state, id, name) };
+      return { pool: row ? poolValue(state, row) : null, workers: workersValue(state, id, name) };
     },
   };
 }

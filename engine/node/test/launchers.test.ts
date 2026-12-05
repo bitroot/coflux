@@ -244,6 +244,122 @@ test("a Kubernetes job is created from the pool, and read back for how its pod e
   });
 });
 
+test("a pod that can't be scheduled is running and says why, and one that's evicted says it was", async () => {
+  let job: unknown = { status: {} };
+  let pod: unknown = {
+    metadata: { name: "pod-1" },
+    status: {
+      phase: "Pending",
+      conditions: [
+        {
+          type: "PodScheduled",
+          status: "False",
+          reason: "Unschedulable",
+          message: "0/1 nodes are available: 1 node(s) had untolerated taint {node.kubernetes.io/disk-pressure: }.",
+        },
+      ],
+    },
+  };
+  const { http } = stub(async (request) => {
+    if (request.url.includes("/jobs/")) return { status: 200, body: JSON.stringify(job) };
+    return { status: 200, body: JSON.stringify({ items: [pod] }) };
+  });
+  const k8s = new KubernetesLauncher(http);
+  const launcher = { type: "kubernetes", image: "worker:1", apiServer: "https://k8s.example.com/" };
+  const data = { jobName: "coflux-p-abc", namespace: "work" };
+  assert.deepEqual(await k8s.poll(data, launcher), {
+    status: "running",
+    detail:
+      "Unschedulable: 0/1 nodes are available: 1 node(s) had untolerated taint {node.kubernetes.io/disk-pressure: }.",
+  });
+  pod = {
+    metadata: { name: "pod-1" },
+    status: {
+      phase: "Pending",
+      conditions: [{ type: "PodScheduled", status: "True" }],
+      containerStatuses: [{ state: { waiting: { reason: "ContainerCreating" } } }],
+    },
+  };
+  assert.deepEqual(await k8s.poll(data, launcher), { status: "running", detail: "ContainerCreating" });
+  pod = { metadata: { name: "pod-1" }, status: { phase: "Running" } };
+  assert.deepEqual(await k8s.poll(data, launcher), { status: "running" });
+  // An evicted pod's job only says its backoff limit was exceeded.
+  job = { status: { conditions: [{ type: "Failed", status: "True", reason: "BackoffLimitExceeded" }] } };
+  pod = {
+    metadata: { name: "pod-1" },
+    status: {
+      phase: "Failed",
+      reason: "Evicted",
+      message: "The node was low on resource: ephemeral-storage.",
+      containerStatuses: [{ state: { terminated: { reason: "ContainerStatusUnknown", exitCode: 137 } } }],
+    },
+  };
+  assert.deepEqual(await k8s.poll(data, launcher), {
+    status: "exited",
+    error: "pod_evicted",
+    logs: "The node was low on resource: ephemeral-storage.",
+  });
+});
+
+test("a pod whose image can't be pulled has its job deleted, and has only gone once that's done", async () => {
+  const pod = {
+    metadata: { name: "pod-1" },
+    status: {
+      phase: "Pending",
+      conditions: [{ type: "PodScheduled", status: "True" }],
+      containerStatuses: [
+        { state: { waiting: { reason: "ImagePullBackOff", message: 'Back-off pulling image "worker:9"' } } },
+      ],
+    },
+  };
+  let deleting = 403;
+  const { http, requests } = stub(async (request) => {
+    if (request.method === "DELETE") return { status: deleting, body: "{}" };
+    if (request.url.includes("/jobs/")) return { status: 200, body: '{"status": {}}' };
+    return { status: 200, body: JSON.stringify({ items: [pod] }) };
+  });
+  const k8s = new KubernetesLauncher(http);
+  const launcher = { type: "kubernetes", image: "worker:9", apiServer: "https://k8s.example.com/" };
+  const data = { jobName: "coflux-p-abc", namespace: "work" };
+  // The job would go on trying to pull, so while it's there, so is the worker.
+  assert.deepEqual(await k8s.poll(data, launcher), {
+    status: "running",
+    detail: 'ImagePullBackOff: Back-off pulling image "worker:9"',
+  });
+  deleting = 200;
+  assert.deepEqual(await k8s.poll(data, launcher), {
+    status: "exited",
+    error: "image_pull_error",
+    logs: 'Back-off pulling image "worker:9"',
+  });
+  const deleted = requests.filter((r) => r.method === "DELETE").map((r) => r.url);
+  assert.deepEqual(deleted, [
+    "https://k8s.example.com/apis/batch/v1/namespaces/work/jobs/coflux-p-abc?propagationPolicy=Background",
+    "https://k8s.example.com/apis/batch/v1/namespaces/work/jobs/coflux-p-abc?propagationPolicy=Background",
+  ]);
+});
+
+test("a Kubernetes pool is checked by creating its job as a dry run, which says why it would be refused", async () => {
+  let answer = { status: 201, body: '{"metadata": {"name": "coflux-p-abc"}}' };
+  const { http, requests } = stub(async () => answer);
+  const k8s = new KubernetesLauncher(http);
+  const launcher = { type: "kubernetes", image: "worker:1", namespace: "work", apiServer: "https://k8s.example.com" };
+  const request = { pool: "p", launcher, env: { COFLUX_HOST: "engine.example.com" }, args: ["test"] };
+  assert.deepEqual(await k8s.check(request), {
+    ok: true,
+    detail: "Job for image worker:1 accepted in namespace work (dry run)",
+  });
+  const [created] = requests;
+  assert.equal(created!.method, "POST");
+  assert.equal(created!.url, "https://k8s.example.com/apis/batch/v1/namespaces/work/jobs?dryRun=All");
+  const container = JSON.parse(created!.body!).spec.template.spec.containers[0];
+  assert.deepEqual(container.args, ["test"]);
+  assert.deepEqual(container.env, [{ name: "COFLUX_HOST", value: "engine.example.com" }]);
+  const message = 'jobs.batch is forbidden: User "coflux" cannot create resource "jobs" in the namespace "work"';
+  answer = { status: 403, body: JSON.stringify({ kind: "Status", message }) };
+  assert.deepEqual(await k8s.check(request), { ok: false, error: "launch_forbidden", detail: message });
+});
+
 test("a cluster that needs trust `fetch` can't give fails to launch, without a request", async () => {
   const k8s = new KubernetesLauncher(fetchClient);
   const pool = { type: "kubernetes", image: "worker:1", apiServer: "https://127.0.0.1:1" };
@@ -267,7 +383,7 @@ test("a pool that names no API server fails to launch on a host that knows of no
   assert.deepEqual(await k8s.launch({ worker: "w", pool: "p", launcher, env: {}, args: [] }), {
     ok: false,
     error: "launch_cluster_missing",
-    detail: "the pool names no apiServer, and the engine knows of no cluster",
+    detail: "The pool names no apiServer, and the engine knows of no cluster",
   });
 });
 
@@ -310,6 +426,52 @@ test("a process that fails is reported with its exit code and output", async () 
   });
 });
 
+test("a process pool is checked for its directory and the CLI it runs", async () => {
+  const cli = fakeCli("exit 0");
+  const check = (launcher: ProcessLauncher, directory: string) =>
+    launcher.check({ pool: "p", launcher: { type: "process", directory }, env: {}, args: ["test"] });
+  const launcher = new ProcessLauncher(cli, tmpdir());
+  assert.deepEqual(await check(launcher, tmpdir()), { ok: true, detail: `Runs ${cli} worker test in ${tmpdir()}` });
+  assert.deepEqual(await check(launcher, "/nonexistent"), {
+    ok: false,
+    error: "launch_process_failed",
+    detail: "There's no directory /nonexistent",
+  });
+  assert.deepEqual(await check(new ProcessLauncher("/nonexistent/coflux", tmpdir()), tmpdir()), {
+    ok: false,
+    error: "launch_process_failed",
+    detail: "The CLI /nonexistent/coflux can't be run",
+  });
+});
+
+test("a process the engine stopped as it stopped is found to have been stopped once it starts again, and one killed otherwise to be lost", async () => {
+  const logs = mkdtempSync(join(tmpdir(), "coflux-logs-"));
+  const config = { type: "process", directory: tmpdir() };
+  const gone = (pid: number) => {
+    try {
+      process.kill(pid, 0);
+      return false;
+    } catch {
+      return true;
+    }
+  };
+  const before = new ProcessLauncher(fakeCli("exec sleep 30"), logs);
+  const stopped = await before.launch({ worker: "a", pool: "p", launcher: config, env: {}, args: [] });
+  const killed = await before.launch({ worker: "b", pool: "p", launcher: config, env: {}, args: [] });
+  assert.ok(stopped.ok && killed.ok);
+  const pid = (data: unknown) => (data as { osPid: number }).osPid;
+  // Gone before the engine stops, so not one it asked to.
+  process.kill(pid(killed.data), "SIGKILL");
+  await until(async () => gone(pid(killed.data)));
+  before.stopAll();
+  await until(async () => gone(pid(stopped.data)));
+
+  const after = new ProcessLauncher("coflux", logs);
+  assert.deepEqual(await after.poll(stopped.data), { status: "exited", error: null, logs: null });
+  const lost = await after.poll(killed.data);
+  assert.equal(lost.status === "exited" && lost.error, "process_lost");
+});
+
 test("a process from before a restart is told apart from one that took its pid, and can be stopped", async () => {
   const before = new ProcessLauncher(fakeCli("exec sleep 30"), mkdtempSync(join(tmpdir(), "coflux-logs-")));
   const config = { type: "process", directory: tmpdir() };
@@ -336,6 +498,7 @@ test("a Docker worker is a container made and started on the socket, and read ba
   const socketPath = join(dir, "docker.sock");
   const requests: { method: string; url: string; body: string }[] = [];
   let startStatus = 204;
+  let startBody = "";
   // Frames of a multiplexed log: stream, padding, size, then the bytes.
   const frame = (text: string) => {
     const payload = Buffer.from(text);
@@ -351,7 +514,7 @@ test("a Docker worker is a container made and started on the socket, and read ba
       requests.push({ method: request.method!, url: request.url!, body });
       const url = request.url!;
       if (url.endsWith("/containers/create")) response.writeHead(201).end('{"Id": "c1"}');
-      else if (url.endsWith("/start")) response.writeHead(startStatus).end();
+      else if (url.endsWith("/start")) response.writeHead(startStatus).end(startBody);
       else if (url.endsWith("/json")) {
         response.writeHead(200).end(JSON.stringify({ State: { Running: false, OOMKilled: false, ExitCode: 2 } }));
       } else if (url.includes("/logs")) {
@@ -389,8 +552,58 @@ test("a Docker worker is a container made and started on the socket, and read ba
     requests.length = 0;
     startStatus = 500;
     const failed = await docker.launch({ worker: "w", pool: "p", launcher, env: {}, args: [] });
-    assert.equal(failed.ok, false);
+    assert.deepEqual(failed, { ok: false, error: "launch_status:500" });
     assert.deepEqual(requests.map((r) => r.method).slice(-1), ["DELETE"]);
+    // And what the daemon said of it is kept, which is all there is to say why.
+    startStatus = 400;
+    startBody = '{"message": "exec: \\"test\\": executable file not found in $PATH"}';
+    assert.deepEqual(await docker.launch({ worker: "w", pool: "p", launcher, env: {}, args: ["test"] }), {
+      ok: false,
+      error: "launch_bad_parameter",
+      detail: 'exec: "test": executable file not found in $PATH',
+    });
+  } finally {
+    server.close();
+  }
+});
+
+test("a Docker pool is checked for its image, which a launch won't pull, and the entrypoint its workers need", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "coflux-docker-"));
+  const socketPath = join(dir, "docker.sock");
+  const images: { [name: string]: unknown } = {
+    "registry.example.com/team/worker:1": { Id: "sha256:0123456789abcdef0123", Config: { Entrypoint: ["coflux", "worker"] } },
+    "python:3.12": { Id: "sha256:fedcba9876543210fedc", Config: { Entrypoint: null, Cmd: ["python3"] } },
+  };
+  const server = createServer((request, response) => {
+    const name = /^\/v1\.47\/images\/(.+)\/json$/.exec(request.url!)?.[1];
+    const image = name === undefined ? undefined : images[name];
+    if (image) response.writeHead(200).end(JSON.stringify(image));
+    else response.writeHead(404).end('{"message": "No such image"}');
+  });
+  await new Promise<void>((resolve) => server.listen(socketPath, resolve));
+  try {
+    const docker = new DockerLauncher();
+    const check = (image: string, dockerHost = `unix://${socketPath}`) =>
+      docker.check({ pool: "p", launcher: { type: "docker", image, dockerHost }, env: {}, args: ["test"] });
+    assert.deepEqual(await check("registry.example.com/team/worker:1"), {
+      ok: true,
+      detail: "Image registry.example.com/team/worker:1 (0123456789ab), running coflux worker, network host",
+    });
+    assert.deepEqual(await check("python:3.12"), {
+      ok: false,
+      error: "image_no_entrypoint",
+      detail: "The image has no entrypoint, so it would run `test` as its command",
+    });
+    assert.deepEqual(await check("worker:2"), {
+      ok: false,
+      error: "launch_image_not_found",
+      detail: "The Docker host has no image worker:2",
+    });
+    assert.deepEqual(await check("worker:1", `unix://${join(dir, "missing.sock")}`), {
+      ok: false,
+      error: "launch_request_failed",
+      detail: "The Docker daemon couldn't be reached",
+    });
   } finally {
     server.close();
   }

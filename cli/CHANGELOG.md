@@ -9,7 +9,19 @@ Enhancements:
 - Stops a worker when the engine asks it to, draining first.
 - Shows who started each session in `sessions list`.
 - Shows a project that's on hold in `coflux queue`.
+- Says why no worker has taken an execution that's ready, in `coflux queue`: that one is starting, that its pool is failing (and when it's next tried), disabled or full, that the pool's workers don't run it, or that nothing hosts it. The column is now "Waiting on".
+- Says the same beside a step that's waiting for a worker in the run that `submit`, `runs inspect` and `runs rerun` show.
+- Shows a pool whose launches are failing as such in `pools list`, and how in `pools get`.
+- Shows the identity an ECS or Lambda pool's role is assumed with (the issuer, audience and subject for its trust policy) in `pools get`, on an engine that signs tokens.
 - Adds `--all` to `inputs list`, for a workspace's recent inputs that aren't pending.
+- Adds `pools check`, which asks a pool's launcher whether it could launch a worker, without launching one, and exits with an error if it couldn't.
+- Says when the engine refuses to save a pool because it wouldn't launch, on `pools create`, `update`, `enable`, `restore` and `import`, with what its launcher said. `--no-check` saves it anyway.
+- Adds `pools drain` and `pools undrain`, for one of a pool's workers.
+- Shows whether each pool is disabled in `pools list` and `pools get`.
+- Adds `pools versions`, which lists a pool's versions with who made each and what it changed, and `pools restore <name>@<version>`, which puts a pool back to how it was at one (and makes a deleted pool again). `pools get` and `pools export --only` take `<name>@<version>` for a pool as it was.
+- Adds `--from` to `pools create`, for a pool made from another, as it is or as it was at a version (`--from mypool@7`), with `--set` and `--unset` for what's to be different.
+- Adds `pools restart`, which replaces a pool's workers, for a change made where the pool doesn't say (a new image under the same tag, a task definition's new revision, a function's new code).
+- Shows the version of its pool each worker was launched from in `pools workers`, the pool's own in `pools get`, and a worker that's draining as such.
 
 Changes:
 
@@ -18,6 +30,7 @@ Changes:
 - Addresses a project by its host alone. `--project`, and `project` in `coflux.toml`, are removed.
 - Takes durations as durations: `submit --delay 30s`, and `flush_interval = "500ms"` in `coflux.toml`. A bare number is no longer accepted.
 - Follows the engine's renamed duration fields. A CLI of this version needs an engine of this version.
+- Renames `pools launches` to `pools workers`. The old name still works, with a warning.
 - Renames the pool fields `serverHost` and `serverSecure` to `engineHost` and `engineSecure`. The old names are still accepted.
 - Keeps a login for each Studio, and sends a device token only to the Studio that gave it. `logout` has Studio revoke the token (`--all` for every Studio). An existing login is kept.
 - Finds the team from the host when authenticating through Studio, where just one of your teams has a project there.
@@ -25,10 +38,14 @@ Changes:
 - Leaves up to five minutes between attempts when the engine refuses a worker's connection.
 - Waits for a batch of logs or metrics that's being sent when a worker stops.
 - Orders what `coflux logs` prints by time.
+- Sends a bare tag (`--provides gpu`, `--requires gpu`) as any value (`true`) rather than the value `"true"`, and takes `gpu = true` in a pools file to mean the same. `--provides` in `coflux.toml` and on `coflux worker` takes comma-separated values (`gpu:A100,H100`), as the pool commands do.
 - Sends no heartbeats from a worker with nothing running, and aborts executions the engine no longer lists as the worker's after a reconnect.
+- Shows `coflux queue` once, rather than watching it, when its output isn't a terminal.
+- Prints the IDs `submit --no-wait -o json` does with `submit -o json`, and the run's `result`, as `runs result -o json` gives it, rather than the whole run (which `runs inspect -o json` gives).
 
 Fixes:
 
+- Refuses arguments to a command that takes none, rather than ignoring them: `workspaces archive staging` archived the configured workspace, not `staging`.
 - Sends each target's timeout from `manifests register`.
 - Prints the right dates in `inputs list` and `inputs inspect`.
 - Lists inputs newest first in `inputs list`, with each one's title in place of two columns that were always empty.
@@ -42,6 +59,11 @@ Fixes:
 - Lists pools, assets, workspaces and tokens in a fixed order.
 - Passes on an awaited execution that was abandoned or crashed, rather than reporting a select error.
 - Cleans up executor processes that have finished, which were left as zombies holding file descriptors.
+- Sets a Kubernetes pool's resource limits with `--set resources.limits.memory=2Gi`, which was kept under a name with a dot in it and never applied.
+- Shows the settings `pools get` left out (a Kubernetes pool's CA certificate, resources, labels, annotations and the rest, and a Docker pool's network mode), and a worker's session, execution count and what its launcher last said of it in `pools workers`.
+- Lists a new pool's modules in the plan `pools import` prints.
+- Keeps a value set under `env`, `labels`, `annotations` or `nodeSelector` as text (`--set env.PORT=8080`), which was sent as a number or a boolean when it looked like one, and refused.
+- Says a deleted pool isn't found in `pools get`, rather than printing an empty one.
 
 ## 0.12.0
 

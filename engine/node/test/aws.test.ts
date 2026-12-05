@@ -244,6 +244,91 @@ test("a web identity's credentials are cached too", async () => {
   assert.equal(requests.length, 1);
 });
 
+// A host that signs tokens of its own, and has nothing else: what it signs is
+// kept, as whom it was asked to sign for.
+function issuer(http: HttpClient) {
+  const asked: [string, string][] = [];
+  const aws = new Aws(http, {
+    webIdentity: async (subject, audience) => {
+      asked.push([subject, audience]);
+      return `token-for-${subject}`;
+    },
+  });
+  return { aws, asked };
+}
+
+const SUBJECT = "workspace:production:pool:batch";
+
+const forSubject = (fields: { [key: string]: unknown } = {}) =>
+  pool({ credentials: undefined, subject: SUBJECT, roleArn: ROLE_ARN, ...fields });
+
+test("a host's own identity is what a pool's role is assumed with, as a token for the pool, unsigned", async () => {
+  const { http, requests } = stub(200, credentialsXml(3600));
+  const { aws, asked } = issuer(http);
+  const credentials = await credentialsOf(aws, forSubject());
+  assert.equal(credentials.accessKeyId, "ASIAASSUMED");
+  assert.deepEqual(asked, [[SUBJECT, "sts.amazonaws.com"]]);
+  assert.equal(requests[0]!.url, "https://sts.eu-west-1.amazonaws.com/");
+  assert.deepEqual(params(requests[0]!), {
+    Version: "2011-06-15",
+    Action: "AssumeRoleWithWebIdentity",
+    RoleArn: ROLE_ARN,
+    RoleSessionName: "coflux",
+    WebIdentityToken: `token-for-${SUBJECT}`,
+  });
+  assert.equal(requests[0]!.headers!["authorization"], undefined);
+});
+
+test("a host's own identity gives way to static credentials on the pool", async () => {
+  const { http, requests } = stub(200, credentialsXml(3600));
+  const { aws, asked } = issuer(http);
+  await credentialsOf(aws, forSubject({ credentials: STATIC }));
+  assert.deepEqual(asked, []);
+  assert.equal(params(requests[0]!)["Action"], "AssumeRole");
+});
+
+test("a host's own identity is nothing to launch with unless there's a role to assume with it", async () => {
+  const { aws } = issuer(refuse);
+  assert.deepEqual(await failureOf(credentialsOf(aws, forSubject({ roleArn: undefined }))), {
+    kind: "credentials_missing",
+    identity: true,
+  });
+});
+
+test("an external ID is refused with a host's own identity, rather than going unchecked", async () => {
+  const { aws, asked } = issuer(refuse);
+  const failure = await failureOf(credentialsOf(aws, forSubject({ roleExternalId: "team-42" })));
+  assert.equal(failure.kind === "assume_role" && failure.code, "external_id_unsupported");
+  assert.deepEqual(asked, []);
+});
+
+test("credentials a role gave one pool aren't another's, for the same role", async () => {
+  const { http, requests } = stub(200, credentialsXml(3600));
+  const { aws, asked } = issuer(http);
+  await credentialsOf(aws, forSubject());
+  await credentialsOf(aws, forSubject());
+  assert.equal(requests.length, 1);
+  await credentialsOf(aws, forSubject({ subject: "workspace:staging:pool:batch" }));
+  assert.equal(requests.length, 2);
+  assert.deepEqual(
+    asked.map(([subject]) => subject),
+    [SUBJECT, "workspace:staging:pool:batch"],
+  );
+});
+
+test("a token that can't be signed is reported as the role not having been assumed", async () => {
+  const aws = new Aws(refuse, {
+    webIdentity: async () => {
+      throw new Error("no signing key");
+    },
+  });
+  assert.deepEqual(await failureOf(credentialsOf(aws, forSubject())), {
+    kind: "assume_role",
+    code: "token_unavailable",
+    message: "no signing key",
+  });
+});
+
 // Surroundings with nothing for the instance metadata endpoint to find, unless
 // a test says otherwise.
 function surroundings(http: HttpClient, env: { [name: string]: string }) {

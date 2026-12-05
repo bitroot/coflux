@@ -35,25 +35,28 @@ function encryptionKey(state: State): Uint8Array | null {
 const aad = (state: State, scope: string, name: string, version: number) =>
   utf8(["coflux", "secret", state.config.project ?? "", scope, name, String(version)].join("\n"));
 
-// Every scope has to be one the caller could hand on, and none is written
-// unless all of them are.
-export function setSecret(
+// Several at once, for values that have to change together (a key's ID and
+// its secret): a launch reads a pool's secrets together, so it sees either
+// all of the new values or none of them. Every scope has to be one the caller
+// could hand on, and none is written unless all of them are.
+export function setSecrets(
   state: State,
   access: Access,
   scopes: string[],
-  name: string,
-  value: string,
-): { workspaces: string; version: number }[] | "forbidden" | "no_secret" {
+  values: { [name: string]: string },
+): { name: string; workspaces: string; version: number }[] | "forbidden" | "no_secret" {
   if (!grants(access, scopes)) return "forbidden";
   const key = encryptionKey(state);
   if (!key) return "no_secret";
-  return scopes.map((scope) => {
-    const version = (latestVersion(state, name, scope) ?? 0) + 1;
-    const nonce = state.host.random(NONCE_BYTES);
-    const sealed = aesGcmEncrypt(key, nonce, utf8(value), aad(state, scope, name, version));
-    saveVersion(state, access, name, scope, version, nonce, sealed);
-    return { workspaces: scope, version };
-  });
+  return Object.entries(values).flatMap(([name, value]) =>
+    scopes.map((scope) => {
+      const version = (latestVersion(state, name, scope) ?? 0) + 1;
+      const nonce = state.host.random(NONCE_BYTES);
+      const sealed = aesGcmEncrypt(key, nonce, utf8(value), aad(state, scope, name, version));
+      saveVersion(state, access, name, scope, version, nonce, sealed);
+      return { name, workspaces: scope, version };
+    }),
+  );
 }
 
 const latestVersion = (state: State, name: string, scope: string) =>

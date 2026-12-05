@@ -87,12 +87,18 @@ export function parseDefer(value: Json | undefined): { params: Params } | null {
   return value ? { params: ((value as Stored)["params"] ?? true) as Params } : null;
 }
 
+// A key's value, a list of them, `true` for any, or `false` for none (as a
+// step drops one it would otherwise inherit).
 export function parseTags(value: Json | undefined): Tags {
   if (typeof value !== "object" || value === null || Array.isArray(value)) return {};
   return Object.fromEntries(
     Object.entries(value).map(([key, values]) => [
       key,
-      (Array.isArray(values) ? values : [values]).map(String),
+      values === true
+        ? true
+        : values === false
+          ? []
+          : (Array.isArray(values) ? values : [values]).map(String),
     ]),
   );
 }
@@ -112,7 +118,7 @@ export function buildKey(
 function effectiveRequires(run: Tags | undefined, step: Tags | undefined): Tags {
   const merged = { ...run, ...step };
   for (const [key, values] of Object.entries(merged)) {
-    if (values.length === 0) delete merged[key];
+    if (values !== true && values.length === 0) delete merged[key];
   }
   return merged;
 }

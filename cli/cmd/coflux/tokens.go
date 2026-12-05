@@ -24,6 +24,7 @@ func init() {
 var tokensListCmd = &cobra.Command{
 	Use:   "list",
 	Short: "List service tokens",
+	Args:  noArgs,
 	RunE:  runTokensList,
 }
 
@@ -102,6 +103,7 @@ var (
 var tokensCreateCmd = &cobra.Command{
 	Use:   "create",
 	Short: "Create a service token",
+	Args:  noArgs,
 	Long: `Create a new service token.
 
 The token value is displayed only once. Make sure to copy it.

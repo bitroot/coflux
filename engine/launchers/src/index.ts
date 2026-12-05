@@ -7,6 +7,8 @@ export { LambdaLauncher } from "./lambda.ts";
 export { sign } from "./sigv4.ts";
 export { HttpError, TlsUnsupported, fetchClient } from "./types.ts";
 export type {
+  CheckRequest,
+  CheckResult,
   HttpClient,
   HttpRequest,
   HttpResponse,

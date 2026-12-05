@@ -6,7 +6,7 @@ import { OldDb } from "./old.ts";
 
 export type Json = null | boolean | number | string | Json[] | { [key: string]: Json };
 export type Obj = { [key: string]: Json };
-export type Tags = { [key: string]: string[] };
+export type Tags = { [key: string]: string[] | true };
 export type Principal = { type: "user" | "token"; externalId: string };
 
 export interface AssetSummary {
@@ -76,7 +76,12 @@ export class Epoch {
         // An empty value is how a tag with no values was kept: a step dropping
         // one it would otherwise inherit.
         const values = (tags[key] ??= []);
-        if (value !== "") values.push(value);
+        if (value !== "" && values !== true) values.push(value);
+      }
+      // A lone "true" is how a tag with any value was kept (`True` in Python,
+      // or a bare key from the CLI).
+      for (const [key, values] of Object.entries(tags)) {
+        if (values !== true && values.length === 1 && values[0] === "true") tags[key] = true;
       }
       this.tagSets.set(id, tags);
     }

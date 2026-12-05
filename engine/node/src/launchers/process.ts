@@ -15,11 +15,13 @@
 // doesn't leave them reconnecting to nothing.
 
 import { type ChildProcess, execFile, spawn } from "node:child_process";
-import { closeSync, mkdirSync, openSync, rmSync } from "node:fs";
-import { open } from "node:fs/promises";
+import { closeSync, constants as fs, existsSync, mkdirSync, openSync, rmSync, writeFileSync } from "node:fs";
+import { access, open, stat } from "node:fs/promises";
 import { constants } from "node:os";
 import { join } from "node:path";
 import type {
+  CheckRequest,
+  CheckResult,
   LaunchData,
   LaunchRequest,
   LaunchResult,
@@ -46,26 +48,61 @@ interface ProcessData {
 
 interface Child {
   process: ChildProcess;
+  log: string;
   status: number | null;
   stopRequested: boolean;
   killTimer: NodeJS.Timeout | null;
   answered: boolean;
 }
 
+// That a worker was asked to stop, kept beside its output, so that a process
+// that starts later (this engine, restarted, having stopped it as it stopped)
+// knows its going was a stop and not a loss.
+const stoppedMarker = (log: string) => `${log}.stopped`;
+
+function markStopped(log: string): void {
+  try {
+    writeFileSync(stoppedMarker(log), "");
+  } catch {
+    // Without it, the worker's going is taken for a loss.
+  }
+}
+
 export class ProcessLauncher implements WorkerLauncher {
   private readonly children = new Map<number, Child>();
   // Workers from before a restart that this process has asked to stop, so that
-  // their going is a stop rather than a loss.
+  // their going is a stop rather than a loss. (Also marked beside their output,
+  // for a process that starts after this one.)
   private readonly signalled = new Set<string>();
-  // Workers from before a restart found still running, by pid, with when they
-  // started, to be stopped with the rest when this process stops.
-  private readonly adopted = new Map<number, string | null>();
+  // Workers from before a restart found still running, by pid, with where
+  // their output goes, to be stopped with the rest when this process stops.
+  private readonly adopted = new Map<number, string>();
 
   constructor(
     private readonly cliPath: string,
     // Where workers' output goes.
     private readonly logDir: string,
   ) {}
+
+  // What a worker would be started in, and with.
+  async check({ launcher, args }: CheckRequest): Promise<CheckResult> {
+    const directory = launcher["directory"] as string;
+    const isDirectory = await stat(directory).then(
+      (s) => s.isDirectory(),
+      () => false,
+    );
+    if (!isDirectory) {
+      return { ok: false, error: "launch_process_failed", detail: `There's no directory ${directory}` };
+    }
+    const runnable = await access(this.cliPath, fs.X_OK).then(
+      () => true,
+      () => false,
+    );
+    if (!runnable) {
+      return { ok: false, error: "launch_process_failed", detail: `The CLI ${this.cliPath} can't be run` };
+    }
+    return { ok: true, detail: `Runs ${this.cliPath} worker ${args.join(" ")} in ${directory}` };
+  }
 
   async launch({ worker, launcher, env, args, onExit }: LaunchRequest): Promise<LaunchResult> {
     const log = join(this.logDir, `${worker}.log`);
@@ -99,7 +136,7 @@ export class ProcessLauncher implements WorkerLauncher {
       rmSync(log, { force: true });
       return { ok: false, error: "launch_process_failed" };
     }
-    const child: Child = { process, status: null, stopRequested: false, killTimer: null, answered: false };
+    const child: Child = { process, log, status: null, stopRequested: false, killTimer: null, answered: false };
     this.children.set(pid, child);
     process.on("exit", (code, signal) => {
       child.status = code ?? 128 + (signal ? (constants.signals[signal] ?? 0) : 0);
@@ -127,24 +164,29 @@ export class ProcessLauncher implements WorkerLauncher {
           : `exit_code:${child.status}`;
     } else {
       // Launched before this process started, so how it exited isn't known,
-      // only whether it was asked to.
+      // only whether it was asked to: by this process, or by one before it.
       if (await this.isWorker(osPid, started)) {
-        this.adopted.set(osPid, started);
+        this.adopted.set(osPid, log);
         return { status: "running" };
       }
       this.adopted.delete(osPid);
-      error = this.signalled.delete(`${osPid}:${started}`) ? null : "process_lost";
+      const asked = this.signalled.delete(`${osPid}:${started}`);
+      error = asked || (log && existsSync(stoppedMarker(log))) ? null : "process_lost";
     }
     const logs = error && log ? await tail(log) : null;
-    if (log) rmSync(log, { force: true });
+    if (log) {
+      rmSync(log, { force: true });
+      rmSync(stoppedMarker(log), { force: true });
+    }
     return { status: "exited", error, logs };
   }
 
   async stop(data: LaunchData, _launcher?: Launcher): Promise<StopResult> {
-    const { osPid, started } = data as ProcessData;
+    const { osPid, started, log } = data as ProcessData;
     const child = this.children.get(osPid);
     if (child) {
       child.stopRequested = true;
+      markStopped(child.log);
       if (child.status === null && child.killTimer === null) {
         child.process.kill("SIGTERM");
         // One that ignores SIGTERM is killed, rather than left running with
@@ -157,6 +199,7 @@ export class ProcessLauncher implements WorkerLauncher {
     }
     if (await this.isWorker(osPid, started)) {
       this.signalled.add(`${osPid}:${started}`);
+      if (log) markStopped(log);
       try {
         process.kill(osPid, "SIGTERM");
       } catch {
@@ -173,13 +216,18 @@ export class ProcessLauncher implements WorkerLauncher {
     return alive(pid) && (await processStarted(pid)) === started;
   }
 
-  // Asks every worker this process is watching to leave. One adopted from
-  // before a restart was the worker as of its last poll, a few seconds ago.
+  // Asks every worker this process is watching to leave, marking each as
+  // asked, so that when this engine starts again they're found to have been
+  // stopped rather than lost. One adopted from before a restart was the
+  // worker as of its last poll, a few seconds ago.
   stopAll(): void {
     for (const child of this.children.values()) {
-      if (child.status === null) child.process.kill("SIGTERM");
+      if (child.status !== null) continue;
+      markStopped(child.log);
+      child.process.kill("SIGTERM");
     }
-    for (const pid of this.adopted.keys()) {
+    for (const [pid, log] of this.adopted) {
+      markStopped(log);
       try {
         process.kill(pid, "SIGTERM");
       } catch {

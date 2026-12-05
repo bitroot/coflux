@@ -622,4 +622,61 @@ export const migrations: readonly string[] = [
   CREATE INDEX inputs_unanswered ON inputs (workspace_id, created_at)
     WHERE response IS NULL;
   `,
+  `
+  -- What a worker's launcher last said it's waiting on (a pod that can't be
+  -- scheduled), from a poll. Written when it changes, and kept once the
+  -- worker's gone, for why one that never connected didn't.
+  ALTER TABLE workers ADD COLUMN detail TEXT;
+  `,
+  `
+  -- The worker a session was for, which is how an execution's pool is found
+  -- from the session it ran in, long after either is live.
+  CREATE INDEX workers_session ON workers (session_id);
+  `,
+  `
+  -- What sessions have said they can run, each list kept once. Every worker
+  -- started from the same code says the same, and a list can be thousands of
+  -- bytes where the rest of a session is a few hundred, which matters as
+  -- sessions are kept. A list is its targets' keys in order, as JSON, and is
+  -- found by that, which only happens when a session says what it can run.
+  -- One that hasn't yet has none.
+  CREATE TABLE target_sets (
+    id INTEGER PRIMARY KEY,
+    targets TEXT NOT NULL UNIQUE
+  ) STRICT;
+
+  INSERT INTO target_sets (targets)
+  SELECT DISTINCT targets FROM sessions WHERE targets IS NOT NULL;
+
+  ALTER TABLE sessions ADD COLUMN target_set_id INTEGER REFERENCES target_sets;
+  UPDATE sessions
+  SET target_set_id = (SELECT t.id FROM target_sets t WHERE t.targets = sessions.targets)
+  WHERE targets IS NOT NULL;
+  ALTER TABLE sessions DROP COLUMN targets;
+  `,
+  `
+  -- The version of its pool that a worker was launched from, in place of a
+  -- copy of the launcher that version has: a worker is polled and stopped
+  -- through its version's, whatever has become of the pool since, and a pool's
+  -- versions are kept. Null for one that isn't known to be from any. A worker
+  -- from before this was kept is from the version there was when it was made.
+  ALTER TABLE workers ADD COLUMN pool_version INTEGER;
+  UPDATE workers SET pool_version = (
+    SELECT MAX(v.version) FROM pool_versions v
+    WHERE v.workspace_id = workers.workspace_id AND v.name = workers.pool
+      AND v.definition IS NOT NULL AND v.created_at <= workers.created_at
+  );
+  ALTER TABLE workers DROP COLUMN launcher;
+  `,
+  `
+  -- A session that's over is kept, for what ran in it, but nothing can connect
+  -- to it again, so the hash of its secret goes as it ends. This is for those
+  -- that ended before it did.
+  UPDATE sessions SET secret_hash = '' WHERE expired_at IS NOT NULL AND secret_hash <> '';
+  `,
+  `
+  -- The version a pool was restored to, for a version that was made by going
+  -- back to an earlier one, so that its history says so.
+  ALTER TABLE pool_versions ADD COLUMN restored INTEGER;
+  `,
 ];

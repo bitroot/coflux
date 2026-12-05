@@ -4,7 +4,7 @@
 
 import type { Principal, StudioKeys } from "./auth.ts";
 import { Bundles } from "./cold.ts";
-import type { ConnId, Effect, Host } from "./host.ts";
+import type { CheckResult, ConnId, Effect, Host } from "./host.ts";
 import { withdraw } from "./limits.ts";
 import type { Producer, Subscription } from "./streams.ts";
 import type { Json, Topics } from "./topics.ts";
@@ -27,6 +27,14 @@ export interface EngineConfig {
   studioHost?: boolean;
   // The launcher types pools may be configured with.
   launcherTypes?: string[];
+  // Whether a pool may say where its launcher's API is (`endpoint`), in place
+  // of where it's known to be. It may unless this is false, which is for a
+  // host that anyone can make a pool on, and shouldn't be sent just anywhere.
+  launcherEndpoints?: boolean;
+  // Where the host issues tokens from, as an OpenID Connect issuer, if it
+  // does: the URL its discovery document is under. A pool can then have a role
+  // assumed with a token in place of credentials, by whoever trusts the issuer.
+  identityIssuer?: string;
   // What launched workers connect to, as `host[:port]`, unless their pool says.
   engineHost?: string;
   // The database size, in bytes, past which settled runs go to cold storage.
@@ -66,7 +74,8 @@ export interface Held {
   failed: Set<string>;
 }
 
-export type Tags = { [key: string]: string[] };
+// A tag's values, or `true` for any value (see tags.ts).
+export type Tags = { [key: string]: string[] | true };
 
 export const WORKSPACE_ACTIVE = 0;
 export const WORKSPACE_PAUSED = 1;
@@ -132,9 +141,14 @@ export interface Worker {
   // SQL. The session is null once it has expired.
   sessionId: number | null;
   state: WorkerState;
+  // Taken out of service for what its pool now is (replaced, restarted, or
+  // the pool removed), so that how it fares says nothing of the pool. SQL, as
+  // the reason for its latest state.
+  retired: boolean;
   // SQL. Null until the launch has landed.
   data: unknown;
-  // SQL: the pool's launcher config when it was launched.
+  // The pool's launcher config when it was launched, which is that of the
+  // version of the pool it was launched from (SQL).
   launcher: { [key: string]: Json } | null;
   expiresAt: number | null;
   // SQL: when it was asked to stop over its connection, and whether its
@@ -149,12 +163,19 @@ export interface Worker {
   pollingSince: number | null;
   pollFailures: number;
   firstPollFailureAt: number | null;
+  // SQL: what its launcher last said it's waiting on, from a poll.
+  detail: string | null;
+  // Why it's being given up on, when its session expired before it was ever
+  // ready, for a launcher that then reports it as having exited cleanly.
+  lostError: string | null;
 }
 
 // How a pool's launches have gone, as in `pools.launches`.
 export interface Launches {
   failures?: number;
   failedAt?: number;
+  // What the latest of those failures was.
+  error?: string;
   throttles?: number;
   holdUntil?: number;
   lifetimeMs?: number;
@@ -163,6 +184,8 @@ export interface Launches {
 export interface Pool {
   workspaceId: number;
   name: string;
+  // Which of its versions this is: the latest.
+  version: number;
   definition: { [key: string]: Json };
   disabled: boolean;
   launches: Launches;
@@ -170,6 +193,11 @@ export interface Pool {
   // that one that exits at once isn't replaced at once. Only in memory: after
   // losing it, the latest of its active workers stands in.
   launchedAt: number | null;
+  // The targets (by `targetKey`) that workers it launched came up without,
+  // though it hosts their modules: how many times running, and when the
+  // latest was, for holding off launching for them again. Only in memory:
+  // losing it costs a launch.
+  undeclared: Map<string, { count: number; at: number }>;
 }
 
 export interface Queued {
@@ -358,6 +386,9 @@ export class State {
   fleet = new Map<number, Worker>();
   workerIds = new Map<string, number>();
   nextLaunchAt: number | null = null;
+  // Pool checks the host has made, by key, until the request that asked for
+  // each has its result. Losing them only means checking again.
+  checks = new Map<string, { result: CheckResult; at: number }>();
 
   // Why the project is on hold, if it is. Not rebuilt: it's the host's to say.
   hold: Hold | null;
@@ -416,9 +447,19 @@ export class State {
     if (worker) this.touchWorkers(worker.workspaceId, worker.pool);
   }
 
+  // A pool's workers have changed. So may what's waiting for one have to wait
+  // on, which the queues say.
   touchWorkers(workspaceId: number, pool: string): void {
     const workspace = this.workspaces.get(workspaceId);
     if (workspace) this.topics.touch(`workspaces/${workspace.externalId}/pools/${pool}`);
+    this.topics.touchGroup(QUEUE_GROUP, "");
+  }
+
+  // The pool itself has: what it is, or how its launches are going.
+  touchPool(workspaceId: number, pool: string): void {
+    const workspace = this.workspaces.get(workspaceId);
+    if (workspace) this.topics.touch(`workspaces/${workspace.externalId}/pools`, pool);
+    this.touchWorkers(workspaceId, pool);
   }
 
   // Whether a workspace's work is being given out: not while it's paused, nor

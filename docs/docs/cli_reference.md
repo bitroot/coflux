@@ -28,6 +28,19 @@ coflux submit <module/target> [arguments...]
 
 Arguments are passed as JSON strings.
 
+It waits for the run: in a terminal showing its steps as they go, and otherwise printing the run's ID. The exit code says whether the run succeeded. With `-o json` it prints the run's, step's and execution's IDs, as with `--no-wait`, and once the run has one, its `result`, as `runs result -o json` gives it:
+
+```json
+{
+  "runId": "RRRC",
+  "stepId": "RRRC:1",
+  "executionId": "RRRC:1:1",
+  "result": { "type": "value", "value": { "type": "raw", "data": ["0@host", "1@host"], "references": [] } }
+}
+```
+
+The execution is the one the result came from, which is a later attempt if the step was retried. The whole run is `runs inspect -o json`.
+
 | Flag | Description |
 |------|-------------|
 | `--no-wait` | Submit and exit without waiting for completion |
@@ -43,6 +56,7 @@ Arguments are passed as JSON strings.
 coflux submit myapp/process '"arg1"' '42'
 coflux submit --no-wait myapp/long_job '"data"'
 coflux submit --requires gpu:A100 --memo myapp/train '"config"'
+coflux submit -o json myapp/process '"arg1"' | jq .result.value
 ```
 
 ## `coflux runs`
@@ -113,7 +127,7 @@ Start a worker. Modules can be given as arguments or as `worker.modules` in `cof
 | `--watch` | Watch for file changes and reload |
 | `--register` | Register modules with engine |
 | `--concurrency` | Max concurrent executions (default: CPU count + 4, max 32) |
-| `--provides` | Features worker provides (e.g., `gpu:A100`) |
+| `--provides` | Features worker provides (e.g., `gpu:A100`, or `gpu` for [any value](./pools.md#tags-with-any-value)) |
 | `--accepts` | Tags executions must have |
 | `--adapter` | Adapter command |
 | `--session` | Session ID (for pool-launched workers) |
@@ -148,7 +162,7 @@ Start a local engine. It's downloaded the first time, to match the CLI's version
 | `--no-auth` | | | Disable authentication |
 | `--super-token` | | | Super token |
 | `--super-token-hash` | | | Pre-hashed super token (SHA-256 hex) |
-| `--secret` | | | Engine secret for signing service tokens |
+| `--secret` | | | Engine secret, for signing tokens and encrypting secrets |
 | `--team` | | | Allowed team IDs for Studio auth |
 | `--launcher` | | | Allowed launcher types (`docker`, `process`, `kubernetes`, `ecs`, `lambda`) |
 
@@ -187,25 +201,34 @@ All manifest commands accept `--adapter` to specify the adapter command. `discov
 | Command | Description |
 |---------|-------------|
 | `pools list` | List pools |
-| `pools get <name>` | Get pool configuration |
-| `pools create <name>` | Create a pool |
-| `pools update <name>` | Update a pool |
+| `pools get <name>[@<version>]` | Get pool configuration, or the pool as it was at a version |
+| `pools create <name>` | Create a pool, of a type (`--type`) or from another pool, as it is or as it was at a version (`--from <name>[@<version>]`, with `--set` and `--unset` for what's different) |
+| `pools update <name>` | Update a pool (`--no-check`) |
 | `pools delete <name>` | Delete a pool |
 | `pools disable <name>` | Disable a pool (drain workers) |
-| `pools enable <name>` | Re-enable a pool |
-| `pools launches <pool> [worker-id]` | View launched workers (`--watch`) |
-| `pools export` | Export pool configs as TOML (`-o`, `--only`) |
-| `pools import [file]` | Import pool configs from TOML or stdin. Declarative: pools absent from the file are deleted. Flags: `--dry-run`, `--yes`, `--only` |
+| `pools enable <name>` | Re-enable a pool (`--no-check`) |
+| `pools restart <name>` | Replace a pool's workers: each is drained, and others launched as there's work |
+| `pools versions <name>` | List a pool's versions, newest first, with who made each and what it changed (`--limit`). `pools get <name>@<version>` shows the pool as it was at one |
+| `pools restore <name>@<version>` | Put a pool back to how it was at a version, as a new version, saved as any change is (`--no-check`). Makes a deleted pool again |
+| `pools check <name>` | Check that a pool can launch workers, without launching one. Exits with an error if a launch would fail. The same check is made when a pool is created, enabled, imported, or changed in what its workers are started with, and the save refused if it fails, unless given `--no-check` |
+| `pools workers <pool> [worker-id]` | View a pool's workers (`--watch`) |
+| `pools drain <pool> <worker-id>` | Drain a worker: no new work, and stopped once it's finished |
+| `pools undrain <pool> <worker-id>` | Put a drained worker back into service, if it hasn't been asked to stop, and wasn't drained for its pool being changed, restarted or deleted |
+| `pools export` | Export pool configs as TOML (`-o`, `--only`, where `<name>@<version>` is a pool as it was at a version) |
+| `pools import [file]` | Import pool configs from TOML or stdin. Declarative: pools absent from the file are deleted. Flags: `--dry-run`, `--yes`, `--only`, `--no-check` |
 
 ### Pool creation flags
 
 | Flag | Description |
 |------|-------------|
-| `--type` | Launcher type: `kubernetes`, `docker`, `process`, `ecs`, `lambda` (required) |
+| `--type` | Launcher type: `kubernetes`, `docker`, `process`, `ecs`, `lambda` (required, unless `--from` is given) |
+| `--from` | A pool to make it from, as `<name>` or `<name>@<version>`, in place of `--type` |
 | `--set` | Set a field (e.g., `--set image=myapp:latest`, `--set env.KEY=VALUE`) |
+| `--unset` | With `--from`, a field to leave unset |
 | `--modules`, `-m` | Modules to host, comma-separated; a name covers its submodules. Unset: all |
 | `--provides` | Features workers provide |
 | `--accepts` | Tags executions must have |
+| `--no-check` | Save it without asking its launcher whether it could launch |
 
 ### Pool update flags
 
@@ -216,6 +239,7 @@ All manifest commands accept `--adapter` to specify the adapter command. `discov
 | `--modules`, `-m` | Modules to host, comma-separated; a name covers its submodules. `--unset modules` for all |
 | `--provides` / `--no-provides` | Set or clear provides |
 | `--accepts` / `--no-accepts` | Set or clear accepts |
+| `--no-check` | Save it without asking its launcher whether it could launch |
 
 See [pools](./pools.md) for launcher-specific fields.
 
@@ -232,7 +256,7 @@ See [pools](./pools.md) for launcher-specific fields.
 | Command | Description |
 |---------|-------------|
 | `secrets set <name>` | Set a secret's value from stdin (`--workspaces`, `--from-env`, `--from-file`) |
-| `secrets list` | List secrets (names, scopes and versions) |
+| `secrets list` | List secrets (names, workspaces and versions) |
 | `secrets delete <name>` | Delete a secret (`--workspaces`) |
 
 ## `coflux inputs`
@@ -278,4 +302,4 @@ List active sessions (`--watch` to watch for changes).
 
 ## `coflux queue`
 
-Show the execution queue. The dependencies column lists what each queued or suspended execution is waiting on: other executions, inputs, or stream items. Use `--no-watch` for a snapshot, and `-o json` to dump the raw topic.
+Show the execution queue. The "Waiting on" column lists what each queued or suspended execution is waiting on: other executions, inputs, stream items, or a limit. One that's ready and hasn't been taken says why no worker has it: that one is starting, that the pool that would launch one is failing (with its latest error, and when it's next tried), disabled or at its worker limit, or that nothing hosts its module. In a terminal it's watched as it changes; otherwise (piped, or in a script) it's shown once. Use `--no-watch` for a snapshot in a terminal too, and `-o json` to dump the raw topic.

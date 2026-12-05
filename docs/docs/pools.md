@@ -17,7 +17,7 @@ coflux pools create mypool --type process \
 Each pool has a _launcher_ that determines how workers are started. The engine must be configured to allow the relevant launcher type (`COFLUX_LAUNCHER_TYPES`).
 
 :::note[Coflux Cloud]
-On Coflux Cloud, pools can use the Kubernetes, ECS and Lambda launchers (not Docker or process, which need a machine of the engine's own), and launched workers connect back to the project's own host unless `engineHost` says otherwise. The engine has no credentials of its own there, so an ECS or Lambda pool needs `credentialsSecret`, optionally with `roleArn` to assume a role with those credentials. A Kubernetes pool needs `apiServer`, and the API server needs a publicly trusted certificate: `caCert` and `insecure` aren't supported, and a launch with either fails as `launch_tls_unsupported`.
+On Coflux Cloud, pools can use the ECS and Lambda launchers, and launched workers connect back to the project's own host unless `engineHost` says otherwise. Docker and process pools need a machine of the engine's own, and a Kubernetes pool needs the cluster's API server to be open to the engine, and its certificate trusted by it, which Cloud can't be told to do for a cluster's own CA. Workers can still be run in a cluster, by starting them there (as a Deployment, say) rather than having a pool launch them. The engine has no AWS credentials of its own there, but each project is an OpenID Connect issuer, so an ECS or Lambda pool needs either a `roleArn` that [trusts the project](#assuming-a-role-with-the-engines-identity), or `credentialsSecrets` (optionally with a `roleArn` to assume with those credentials). A pool's `endpoint` can't be set there: its launcher's API is always called where AWS has it.
 :::
 
 #### Docker launcher
@@ -69,8 +69,13 @@ coflux pools create mypool --type kubernetes \
   --set image=myorg/myapp:latest \
   --set namespace=coflux-workers \
   --set engineHost=coflux-engine.coflux.svc:7777 \
+  --set engineSecure=false \
   --modules myapp.workflows
 ```
+
+Workers connect to `engineHost` over TLS unless it's `localhost`, so an
+engine reached as a plain service inside the cluster, as here, needs
+`engineSecure=false`.
 
 When the Coflux engine runs inside Kubernetes, it automatically uses in-cluster authentication. For an engine outside the cluster, provide the API server URL and name a [secret](#secrets) holding a bearer token:
 
@@ -99,12 +104,23 @@ coflux pools create mypool --type kubernetes \
 | `nodeSelector` | Node selection labels |
 | `tolerations` | Pod tolerations |
 | `hostAliases` | Host aliases for pods |
-| `resources` | CPU/memory/GPU requests and limits |
+| `resources` | What each worker's container is given: `cpu` and `memory` to request, a `gpu` count, and `limits` on `cpu` and `memory` (see below) |
 | `labels` | Custom pod labels |
 | `annotations` | Custom pod annotations |
 | `activeDeadlineSeconds` | Job timeout in seconds |
 | `volumes` | Kubernetes volume definitions |
 | `volumeMounts` | Volume mounts in container |
+
+`resources` has a shape of its own, rather than a container's `requests`
+and `limits`: `cpu` and `memory` are what's requested, `gpu` is a number
+of `nvidia.com/gpu` (requested, and limited to the same), and `limits`
+holds the limits on `cpu` and `memory`. Each is a Kubernetes quantity:
+
+```bash
+coflux pools update mypool \
+  --set resources.cpu=500m --set resources.memory=1Gi \
+  --set resources.limits.memory=2Gi
+```
 
 #### ECS launcher
 
@@ -136,14 +152,19 @@ Workers connect out to the engine, so a task needs a route to it and
 nothing needs to reach the task: a public IP (`assignPublicIp`) in a
 public subnet, or a NAT gateway from a private one.
 
-Credentials come from the [secret](#secrets) named by `credentialsSecret`,
-whose value is JSON in the shape the AWS CLI produces, so a profile's
-credentials can be stored directly:
+Credentials come from the [secrets](#secrets) named by `credentialsSecrets`:
+one for the access key ID, and one for the secret access key.
 
 ```bash
-aws configure export-credentials --profile sandbox |\n  coflux secrets set aws-sandbox --workspaces 'production/*'
-coflux pools update mypool --set credentialsSecret=aws-sandbox
+coflux secrets set aws-key-id --from-env AWS_ACCESS_KEY_ID --workspaces 'production/*'
+coflux secrets set aws-secret-key --from-env AWS_SECRET_ACCESS_KEY --workspaces 'production/*'
+coflux pools update mypool \
+  --set credentialsSecrets.accessKeyId=aws-key-id \
+  --set credentialsSecrets.secretAccessKey=aws-secret-key
 ```
+
+The key ID is a secret too, so that both parts can be replaced together
+when the key is (see [Changing several together](#changing-several-together)).
 
 Without one, credentials come from the engine's surroundings the way the
 AWS SDKs look: `AWS_ACCESS_KEY_ID` and friends in its environment, a web
@@ -171,6 +192,116 @@ it a failed worker carries the tail of its output, and without it the
 worker is still reported, with less to go on. Credentials that assume a role need `sts:AssumeRole` on
 it, and the role's trust policy has to allow them to.
 
+As a policy, for a cluster `workers` running a task definition `worker`
+whose roles are `worker-task` and `worker-execution`:
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Action": "ecs:RunTask",
+      "Resource": "arn:aws:ecs:eu-west-2:123456789012:task-definition/worker:*",
+      "Condition": {
+        "ArnEquals": {
+          "ecs:cluster": "arn:aws:ecs:eu-west-2:123456789012:cluster/workers"
+        }
+      }
+    },
+    {
+      "Effect": "Allow",
+      "Action": ["ecs:DescribeTasks", "ecs:StopTask"],
+      "Resource": "arn:aws:ecs:eu-west-2:123456789012:task/workers/*"
+    },
+    {
+      "Effect": "Allow",
+      "Action": "ecs:DescribeTaskDefinition",
+      "Resource": "*"
+    },
+    {
+      "Effect": "Allow",
+      "Action": "ecs:DescribeClusters",
+      "Resource": "arn:aws:ecs:eu-west-2:123456789012:cluster/workers"
+    },
+    {
+      "Effect": "Allow",
+      "Action": "iam:PassRole",
+      "Resource": [
+        "arn:aws:iam::123456789012:role/worker-task",
+        "arn:aws:iam::123456789012:role/worker-execution"
+      ],
+      "Condition": {
+        "StringEquals": { "iam:PassedToService": "ecs-tasks.amazonaws.com" }
+      }
+    },
+    {
+      "Effect": "Allow",
+      "Action": "logs:GetLogEvents",
+      "Resource": "arn:aws:logs:eu-west-2:123456789012:log-group:/ecs/worker:log-stream:*"
+    }
+  ]
+}
+```
+
+`ecs:DescribeTaskDefinition` can't be held to one task definition, so its
+resource is `*`. `ecs:DescribeClusters` is only used by a
+[check](#checking-a-pool), to say whether the cluster is there and active,
+and a check goes without it if it's refused.
+
+##### Assuming a role with the engine's identity
+
+Some engines have an identity of another kind: they sign tokens of their
+own, as an OpenID Connect issuer, which AWS exchanges for a role's
+credentials. Each project on Coflux Cloud is one, at its own host, and
+the pool dialog in Studio shows the details below for the project and
+pool, as does `coflux pools get` (the issuer, audience and subject, under
+"Identity"). A pool that names a `roleArn` and no `credentialsSecrets` then has
+its role assumed with a token, so there's no key to store or replace:
+
+```bash
+coflux pools update mypool \
+  --set roleArn=arn:aws:iam::123456789012:role/coflux-launcher
+```
+
+The role's account needs an
+[identity provider](https://docs.aws.amazon.com/IAM/latest/UserGuide/id_roles_providers_create_oidc.html)
+for the issuer, whose provider URL is the project's (`https://abc234.cflx.io`,
+say), and whose audience is `sts.amazonaws.com`. And the role's trust
+policy needs to allow the provider to assume it:
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Principal": {
+        "Federated": "arn:aws:iam::123456789012:oidc-provider/abc234.cflx.io"
+      },
+      "Action": "sts:AssumeRoleWithWebIdentity",
+      "Condition": {
+        "StringEquals": {
+          "abc234.cflx.io:aud": "sts.amazonaws.com",
+          "abc234.cflx.io:sub": "workspace:production:pool:mypool"
+        }
+      }
+    }
+  ]
+}
+```
+
+A token says which workspace and pool it's for, as its subject
+(`workspace:<workspace>:pool:<pool>`), so the condition on it is what
+keeps a role to the pools it's meant for: anyone who can configure a pool
+in the project can name the role. `StringLike` with a `*` admits several
+(`workspace:production/*:pool:*`). Each project is an issuer of its own,
+so no other project's tokens are accepted, whatever the condition.
+
+`roleExternalId` isn't used with a token, and a launch with both fails
+as `launch_assume_role_failed`: the subject does what an external ID is
+for.
+
 ECS doesn't expose container output through its API, so a worker's log
 tail is read from CloudWatch instead. That needs the task definition to
 use the `awslogs` driver with a stream prefix, and the identity calling
@@ -191,7 +322,7 @@ definition without a log configuration is worth giving one.
 | `securityGroups` | Security group IDs for the task |
 | `assignPublicIp` | Give the task a public IP |
 | `platformVersion` | Fargate platform version |
-| `credentialsSecret` | Name of the secret holding AWS credentials as JSON (`AccessKeyId`, `SecretAccessKey`, optional `SessionToken`) |
+| `credentialsSecrets` | Names of the secrets holding the access key ID (`accessKeyId`) and the secret access key (`secretAccessKey`) |
 | `roleArn` | IAM role to assume before calling ECS |
 | `roleExternalId` | External ID the role's trust policy expects, if any |
 | `endpoint` | ECS API endpoint override (e.g. a VPC endpoint) |
@@ -247,18 +378,38 @@ start and to do some work; a function with a shorter one isn't launched.
 Workers connect out to the engine, so the function needs a route to it: a
 function outside a VPC has one; one inside a VPC needs a NAT gateway.
 
-Credentials work as for ECS: `credentialsSecret`, or the engine's
-surroundings, then `roleArn` if set. The identity calling Lambda needs
+Credentials work as for ECS: `credentialsSecrets`, or the engine's
+surroundings, then `roleArn` if set, or a `roleArn` alone where the engine
+[has an identity](#assuming-a-role-with-the-engines-identity). The identity calling Lambda needs
 `lambda:InvokeFunction` and `lambda:GetFunctionConfiguration` on the
 function. A failed invocation carries the tail of the function's log,
 which Lambda returns with the response.
+
+As a policy, for a function `worker` (the second resource covers its
+versions and aliases, for a pool that sets `qualifier`):
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Action": ["lambda:InvokeFunction", "lambda:GetFunctionConfiguration"],
+      "Resource": [
+        "arn:aws:lambda:eu-west-2:123456789012:function:worker",
+        "arn:aws:lambda:eu-west-2:123456789012:function:worker:*"
+      ]
+    }
+  ]
+}
+```
 
 | Field | Description |
 |-------|-------------|
 | `function` | Function name or ARN |
 | `qualifier` | Version or alias to invoke (optional) |
 | `region` | AWS region |
-| `credentialsSecret` | Name of the secret holding AWS credentials as JSON (as for ECS) |
+| `credentialsSecrets` | Names of the secrets holding AWS credentials (as for ECS) |
 | `roleArn` | IAM role to assume before calling Lambda |
 | `roleExternalId` | External ID the role's trust policy expects, if any |
 | `endpoint` | Lambda API endpoint override (e.g. a VPC endpoint) |
@@ -270,7 +421,7 @@ These fields apply to all launcher types:
 | Field / Flag | Description |
 |--------------|-------------|
 | `--modules`, `-m` | Modules to host, comma-separated (see [Modules](#modules)). Leave unset to host everything |
-| `--provides` | Features that workers provide (e.g., `gpu:A100`) |
+| `--provides` | Features that workers provide (e.g., `gpu:A100`, or `gpu` for [any value](#tags-with-any-value)) |
 | `--accepts` | Tags that executions must have to be assigned to this pool |
 | `idleTimeout` | How long the pool keeps an idle worker before stopping it, as a duration (e.g. `30s`, `5m`; default: 5s). Worth raising for launchers with slow starts, such as ECS |
 | `launchPolicy` | `gradual` (default) or `demand` — see [Launch policies](#launch-policies) |
@@ -278,11 +429,20 @@ These fields apply to all launcher types:
 | `maxExecutions` | How many executions a worker takes before it's stopped; `1` makes workers single-use (default: unlimited) |
 | `maxDuration` | Executions whose timeout is longer than this aren't sent to the pool, as a duration (default: none) |
 | `engineHost` | Engine host override for launched workers (formerly `serverHost`, still accepted) |
-| `engineSecure` | Use TLS for engine connection (formerly `serverSecure`, still accepted) |
+| `engineSecure` | Use TLS for engine connection (default: yes, unless the host is `localhost`; formerly `serverSecure`, still accepted) |
 | `adapter` | Adapter command |
 | `concurrency` | Maximum concurrent executions per worker |
 | `env` | Environment variables (e.g., `--set env.KEY=VALUE`) |
 | `envSecrets` | Environment variables set from secrets (e.g., `--set envSecrets.API_KEY=api-key`) |
+
+A setting that's a map (`env`, `envSecrets`, `credentialsSecrets`, `labels`,
+`annotations`, `nodeSelector`, `resources`) is changed a key at a time, and the rest of it
+is left as it is:
+
+```bash
+coflux pools update mypool --set env.LOG_LEVEL=debug --unset env.OLD_FLAG
+coflux pools update mypool --unset env    # all of them
+```
 
 When a worker is to be stopped - it has sat idle for `idleTimeout`, or
 its pool has been disabled or deleted - the engine asks it to exit over
@@ -306,7 +466,11 @@ worker can take. How many it launches depends on its `launchPolicy`:
   what workers already starting will take. Suited to workers that start
   quickly, or to bursts of work.
 
-Either way, the pool never has more than `maxWorkers`.
+Either way, the pool never has more than `maxWorkers`. A worker that's
+[draining](#draining-workers) with work still to finish isn't counted: what
+it's running may be waiting on work that only another worker will take. So
+while a pool's workers are being replaced, it can have more than `maxWorkers`
+until the old ones are done.
 
 A worker that has taken `maxExecutions` executions takes no more, and is
 stopped once they finish. With `maxExecutions=1`, each worker runs one
@@ -382,6 +546,21 @@ which must be configured for secrets to be used.
 A pool that names a secret its workspace can't see is refused when it is
 created, updated, or imported.
 
+### Changing several together
+
+A launch reads the current value of each secret its pool names, so secrets
+that only work together, like a key's ID and its secret, should change
+together. Studio's _Set secrets_ dialog sets several at once (as does the API's
+`set_secrets`), and no launch sees some of them changed and not others.
+
+Often nothing needs to change at once. AWS allows two access keys per user,
+so a key can be replaced by creating the new one, setting both secrets, and
+then deactivating the old key, and a launch works at each step. Where a
+change can't overlap like that, such as secrets changing along with a
+pool's own settings, disable the pool first and enable it once everything
+has changed: nothing is launched while it's disabled (and its workers are
+drained).
+
 ### Who can read a secret
 
 Reading is bounded by the patterns, not by the access it took to set the
@@ -402,11 +581,18 @@ coflux pools get mypool
 # Update pool configuration
 coflux pools update mypool --set image=myorg/myapp:v2
 
-# View launched workers
-coflux pools launches mypool
+# Check that the pool can launch workers, without launching one
+coflux pools check mypool
 
-# Watch launches in real-time
-coflux pools launches mypool --watch
+# View a pool's workers
+coflux pools workers mypool
+
+# Watch them in real-time
+coflux pools workers mypool --watch
+
+# Drain one worker (no new work; stops once it's finished), and undo that
+coflux pools drain mypool <worker-id>
+coflux pools undrain mypool <worker-id>
 
 # Disable a pool (drains workers, stops new assignments)
 coflux pools disable mypool
@@ -414,9 +600,178 @@ coflux pools disable mypool
 # Re-enable a disabled pool
 coflux pools enable mypool
 
+# Replace a pool's workers with new ones
+coflux pools restart mypool
+
+# List a pool's versions, and put it back to how it was at one
+coflux pools versions mypool
+coflux pools restore mypool@7
+
 # Delete a pool
 coflux pools delete mypool
 ```
+
+### Rolling out a change
+
+A pool's workers are started with its launcher's settings, its modules, and
+what it provides and accepts. When any of those change, the workers it already
+has are out of date, so they're replaced: each is drained, taking no more work
+and stopping once it has finished what it's running, and new ones are launched
+as there's work for them. Moving a pool to a new image is one command:
+
+```bash
+coflux pools update mypool --set image=myorg/myapp:v2
+```
+
+A change to the rest of a pool (`maxWorkers`, `idleTimeout` and so on) applies
+to its workers as they are.
+
+The workers being replaced don't count towards how the pool is doing: one that
+fails as it goes (an image that couldn't be pulled, say, which the change put
+right) doesn't hold back launching the new ones.
+
+Some changes are made where the pool doesn't say: a new image pushed under the
+same tag, a new revision of an ECS task definition that the pool names by its
+family, or new code for a Lambda function. The engine can't see those, so say
+so with `coflux pools restart`, which replaces the pool's workers the same way.
+
+Either way, register the modules again if what they define has changed
+(`coflux manifests register`). `coflux pools workers` shows the version of
+the pool each worker was launched from, and `coflux pools get` the version the
+pool is at.
+
+### Versions
+
+Each time a pool is saved, enabled, disabled or deleted is a version of it,
+and all of them are kept, with who made each and what it changed:
+
+```
+$ coflux pools versions mypool
+Version  When                     By          Change
+6        2026-12-05 13:58:11 UTC  user joe    restored from 2: env.RELEASE: 3 → 2, maxWorkers set to 5
+5        2026-12-05 13:40:07 UTC  user joe    env.RELEASE: 2 → 3, maxWorkers unset (was 5)
+4        2026-12-04 18:12:30 UTC  token ci    enabled
+3        2026-12-04 18:10:02 UTC  token ci    disabled
+2        2026-12-04 09:31:45 UTC  token ci    env.LOG_LEVEL set to debug, env.RELEASE: 1 → 2, maxWorkers set to 5
+1        2026-11-20 16:05:19 UTC  user joe    created
+```
+
+A pool named with a version, as `mypool@2`, is the pool as it was then:
+`coflux pools get mypool@2` shows it, and `coflux pools export --only
+mypool@2` exports it. That's also what a worker's version in `coflux pools
+workers` refers to.
+
+`coflux pools restore mypool@2` puts the pool back to how it was at a version.
+It's saved as a new version, so nothing of its history is lost, and going back
+on it is another restore. It's a save like any other: the pool has to be valid
+as things now stand (the secrets it names still there), its launcher is
+[asked first](#when-a-pool-is-saved) whether it could launch it, and its
+workers are replaced if what they're started with is different. Whether the
+pool is enabled is left as it is.
+
+A deleted pool's versions are kept too, so restoring one makes it again:
+
+```bash
+coflux pools delete mypool
+coflux pools restore mypool@6
+```
+
+A pool that's managed with `coflux pools import` is put back to what its file
+says the next time that's applied, so a restore there is for now, and the file
+is what to change for good.
+
+A new pool can be made from another, as that one is or as it was at a version,
+with whatever's to be different about it:
+
+```bash
+coflux pools create staging --from mypool --set image=myorg/myapp:staging --unset maxWorkers
+coflux pools create mypool-old --from mypool@2
+```
+
+### Draining workers
+
+A worker that's draining is given no more work, and once it has finished what
+it's running, it's asked to stop. The engine drains workers itself when they've
+been idle for the pool's `idleTimeout`, have run their `maxExecutions`, or are
+about to be ended by their launcher (a Lambda invocation's timeout). Disabling
+or deleting a pool drains all of its workers, and stops those that haven't
+connected straight away.
+
+`coflux pools drain` drains a single worker, to retire one without affecting
+the rest of the pool; the pool launches another if there's work waiting.
+`coflux pools undrain` puts it back into service, which is only possible until
+it has been asked to stop. A worker in a disabled pool can't be undrained: the
+pool drains it again. Nor can one that was drained because its pool was changed,
+restarted or deleted, as it was launched from the pool as it no longer is.
+
+### When work isn't being taken
+
+`coflux queue` says what each execution that's ready to run is waiting on.
+Where that's a worker, it says why none has taken it, as does the run that
+`coflux submit` and `coflux runs inspect` show, beside the step:
+
+| Waiting on | Meaning |
+|---|---|
+| a worker starting | A pool has launched a worker for it, or is about to |
+| pool failing | Every pool that would take it is failing to launch workers. The latest error is shown, and when it's next tried: failures back off, from 5 seconds |
+| workers of the pool don't run it | The pool hosts its module, but its workers come up without the target: their code is older than what's registered, or the module isn't in their image. The pool tries again at growing intervals, from 5 seconds, and at once if it's changed or restarted. The rest of its work is unaffected |
+| pool at its worker limit | The pool has its `maxWorkers`, and none has room |
+| pool disabled | The only pools that would take it are disabled |
+| timeout longer than the pool takes | Its timeout is past the pool's `maxDuration` |
+| no pool provides what it requires | Pools host its module, but none meets its `requires` |
+| no pool or worker hosts it | No pool covers its module, and no worker hosting it is connected |
+| a worker with room | Workers started by hand host it, and all are busy |
+
+A pool that's failing says so in `coflux pools list` and `coflux pools get`,
+and `coflux pools workers mypool <worker-id>` shows what a failed worker
+printed. Changing or enabling a pool tries it again at once, rather than
+leaving it to wait out its backoff.
+
+### Checking a pool
+
+`coflux pools check` asks the engine to find out whether a pool could launch a
+worker, without launching one. The engine resolves the pool's secrets, and asks
+its launcher what it can without starting anything:
+
+| Launcher | Checks |
+|----------|--------|
+| `process` | The directory exists, and the engine's CLI can be run |
+| `docker` | The Docker host is reachable, has the image (a launch doesn't pull it), and the image has an entrypoint |
+| `kubernetes` | The job is created as a dry run, which the cluster checks as it would a real one, permissions and admission included |
+| `ecs` | The credentials work, the task definition and its container exist, the cluster is active, and the pool has subnets if the task definition uses `awsvpc` networking. A pool that names its container needn't be allowed to describe the task definition (a launch doesn't), and nor need any pool to describe the cluster |
+| `lambda` | The credentials work, the function exists and hasn't failed, and its timeout is long enough for a worker. One that's inactive from not having been invoked for a while is fine: an invocation wakes it |
+
+A check that fails says why with the error a launch would have failed with,
+and the command exits with an error. It also warns of a pool that's disabled,
+and of one whose workers run elsewhere (ECS, Lambda, Kubernetes) but would
+connect to the engine at `localhost`.
+
+#### When a pool is saved
+
+The engine makes the same check itself before a save that would have a pool
+launch something else: a new pool, one that's enabled, or a change to what its
+workers are started with (see [Rolling out a change](#rolling-out-a-change)).
+If the launcher says the pool wouldn't launch, the save is refused and nothing
+is changed, so a pool's working workers aren't taken out of service for ones
+that can't be launched:
+
+```
+$ coflux pools update mypool --set image=myorg/myapp:v3
+pool 'mypool' wouldn't launch: launch_image_not_found
+  No such image: myorg/myapp:v3
+Nothing was changed. Use --no-check to save it anyway.
+```
+
+`--no-check` (on `pools create`, `update`, `enable`, `restore` and `import`) saves it
+without asking, for a pool that's set up before what it launches is there. A
+disabled pool isn't checked until it's enabled, and an import is refused as a
+whole if any of its pools wouldn't launch.
+
+A launcher that can't be asked (it can't be reached, or is throttling) doesn't
+hold a save up: the pool is saved, with a warning that it wasn't checked. Nor
+does a check see everything a launch can fail at: an image a cluster can't
+pull, or a worker that starts and then can't connect, is only found by
+launching.
 
 ### Exporting and importing
 
@@ -459,7 +814,19 @@ def train_model(data): ...
 
 The `requires` parameter accepts a dictionary where keys are feature names and values can be a specific value (`"A100"`), a list of acceptable values (`["A100", "H100"]`), or `True` to require the feature with any value.
 
-Setting `requires` on a `@workflow` applies to the entire run — child tasks are automatically routed to matching workers unless explicitly overridden per-task.
+Setting `requires` on a `@workflow` applies to the entire run — child tasks are automatically routed to matching workers unless explicitly overridden per-task. A task can drop a requirement it would inherit by setting it to `False` (e.g., `requires={"gpu": False}`).
+
+### Tags with any value
+
+A feature can be given without a value — a bare `gpu` on the command line, or `gpu = true` in a pools file. What that means depends on where it's given:
+
+| Given in | Meaning |
+|---|---|
+| `requires` (`True`) | Needs the feature, with any value: met by a pool providing `gpu:A100`, `gpu:H100` or a bare `gpu`. |
+| `provides` | Has the feature, without saying which: meets only a requirement for any value, not `gpu:A100`. |
+| `accepts` | Takes any work that requires the feature, whatever value it asks for. |
+
+A task that requires any value of a feature is also taken by a pool that accepts particular values of it — a task that needs some GPU can run on a pool that accepts `gpu:A100`.
 
 ### Accepts tags
 

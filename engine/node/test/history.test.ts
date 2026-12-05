@@ -82,8 +82,8 @@ test("configuration changes are appended, and leave what was there as it was", (
   step("create_pool", { workspaceId: a, poolName: "p", pool });
 
   // A secret's earlier values are the exception: they're cleared.
-  step("set_secret", { name: "k", workspaces: ["a"], value: "one" });
-  step("set_secret", { name: "k", workspaces: ["a"], value: "two" });
+  step("set_secrets", { workspaces: ["a"], values: { "k": "one" } });
+  step("set_secrets", { workspaces: ["a"], values: { "k": "two" } });
   const values = () =>
     harness.sql
       .all<{ version: number; ciphertext: Uint8Array | null }>(
@@ -101,7 +101,7 @@ test("configuration changes are appended, and leave what was there as it was", (
     [3, false],
   ]);
   assert.deepEqual(get("secrets"), {});
-  step("set_secret", { name: "k", workspaces: ["a"], value: "three" });
+  step("set_secrets", { workspaces: ["a"], values: { "k": "three" } });
   assert.equal(get("secrets")["k@a"].version, 4);
 
   // Archiving keeps the name, and frees it for another.
@@ -195,6 +195,7 @@ test("a database from before configuration was kept as history is brought over",
       disabled: 1,
       created_at: 50,
       created_by: '{"type":"token","externalId":"T1"}',
+      restored: null,
     },
   ]);
   assert.deepEqual(rows(sql, "SELECT * FROM worker_states"), [
@@ -207,6 +208,69 @@ test("a database from before configuration was kept as history is brought over",
     [{ name: "k", scope: "*", version: 3, nonce: "00", c: "01", created_at: 90 }],
   );
   assert.deepEqual(sql.all("PRAGMA foreign_key_check"), []);
+});
+
+test("a worker from before it kept its pool's version is from the version there was when it was launched", () => {
+  const sql = new NodeSql(":memory:");
+  // As it was while each worker had a copy of its pool's launcher.
+  const at = migrations.findIndex((migration) => migration.includes("ADD COLUMN pool_version"));
+  migrate(sql, migrations.slice(0, at));
+  sql.run(
+    "INSERT INTO workspaces (id, external_id, name, base_id, created_at) VALUES (1, 'W1', '#W1', NULL, 10)",
+  );
+  sql.run("INSERT INTO pools (workspace_id, name, created_at) VALUES (1, 'p', 100)");
+  const launcher = (directory: string) => ({ type: "process", directory });
+  const version = (number: number, directory: string | null, createdAt: number) =>
+    sql.run(
+      `INSERT INTO pool_versions (workspace_id, name, version, definition, disabled, created_at)
+       VALUES (1, 'p', ?, ?, 0, ?)`,
+      number,
+      directory && JSON.stringify({ modules: ["test"], launcher: launcher(directory) }),
+      createdAt,
+    );
+  version(1, "/a", 100);
+  version(2, "/b", 200);
+  // Deleted, and then made again.
+  version(3, null, 300);
+  version(4, "/c", 400);
+  const worker = (id: number, pool: string, directory: string, createdAt: number, live = false) =>
+    sql.run(
+      `INSERT INTO workers (id, external_id, workspace_id, pool, launcher, data, deactivated_at, created_at)
+       VALUES (?, ?, 1, ?, ?, '{"pid":1}', ?, ?)`,
+      id,
+      `w${id}`,
+      pool,
+      JSON.stringify(launcher(directory)),
+      live ? null : createdAt + 1,
+      createdAt,
+    );
+  worker(1, "p", "/a", 150);
+  // Launched as the pool was changed, and still going.
+  worker(2, "p", "/b", 200, true);
+  worker(3, "p", "/b", 299);
+  worker(4, "p", "/c", 450);
+  // Before any version there is, and of a pool there's nothing of.
+  worker(5, "p", "/a", 50);
+  worker(6, "gone", "/a", 150);
+  migrate(sql, migrations);
+
+  assert.deepEqual(rows(sql, "SELECT id, pool_version FROM workers ORDER BY id"), [
+    { id: 1, pool_version: 1 },
+    { id: 2, pool_version: 2 },
+    { id: 3, pool_version: 2 },
+    { id: 4, pool_version: 4 },
+    { id: 5, pool_version: null },
+    { id: 6, pool_version: null },
+  ]);
+  assert.ok(!sql.all("PRAGMA table_info(workers)").some((c: any) => c.name === "launcher"));
+
+  // The one still going is stopped through its version's launcher, the pool
+  // having moved on.
+  const harness = new Harness(false, { launcherTypes: ["process"] }, sql);
+  harness.advance(0);
+  const asked = harness.launcherCalls.filter((call: any) => call.worker === "w2") as any[];
+  assert.ok(asked.length > 0);
+  assert.ok(asked.every((call) => call.launcher.directory === "/b"));
 });
 
 // Sealed as the engine seals one, for a database it didn't write.
@@ -240,7 +304,7 @@ test("a secret set before migration 16 still decrypts, and setting it again clea
       });
   assert.deepEqual(open(), [[3, "before"]]);
 
-  harness.post("set_secret", { name: "k", workspaces: ["*"], value: "after" });
+  harness.post("set_secrets", { workspaces: ["*"], values: { "k": "after" } });
   assert.deepEqual(open(), [[4, "after"]]);
   assert.equal(count(sql, "secret_versions"), 2);
   assert.equal(harness.get("secrets")["k@*"].version, 4);

@@ -5,6 +5,7 @@
 // epoch, with its time and who made it (every pool change, in `main`), so the
 // history is read from all of them, each change once.
 
+import { storedDefinition } from "@coflux/core";
 import type { NodeSql } from "../sql.ts";
 import type { Epoch, Json, Obj, Principal } from "./epoch.ts";
 import { OldDb } from "./old.ts";
@@ -436,7 +437,7 @@ export function migratePools(sql: NodeSql, epochs: Epoch[], workspaces: Workspac
     JSON.stringify([epoch.workspace(row[workspaceColumn] as number), row[nameColumn]]);
   const definitionsIn = (from: Epoch[]) =>
     changes(from, "pools", "pool_definition_id", byPool("workspace_id", "name"), (epoch, row) =>
-      row["value"] === null ? null : JSON.stringify(poolDefinition(epoch, row["value"] as number)),
+      row["value"] === null ? null : storedDefinition(poolDefinition(epoch, row["value"] as number)),
     );
   const statesIn = (from: Epoch[]) =>
     changes(from, "pool_states", "state", byPool("workspace_id", "pool_name"), (_, row) =>
@@ -628,14 +629,23 @@ function insertWorker(
         session.created_at,
       )!.id;
   }
+  // From the version of its pool there was when it was launched, as the
+  // versions kept aren't one for each of the pool's rows there (see
+  // `migratePools`).
   const { id } = sql.get<{ id: number }>(
-    `INSERT INTO workers (external_id, workspace_id, pool, session_id, started_at,
+    `INSERT INTO workers (external_id, workspace_id, pool, session_id, pool_version, started_at,
        start_error, stopping_at, stop_error, deactivated_at, error, logs, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
+     VALUES (?, ?, ?, ?,
+       (SELECT MAX(version) FROM pool_versions WHERE workspace_id = ? AND name = ?
+          AND definition IS NOT NULL AND created_at <= ?),
+       ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
     w.external_id,
     workspaceId,
     w.pool,
     sessionId,
+    workspaceId,
+    w.pool,
+    w.created_at,
     w.started_at,
     errorText(w.start_error),
     w.stopping_at,

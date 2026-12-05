@@ -149,15 +149,43 @@ func TestSubmitWaitsForTheResult(t *testing.T) {
 	if got := mustRunCLI(t, engine, "submit", "test/main", "1"); got != "R45Q\n" {
 		t.Errorf("output = %q, want the run's id", got)
 	}
+}
 
-	engine = submitEngine(t)
-	engine.Topic("workspaces/"+capturedWorkspace+"/runs/R45Q", runTopic(nil), done)
-	var got any
+// As JSON, what it prints without waiting, and the result, as `runs result -o
+// json` gives it, from the execution it gives: here a retry.
+func TestSubmitAsJSONIsTheIDsAndTheResult(t *testing.T) {
+	result := map[string]any{"type": "value", "value": map[string]any{"type": "raw", "data": "x"}}
+	retried := map[string]any{"steps": map[string]any{
+		"R45Q:1": map[string]any{
+			"module": "test", "target": "main", "parentId": nil, "stepNumber": float64(1),
+			"attempts": map[string]any{
+				"1": map[string]any{"executionId": "R45Q:1:1"},
+				"2": map[string]any{"executionId": "R45Q:1:2"},
+			},
+			"executions": map[string]any{
+				"2": map[string]any{"executionId": "R45Q:1:2", "assignedAt": float64(2), "result": result},
+			},
+		},
+	}}
+	engine := submitEngine(t)
+	engine.Topic("workspaces/"+capturedWorkspace+"/runs/R45Q", retried)
+	var got map[string]any
 	if err := json.Unmarshal([]byte(mustRunCLI(t, engine, "submit", "test/main", "1", "-o", "json")), &got); err != nil {
 		t.Fatal(err)
 	}
-	if !reflect.DeepEqual(got, any(done)) {
-		t.Errorf("output = %v, want the finished run", got)
+	want := map[string]any{"runId": "R45Q", "stepId": "R45Q:1", "executionId": "R45Q:1:2", "result": result}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("output = %v, want %v", got, want)
+	}
+
+	engine = capturedEngine(t)
+	engine.Topic("workspaces/"+capturedWorkspace+"/runs/R45Q", retried)
+	var fetched any
+	if err := json.Unmarshal([]byte(mustRunCLI(t, engine, "runs", "result", "R45Q", "-o", "json")), &fetched); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(fetched, got["result"]) {
+		t.Errorf("runs result gives %v, submit %v", fetched, got["result"])
 	}
 }
 

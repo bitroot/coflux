@@ -3,6 +3,8 @@
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { migrate, migrations } from "@coflux/core";
+import { NodeSql } from "../src/sql.ts";
 import { setup } from "./harness.ts";
 import { commands, sentTo } from "./scenarios.ts";
 
@@ -265,4 +267,128 @@ test("a draining worker is given nothing more, after losing memory or reconnecti
   harness.reconnect("b", workspace, sessionId);
   harness.submit(workspace);
   assert.deepEqual(harness.executes("b"), []);
+});
+
+const targetSets = (sql: NodeSql) =>
+  sql.get<{ count: number }>("SELECT count(*) AS count FROM target_sets")!.count;
+
+test("sessions that can run the same things share the one list of them, however each said it", () => {
+  const { harness, workspace } = setup();
+  harness.worker("a", workspace, ["main", "child"]);
+  assert.equal(targetSets(harness.sql), 1);
+  harness.worker("b", workspace, ["child", "main"]);
+  harness.worker("c", workspace, { test: { workflow: ["main"], task: ["child"] } });
+  assert.equal(targetSets(harness.sql), 1);
+  // Not one that can run something else, or the same in another workspace.
+  harness.worker("d", workspace, ["main"]);
+  assert.equal(targetSets(harness.sql), 2);
+  const other = harness.post("create_workspace", { name: "other" }).id as string;
+  harness.worker("e", other, ["main", "child"]);
+  assert.equal(targetSets(harness.sql), 3);
+
+  // Each still has what it said, after losing memory.
+  const sessions = () =>
+    Object.values(harness.get(`workspaces/${workspace}/sessions`)).map((s: any) => s.targets);
+  const before = sessions();
+  assert.deepEqual(before, [
+    { test: ["child", "main"] },
+    { test: ["child", "main"] },
+    { test: ["child", "main"] },
+    { test: ["main"] },
+  ]);
+  harness.restart();
+  assert.deepEqual(sessions(), before);
+  const { executionId } = harness.submit(workspace, "child");
+  assert.deepEqual(harness.executes("a"), [executionId]);
+});
+
+test("a session that's over is kept without the hash of its secret, however it ended", () => {
+  const { harness, workspace } = setup();
+  const hashes = () =>
+    harness.sql
+      .all<{ secret_hash: string; over: number }>(
+        "SELECT secret_hash, expired_at IS NOT NULL AS over FROM sessions ORDER BY id",
+      )
+      .map((row) => [row.secret_hash.length, row.over]);
+  // One whose worker went away, and one whose workspace did.
+  harness.worker("a", workspace);
+  const other = harness.post("create_workspace", { name: "other" }).id as string;
+  harness.worker("b", other);
+  assert.deepEqual(hashes(), [[64, 0], [64, 0]]);
+
+  harness.disconnect("a");
+  harness.now += 30_000;
+  harness.engine.wake();
+  assert.deepEqual(hashes(), [[0, 1], [64, 0]]);
+  harness.post("archive_workspace", { workspaceId: other });
+  assert.deepEqual(hashes(), [[0, 1], [0, 1]]);
+
+  // And those that were over before this was so.
+  const sql = new NodeSql(":memory:");
+  const clearing = migrations.findIndex((migration) => migration.includes("SET secret_hash = ''"));
+  migrate(sql, migrations.slice(0, clearing));
+  sql.run("INSERT INTO workspaces (id, external_id, name, base_id, created_at) VALUES (1, 'W1', '#W1', NULL, 10)");
+  const insert = (id: number, expiredAt: number | null) =>
+    sql.run(
+      `INSERT INTO sessions (id, external_id, secret_hash, workspace_id, provides, accepts,
+         activation_timeout_ms, reconnection_timeout_ms, expired_at, created_at)
+       VALUES (?, ?, 'abc', 1, '{}', '{}', 0, 0, ?, 10)`,
+      id,
+      `s${id}`,
+      expiredAt,
+    );
+  insert(1, 20);
+  insert(2, null);
+  migrate(sql, migrations);
+  assert.deepEqual(
+    sql.all<{ secret_hash: string }>("SELECT secret_hash FROM sessions ORDER BY id").map((row) => row.secret_hash),
+    ["", "abc"],
+  );
+});
+
+test("the lists that sessions already had are each kept once, and a session that had none still has none", () => {
+  const sql = new NodeSql(":memory:");
+  // As it was before lists were kept apart from sessions.
+  const at = migrations.findIndex((migration) => migration.includes("CREATE TABLE target_sets"));
+  migrate(sql, migrations.slice(0, at));
+  sql.run(
+    "INSERT INTO workspaces (id, external_id, name, base_id, created_at) VALUES (1, 'W1', '#W1', NULL, 10)",
+  );
+  const insert = (id: number, targets: string | null) =>
+    sql.run(
+      `INSERT INTO sessions (id, external_id, secret_hash, workspace_id, provides, accepts, targets,
+         activation_timeout_ms, reconnection_timeout_ms, created_at)
+       VALUES (?, ?, '', 1, '{}', '{}', ?, 0, 0, 10)`,
+      id,
+      `s${id}`,
+      targets,
+    );
+  const both = JSON.stringify(["1\0m\0a", "1\0m\0b"]);
+  const one = JSON.stringify(["1\0m\0a"]);
+  insert(1, both);
+  insert(2, one);
+  insert(3, both);
+  // One that hadn't said, and one that said it could run nothing.
+  insert(4, null);
+  insert(5, "[]");
+  migrate(sql, migrations);
+
+  assert.deepEqual(
+    sql
+      .all<{ id: number; targets: string | null }>(
+        `SELECT s.id, t.targets FROM sessions s LEFT JOIN target_sets t ON t.id = s.target_set_id
+         ORDER BY s.id`,
+      )
+      .map((row) => ({ ...row })),
+    [
+      { id: 1, targets: both },
+      { id: 2, targets: one },
+      { id: 3, targets: both },
+      { id: 4, targets: null },
+      { id: 5, targets: "[]" },
+    ],
+  );
+  assert.equal(targetSets(sql), 3);
+  const columns = sql.all<{ name: string }>("PRAGMA table_info(sessions)").map((c) => c.name);
+  assert.ok(!columns.includes("targets"));
 });

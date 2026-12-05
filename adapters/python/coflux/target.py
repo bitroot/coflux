@@ -19,7 +19,7 @@ T = t.TypeVar("T")
 
 # Type definitions
 TargetType = t.Literal["workflow", "task"]
-Requires = dict[str, list[str]]
+Requires = dict[str, list[str] | bool]
 
 
 @dataclasses.dataclass(frozen=True)
@@ -278,8 +278,9 @@ def _parse_concurrency_params(
 
 
 def _parse_require(value: str | bool | list[str]):
+    # `True` is any value; `False` is none, dropping one that's inherited
     if isinstance(value, bool):
-        return ["true"] if value else ["false"]
+        return True if value else []
     elif isinstance(value, str):
         return [value]
     else:
