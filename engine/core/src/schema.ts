@@ -679,4 +679,114 @@ export const migrations: readonly string[] = [
   -- back to an earlier one, so that its history says so.
   ALTER TABLE pool_versions ADD COLUMN restored INTEGER;
   `,
+  `
+  -- Whether a pool is disabled isn't part of its definition, so being enabled
+  -- or disabled isn't a version of it. Each time it was is here, with the
+  -- version it was at, and the latest since it was last deleted says whether
+  -- it is: one that's made again, created or restored, starts enabled.
+  CREATE TABLE pool_states (
+    id INTEGER PRIMARY KEY,
+    workspace_id INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    pool_version INTEGER NOT NULL,
+    state INTEGER NOT NULL, -- 0: active, 1: disabled
+    created_at INTEGER NOT NULL,
+    created_by TEXT,
+    FOREIGN KEY (workspace_id, name) REFERENCES pools
+  ) STRICT;
+
+  -- (By version, and then id, which is the order they were in.)
+  CREATE INDEX pool_states_version ON pool_states (workspace_id, name, pool_version);
+
+  -- The versions that were only being enabled or disabled: the pool as the
+  -- one before had it.
+  CREATE TEMP TABLE switches AS
+  SELECT v.workspace_id, v.name, v.version, v.disabled, v.created_at, v.created_by
+  FROM pool_versions v
+  WHERE v.definition IS NOT NULL AND v.restored IS NULL
+    AND v.definition = (
+      SELECT p.definition FROM pool_versions p
+      WHERE p.workspace_id = v.workspace_id AND p.name = v.name AND p.version < v.version
+      ORDER BY p.version DESC LIMIT 1
+    );
+
+  -- What's left of each, by the version that it's now part of: the latest
+  -- before it that's staying.
+  CREATE TEMP TABLE switched AS
+  SELECT s.workspace_id, s.name, s.version, (
+    SELECT MAX(p.version) FROM pool_versions p
+    WHERE p.workspace_id = s.workspace_id AND p.name = s.name AND p.version < s.version
+      AND NOT EXISTS (
+        SELECT 1 FROM switches o
+        WHERE o.workspace_id = p.workspace_id AND o.name = p.name AND o.version = p.version
+      )
+  ) AS base
+  FROM switches s;
+
+  -- Those, and any other version that left the pool other than as it would
+  -- now be left: as the one before had it, or enabled where it's the first,
+  -- or follows a deletion. (One from before configuration was kept as history
+  -- can be disabled from the first.)
+  INSERT INTO pool_states (workspace_id, name, pool_version, state, created_at, created_by)
+  SELECT workspace_id, name, pool_version, disabled, created_at, created_by FROM (
+    SELECT s.workspace_id, s.name, t.base AS pool_version, s.disabled, s.created_at,
+      s.created_by, s.version AS position
+    FROM switches s
+    JOIN switched t ON t.workspace_id = s.workspace_id AND t.name = s.name AND t.version = s.version
+    UNION ALL
+    SELECT v.workspace_id, v.name, v.version, v.disabled, v.created_at, v.created_by, v.version
+    FROM pool_versions v
+    WHERE v.definition IS NOT NULL
+      AND NOT EXISTS (
+        SELECT 1 FROM switches s
+        WHERE s.workspace_id = v.workspace_id AND s.name = v.name AND s.version = v.version
+      )
+      AND v.disabled != COALESCE((
+        SELECT CASE WHEN p.definition IS NULL THEN 0 ELSE p.disabled END FROM pool_versions p
+        WHERE p.workspace_id = v.workspace_id AND p.name = v.name AND p.version < v.version
+        ORDER BY p.version DESC LIMIT 1
+      ), 0)
+  )
+  ORDER BY workspace_id, name, position;
+
+  -- (Versions keep their numbers, which workers and restores refer to.)
+  UPDATE workers SET pool_version = (
+    SELECT t.base FROM switched t
+    WHERE t.workspace_id = workers.workspace_id AND t.name = workers.pool
+      AND t.version = workers.pool_version
+  )
+  WHERE EXISTS (
+    SELECT 1 FROM switched t
+    WHERE t.workspace_id = workers.workspace_id AND t.name = workers.pool
+      AND t.version = workers.pool_version
+  );
+
+  UPDATE pool_versions SET restored = (
+    SELECT t.base FROM switched t
+    WHERE t.workspace_id = pool_versions.workspace_id AND t.name = pool_versions.name
+      AND t.version = pool_versions.restored
+  )
+  WHERE EXISTS (
+    SELECT 1 FROM switched t
+    WHERE t.workspace_id = pool_versions.workspace_id AND t.name = pool_versions.name
+      AND t.version = pool_versions.restored
+  );
+
+  DELETE FROM pool_versions
+  WHERE EXISTS (
+    SELECT 1 FROM switches s
+    WHERE s.workspace_id = pool_versions.workspace_id AND s.name = pool_versions.name
+      AND s.version = pool_versions.version
+  );
+
+  ALTER TABLE pool_versions DROP COLUMN disabled;
+  DROP TABLE switches;
+  DROP TABLE switched;
+
+  -- A pool's latest deletion, without going through the rest of its versions.
+  -- (With the definition, which is always null here, so that it's all that's
+  -- read: without it, the versions themselves seem as good.)
+  CREATE INDEX pool_versions_deleted ON pool_versions (workspace_id, name, version, definition)
+    WHERE definition IS NULL;
+  `,
 ];

@@ -642,16 +642,17 @@ pool is at.
 
 ### Versions
 
-Each time a pool is saved, enabled, disabled or deleted is a version of it,
-and all of them are kept, with who made each and what it changed:
+Each time a pool is saved or deleted is a version of it, and all of them are
+kept, with who made each and what it changed. Enabling or disabling a pool
+changes none of its settings, so isn't a version, but it's listed too:
 
 ```
 $ coflux pools versions mypool
 Version  When                     By          Change
-6        2026-12-05 13:58:11 UTC  user joe    restored from 2: env.RELEASE: 3 → 2, maxWorkers set to 5
-5        2026-12-05 13:40:07 UTC  user joe    env.RELEASE: 2 → 3, maxWorkers unset (was 5)
-4        2026-12-04 18:12:30 UTC  token ci    enabled
-3        2026-12-04 18:10:02 UTC  token ci    disabled
+4        2026-12-05 13:58:11 UTC  user joe    restored from 2: env.RELEASE: 3 → 2, maxWorkers set to 5
+3        2026-12-05 13:40:07 UTC  user joe    env.RELEASE: 2 → 3, maxWorkers unset (was 5)
+         2026-12-04 18:12:30 UTC  token ci    enabled
+         2026-12-04 18:10:02 UTC  token ci    disabled
 2        2026-12-04 09:31:45 UTC  token ci    env.LOG_LEVEL set to debug, env.RELEASE: 1 → 2, maxWorkers set to 5
 1        2026-11-20 16:05:19 UTC  user joe    created
 ```
@@ -669,11 +670,12 @@ as things now stand (the secrets it names still there), its launcher is
 workers are replaced if what they're started with is different. Whether the
 pool is enabled is left as it is.
 
-A deleted pool's versions are kept too, so restoring one makes it again:
+A deleted pool's versions are kept too, so restoring one makes it again
+(enabled, as a new pool would be):
 
 ```bash
 coflux pools delete mypool
-coflux pools restore mypool@6
+coflux pools restore mypool@4
 ```
 
 A pool that's managed with `coflux pools import` is put back to what its file

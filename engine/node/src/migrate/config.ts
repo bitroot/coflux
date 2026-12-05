@@ -475,19 +475,40 @@ export function migratePools(sql: NodeSql, epochs: Epoch[], workspaces: Workspac
       name,
       kept[0]!.at,
     );
+    // Only a change to the definition is a version. Being enabled or disabled
+    // is told of with the version the pool was at, which a change to both at
+    // once is the new one. One that's defined after not being starts enabled,
+    // unless it's said to be disabled with it (as a state outlasted a
+    // deletion).
+    let version = 0;
     kept.forEach(({ at, by, value }, i) => {
-      sql.run(
-        `INSERT INTO pool_versions (workspace_id, name, version, definition, disabled, created_at,
-           created_by)
-         VALUES (?, ?, ?, ?, ?, ?, ?)`,
-        workspaceId,
-        name,
-        i + 1,
-        value.definition,
-        value.disabled,
-        at,
-        by,
-      );
+      const previous = kept[i - 1]?.value;
+      if (!previous || previous.definition !== value.definition) {
+        version++;
+        sql.run(
+          `INSERT INTO pool_versions (workspace_id, name, version, definition, created_at, created_by)
+           VALUES (?, ?, ?, ?, ?, ?)`,
+          workspaceId,
+          name,
+          version,
+          value.definition,
+          at,
+          by,
+        );
+      }
+      const was = previous?.definition ? previous.disabled : 0;
+      if (value.definition !== null && was !== value.disabled) {
+        sql.run(
+          `INSERT INTO pool_states (workspace_id, name, pool_version, state, created_at, created_by)
+           VALUES (?, ?, ?, ?, ?, ?)`,
+          workspaceId,
+          name,
+          version,
+          value.disabled,
+          at,
+          by,
+        );
+      }
     });
     if (kept.at(-1)!.value.definition !== null) migrated.push(`${workspace}/${name}`);
   }

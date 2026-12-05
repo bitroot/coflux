@@ -3,7 +3,8 @@
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { storedDefinition } from "@coflux/core";
+import { migrate, migrations, storedDefinition } from "@coflux/core";
+import { NodeSql } from "../src/sql.ts";
 import { Harness, setup } from "./harness.ts";
 import { calls, connectLaunched, fleet, poolWorkers, sentTo } from "./scenarios.ts";
 
@@ -843,8 +844,8 @@ test("a pool that wasn't saved (a migrated one) is stored as saving it would sto
     workspace,
   );
   harness.sql.run(
-    `INSERT INTO pool_versions (workspace_id, name, version, definition, disabled, created_at)
-     SELECT id, 'p', 1, ?, 0, 0 FROM workspaces WHERE external_id = ?`,
+    `INSERT INTO pool_versions (workspace_id, name, version, definition, created_at)
+     SELECT id, 'p', 1, ?, 0 FROM workspaces WHERE external_id = ?`,
     storedDefinition(migrated),
     workspace,
   );
@@ -935,8 +936,8 @@ test("the pools topic shows each pool with its state and settings, and follows t
   request("disable_pool", { poolName: "a" });
   update("b", { launcher: { concurrency: 4 } });
   const expected = {
-    // (Each is at its second version: one disabled, the other changed.)
-    a: { modules: ["a"], provides: {}, accepts: {}, launcher: PROCESS, state: "disabled", version: 2, maxWorkers: 2 },
+    // (One is disabled, which isn't a version of it, and the other changed.)
+    a: { modules: ["a"], provides: {}, accepts: {}, launcher: PROCESS, state: "disabled", version: 1, maxWorkers: 2 },
     b: {
       modules: [],
       provides: {},
@@ -1688,8 +1689,10 @@ test("a pool's versions say how each came about and what it changed, a page at a
   create("p", { modules: ["test"], launcher: { type: "process", directory: "/one", env: { A: "1" } }, maxWorkers: 2 });
   harness.advance(1_000);
   update("p", { launcher: { directory: "/two", env: { B: "2" } }, maxWorkers: null });
+  harness.advance(1_000);
   request("disable_pool", { poolName: "p" });
   request("enable_pool", { poolName: "p" });
+  update("p", { maxWorkers: 3 });
   const versions = (o: Record<string, unknown> = {}) =>
     request("get_pool_versions", { poolName: "p", ...o }).body.versions as any[];
 
@@ -1698,42 +1701,134 @@ test("a pool's versions say how each came about and what it changed, a page at a
     { path: "launcher.env.B", before: null, after: "2" },
     { path: "maxWorkers", before: 2, after: null },
   ];
+  // Being enabled or disabled isn't a version: it's told of with the version
+  // the pool was at, newest first.
   assert.deepEqual(
-    versions().map((v) => [v.version, v.change, v.changes]),
+    versions().map((v) => [v.version, v.change, v.changes, v.states.map((s: any) => s.state)]),
     [
-      [4, "enabled", []],
-      [3, "disabled", []],
-      [2, "updated", changed],
-      [1, "created", []],
+      [3, "updated", [{ path: "maxWorkers", before: null, after: 3 }], []],
+      [2, "updated", changed, ["active", "disabled"]],
+      [1, "created", [], []],
     ],
   );
   // Each with the pool as it then was, and when it was made (and by whom,
-  // which is nobody in particular with authentication off).
-  const [, disabled, second, first] = versions();
+  // which is nobody in particular with authentication off), but not whether
+  // it was disabled.
+  const [, second, first] = versions();
   assert.deepEqual(first.pool, {
     modules: ["test"],
     provides: {},
     accepts: {},
     launcher: { type: "process", directory: "/one", env: { A: "1" } },
-    state: "active",
     version: 1,
     maxWorkers: 2,
   });
   assert.deepEqual(second.pool.launcher, { type: "process", directory: "/two", env: { A: "1", B: "2" } });
-  assert.equal(disabled.pool.state, "disabled");
   assert.equal(second.createdAt - first.createdAt, 1_000);
+  assert.deepEqual(second.states[1], { state: "disabled", createdAt: second.createdAt + 1_000, createdBy: null });
   assert.equal(first.createdBy, null);
   assert.equal(first.restoredFrom, null);
 
   // Newest first, below a version if one's given, and compared with the one
   // before whether or not that's on the page.
-  assert.deepEqual(versions({ limit: 2 }).map((v) => v.version), [4, 3]);
-  assert.deepEqual(versions({ limit: 1, before: 3 }).map((v) => [v.version, v.changes]), [[2, changed]]);
+  assert.deepEqual(versions({ limit: 2 }).map((v) => v.version), [3, 2]);
+  assert.deepEqual(
+    versions({ limit: 1, before: 3 }).map((v) => [v.version, v.changes, v.states.length]),
+    [[2, changed, 2]],
+  );
   assert.deepEqual(versions({ before: 1 }), []);
   assert.deepEqual(request("get_pool_versions", { poolName: "nope" }), {
     status: 404,
     body: { error: "not_found" },
   });
+});
+
+test("the versions that only enabled or disabled a pool become the times it was, with what referred to them moved to the version before", () => {
+  const sql = new NodeSql(":memory:");
+  // As it was when being enabled or disabled was a version.
+  const at = migrations.findIndex((migration) => migration.includes("CREATE TABLE pool_states"));
+  migrate(sql, migrations.slice(0, at));
+  sql.run("INSERT INTO workspaces (id, external_id, name, base_id, created_at) VALUES (1, 'W1', '#W1', NULL, 0)");
+  const version = (
+    name: string,
+    version: number,
+    definition: string | null,
+    disabled: number,
+    restored: number | null = null,
+  ) => {
+    sql.run("INSERT INTO pools (workspace_id, name, created_at) VALUES (1, ?, 0) ON CONFLICT DO NOTHING", name);
+    sql.run(
+      `INSERT INTO pool_versions (workspace_id, name, version, definition, disabled, created_at, created_by, restored)
+       VALUES (1, ?, ?, ?, ?, ?, ?, ?)`,
+      name,
+      version,
+      definition,
+      disabled,
+      version * 10,
+      `by${version}`,
+      restored,
+    );
+  };
+  version("p", 1, "A", 0);
+  version("p", 2, "A", 1);
+  version("p", 3, "B", 1);
+  version("p", 4, "B", 0);
+  version("p", 5, "B", 1);
+  version("p", 6, "A", 1, 2);
+  version("p", 7, null, 0);
+  version("q", 1, "A", 0);
+  version("q", 2, "A", 1);
+  // Restored once deleted, as enabled, where it had been disabled.
+  version("r", 1, "A", 0);
+  version("r", 2, "A", 1);
+  version("r", 3, null, 0);
+  version("r", 4, "A", 0, 1);
+  // Made again once deleted, and disabled when it first was (as from before
+  // configuration was kept as history).
+  version("s", 1, "A", 1);
+  version("s", 2, null, 0);
+  version("s", 3, "B", 0);
+  const worker = (id: number, poolVersion: number) =>
+    sql.run(
+      `INSERT INTO workers (id, external_id, workspace_id, pool, pool_version, created_at)
+       VALUES (?, ?, 1, 'p', ?, 0)`,
+      id,
+      `w${id}`,
+      poolVersion,
+    );
+  worker(1, 4);
+  worker(2, 6);
+  migrate(sql, migrations);
+
+  const rows = <T>(query: string) => sql.all<T>(query).map((row) => ({ ...row }));
+  assert.deepEqual(rows("SELECT name, version, definition, restored FROM pool_versions ORDER BY name, version"), [
+    { name: "p", version: 1, definition: "A", restored: null },
+    { name: "p", version: 3, definition: "B", restored: null },
+    { name: "p", version: 6, definition: "A", restored: 1 },
+    { name: "p", version: 7, definition: null, restored: null },
+    { name: "q", version: 1, definition: "A", restored: null },
+    { name: "r", version: 1, definition: "A", restored: null },
+    { name: "r", version: 3, definition: null, restored: null },
+    { name: "r", version: 4, definition: "A", restored: 1 },
+    { name: "s", version: 1, definition: "A", restored: null },
+    { name: "s", version: 2, definition: null, restored: null },
+    { name: "s", version: 3, definition: "B", restored: null },
+  ]);
+  // What was only being enabled or disabled, and a first version that was
+  // disabled, so that the latest since each was last deleted is still how it
+  // was: p and q disabled, r and s enabled, as each is made again.
+  assert.deepEqual(rows("SELECT name, pool_version, state, created_at, created_by FROM pool_states ORDER BY id"), [
+    { name: "p", pool_version: 1, state: 1, created_at: 20, created_by: "by2" },
+    { name: "p", pool_version: 3, state: 0, created_at: 40, created_by: "by4" },
+    { name: "p", pool_version: 3, state: 1, created_at: 50, created_by: "by5" },
+    { name: "q", pool_version: 1, state: 1, created_at: 20, created_by: "by2" },
+    { name: "r", pool_version: 1, state: 1, created_at: 20, created_by: "by2" },
+    { name: "s", pool_version: 1, state: 1, created_at: 10, created_by: "by1" },
+  ]);
+  assert.deepEqual(rows("SELECT id, pool_version FROM workers ORDER BY id"), [
+    { id: 1, pool_version: 3 },
+    { id: 2, pool_version: 6 },
+  ]);
 });
 
 test("a pool is put back to how it was at a version, as a new version, saved as any other is", () => {
@@ -1778,20 +1873,28 @@ test("a pool is put back to how it was at a version, as a new version, saved as 
   // Disabled, it stays so, and isn't asked about.
   request("disable_pool", { poolName: "p" });
   const asked = harness.checks.length;
-  assert.deepEqual(restore(1).body, { version: 6, changed: true });
+  assert.deepEqual(restore(1).body, { version: 5, changed: true });
   assert.equal(pool().state, "disabled");
   assert.equal(harness.checks.length, asked);
 
   // Deleted, its versions are still there, and it's made again from one of
-  // them, though not from the one that deleted it.
+  // them, though not from the one that deleted it. It's made again enabled,
+  // whatever it was, so it's asked about.
   update("p", null);
   assert.equal(pool(), undefined);
-  assert.deepEqual([latest().version, latest().change, latest().pool], [7, "deleted", null]);
-  assert.deepEqual(restore(7), { status: 409, body: { error: "version_deleted" } });
-  assert.deepEqual(restore(2).body, { version: 8, changed: true });
+  assert.deepEqual([latest().version, latest().change, latest().pool], [6, "deleted", null]);
+  assert.deepEqual(restore(6), { status: 409, body: { error: "version_deleted" } });
+  assert.deepEqual(restore(2).body, { version: 7, changed: true });
   assert.equal(pool().launcher.directory, "/two");
   assert.equal(pool().state, "active");
+  assert.equal(harness.checks.length, asked + 1);
   assert.equal(latest().change, "restored");
+
+  // As is one created with its name.
+  request("disable_pool", { poolName: "p" });
+  update("p", null);
+  create("p", { modules: ["test"], launcher: { type: "process", directory: "/one" } });
+  assert.equal(pool().state, "active");
 });
 
 test("a pool isn't put back to a version that names a secret that's gone", () => {
@@ -1964,8 +2067,11 @@ test("finding what a save needs checked makes none of it", () => {
   const at = (directory: string) => ({ modules: ["test"], launcher: { type: "process", directory } });
   create("p", at("/p"));
   create("bare", { modules: ["test"] });
+  // (Versions, and the times a pool's been enabled or disabled.)
   const versions = () =>
-    harness.sql.get<{ n: number }>("SELECT COUNT(*) AS n FROM pool_versions")!.n;
+    harness.sql.get<{ n: number }>(
+      "SELECT (SELECT COUNT(*) FROM pool_versions) + (SELECT COUNT(*) FROM pool_states) AS n",
+    )!.n;
   const before = versions();
   const saves: [string, Record<string, unknown>][] = [
     ["create_pool", { poolName: "new", pool: at("/new") }],

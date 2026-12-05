@@ -442,7 +442,7 @@ func poolVersion(number int, change string, more map[string]any) map[string]any 
 		"pool": map[string]any{
 			"modules": []any{"test"}, "provides": map[string]any{}, "accepts": map[string]any{},
 			"launcher": map[string]any{"type": "docker", "image": fmt.Sprintf("app:%d", number)},
-			"state":    "active", "version": number,
+			"version":  number,
 		},
 	}
 	for key, value := range more {
@@ -457,7 +457,14 @@ func TestPoolsVersionsListsEachWithWhatItChanged(t *testing.T) {
 		return map[string]any{"path": path, "before": before, "after": after}
 	}
 	engine.Reply("POST", "/api/get_pool_versions", poolVersions(
-		poolVersion(10, "restored", map[string]any{"restoredFrom": 7, "changes": []any{change("launcher.image", "app:9", "app:7")}}),
+		poolVersion(10, "restored", map[string]any{
+			"restoredFrom": 7,
+			"changes":      []any{change("launcher.image", "app:9", "app:7")},
+			"states": []any{
+				map[string]any{"state": "active", "createdAt": 1796471000000 + int64(12)*60000, "createdBy": nil},
+				map[string]any{"state": "disabled", "createdAt": 1796471000000 + int64(11)*60000, "createdBy": map[string]any{"type": "token", "externalId": "deploy"}},
+			},
+		}),
 		poolVersion(9, "updated", map[string]any{
 			"createdBy": map[string]any{"type": "user", "externalId": "joe"},
 			"changes": []any{
@@ -468,16 +475,20 @@ func TestPoolsVersionsListsEachWithWhatItChanged(t *testing.T) {
 				change("provides", map[string]any{}, map[string]any{"gpu": true}),
 			},
 		}),
-		poolVersion(8, "disabled", map[string]any{"createdBy": map[string]any{"type": "token", "externalId": "deploy"}}),
+		poolVersion(8, "created", map[string]any{"createdBy": map[string]any{"type": "token", "externalId": "deploy"}}),
 		poolVersion(7, "deleted", map[string]any{"pool": nil}),
 	))
 
+	// Each time it was enabled or disabled is listed after the version it was
+	// at, without a number of its own.
 	got := lines(plainText(mustRunCLI(t, engine, "pools", "versions", "gpu")))
 	want := []string{
 		"Version  When                     By            Change",
+		"         2026-12-05 11:55:20 UTC  -             enabled",
+		"         2026-12-05 11:54:20 UTC  token deploy  disabled",
 		"10       2026-12-05 11:53:20 UTC  -             restored from 7: image: app:9 → app:7",
 		"9        2026-12-05 11:52:20 UTC  user joe      idleTimeout: 5s → 5m, env.A set to 1, maxWorkers unset (was 5), and 2 more",
-		"8        2026-12-05 11:51:20 UTC  token deploy  disabled",
+		"8        2026-12-05 11:51:20 UTC  token deploy  created",
 		"7        2026-12-05 11:50:20 UTC  -             deleted",
 		"(6 earlier; --limit for more)",
 	}
@@ -509,7 +520,8 @@ func TestPoolsGetAndExportAtAVersion(t *testing.T) {
 	engine := importEngine(t)
 	engine.Reply("POST", "/api/get_pool_versions", poolVersions(poolVersion(7, "updated", nil)))
 	got := mustRunCLI(t, engine, "pools", "get", "gpu@7")
-	want := "State: active\nVersion: 7\nModules: test\nLauncher: docker\nImage: app:7\n"
+	// (Without a state, which a version doesn't have.)
+	want := "Version: 7\nModules: test\nLauncher: docker\nImage: app:7\n"
 	if got != want {
 		t.Errorf("output:\n%s\nwant:\n%s", got, want)
 	}

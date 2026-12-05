@@ -417,9 +417,10 @@ var poolsVersionsLimit int
 var poolsVersionsCmd = &cobra.Command{
 	Use:   "versions <name>",
 	Short: "List a pool's versions",
-	Long: `List a pool's versions, newest first. Each time a pool is saved, enabled,
-disabled or deleted is a version of it, with who made it and what it changed.
-A deleted pool's versions are kept.
+	Long: `List a pool's versions, newest first. Each time a pool is saved or deleted
+is a version of it, with who made it and what it changed. A deleted pool's
+versions are kept. Each time it was enabled or disabled is listed too, but
+isn't a version, as it changes none of the pool's settings.
 
 'pools get <name>@<version>' shows the pool as it was at one, and
 'pools restore <name>@<version>' puts it back to that.`,
@@ -462,16 +463,26 @@ func runPoolsVersions(cmd *cobra.Command, args []string) error {
 		return outputJSON(versions)
 	}
 
+	principal := func(createdBy map[string]any) string {
+		if createdBy == nil {
+			return "-"
+		}
+		return fmt.Sprintf("%s %s", getString(createdBy, "type"), getString(createdBy, "externalId"))
+	}
 	var rows [][]string
 	for _, version := range versions {
-		by := "-"
-		if version.CreatedBy != nil {
-			by = fmt.Sprintf("%s %s", getString(version.CreatedBy, "type"), getString(version.CreatedBy, "externalId"))
+		// What was enabled or disabled at a version came after it.
+		for _, switched := range version.States {
+			change := "enabled"
+			if switched.State == "disabled" {
+				change = "disabled"
+			}
+			rows = append(rows, []string{"", formatTimestamp(switched.CreatedAt / 1000), principal(switched.CreatedBy), change})
 		}
 		rows = append(rows, []string{
 			strconv.Itoa(version.Version),
 			formatTimestamp(version.CreatedAt / 1000),
-			by,
+			principal(version.CreatedBy),
 			describePoolVersion(version),
 		})
 	}
@@ -551,7 +562,7 @@ asked first whether it could launch it (unless --no-check), and its workers
 are replaced if what they're started with is different. Whether the pool is
 enabled is left as it is.
 
-A pool that's been deleted is made again:
+A pool that's been deleted is made again (enabled, as a new pool would be):
 
   coflux pools restore mypool@7`,
 	Args: cobra.ExactArgs(1),

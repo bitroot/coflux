@@ -850,7 +850,8 @@ test("the pools topics show each pool's configuration and state, and a pool's wo
       accepts: {},
       launcher: { directory: "/tmp", type: "process" },
       state: "disabled",
-      version: 2,
+      // (Being disabled isn't a version.)
+      version: 1,
     },
   });
   assert.deepEqual(read("pool"), {

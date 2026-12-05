@@ -111,7 +111,9 @@ test("configuration changes are appended, and leave what was there as it was", (
 
   assert.equal(count(harness.sql, "workspace_versions"), 7);
   assert.equal(count(harness.sql, "manifest_versions"), 3);
-  assert.equal(count(harness.sql, "pool_versions"), 5);
+  // (Disabling it isn't a version, and disabling it again changes nothing.)
+  assert.equal(count(harness.sql, "pool_versions"), 4);
+  assert.equal(count(harness.sql, "pool_states"), 1);
   assert.deepEqual(
     rows(harness.sql, "SELECT version, name, state FROM workspace_versions WHERE workspace_id = 2"),
     [
@@ -192,10 +194,21 @@ test("a database from before configuration was kept as history is brought over",
       name: "p",
       version: 1,
       definition: '{"modules":[]}',
-      disabled: 1,
       created_at: 50,
       created_by: '{"type":"token","externalId":"T1"}',
       restored: null,
+    },
+  ]);
+  // It was disabled, which is now a time it was, at the version it came over as.
+  assert.deepEqual(rows(sql, "SELECT * FROM pool_states"), [
+    {
+      id: 1,
+      workspace_id: 1,
+      name: "p",
+      pool_version: 1,
+      state: 1,
+      created_at: 50,
+      created_by: '{"type":"token","externalId":"T1"}',
     },
   ]);
   assert.deepEqual(rows(sql, "SELECT * FROM worker_states"), [

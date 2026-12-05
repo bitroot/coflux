@@ -470,16 +470,25 @@ func (c *Client) DisablePool(ctx context.Context, workspaceID, poolName string) 
 
 // PoolVersion is one of a pool's versions: the pool as it then was (nil where
 // that's deleted), who made it and when, how it came about (created, updated,
-// enabled, disabled, deleted, or restored, from RestoredFrom), and what it
-// changed from the version before.
+// deleted, or restored, from RestoredFrom), what it changed from the version
+// before, and each time the pool was enabled or disabled while at it, newest
+// first.
 type PoolVersion struct {
-	Version      int            `json:"version"`
-	CreatedAt    int64          `json:"createdAt"`
-	CreatedBy    map[string]any `json:"createdBy"`
-	Change       string         `json:"change"`
-	RestoredFrom *int           `json:"restoredFrom"`
-	Changes      []PoolChange   `json:"changes"`
-	Pool         map[string]any `json:"pool"`
+	Version      int             `json:"version"`
+	CreatedAt    int64           `json:"createdAt"`
+	CreatedBy    map[string]any  `json:"createdBy"`
+	Change       string          `json:"change"`
+	RestoredFrom *int            `json:"restoredFrom"`
+	Changes      []PoolChange    `json:"changes"`
+	Pool         map[string]any  `json:"pool"`
+	States       []PoolStateTime `json:"states"`
+}
+
+// PoolStateTime is a time a pool was enabled ("active") or disabled.
+type PoolStateTime struct {
+	State     string         `json:"state"`
+	CreatedAt int64          `json:"createdAt"`
+	CreatedBy map[string]any `json:"createdBy"`
 }
 
 // PoolChange is a setting that a version changed, by its path, with what it
