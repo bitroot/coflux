@@ -208,11 +208,13 @@ All manifest commands accept `--adapter` to specify the adapter command. `discov
 | `pools disable <name>` | Disable a pool (drain workers) |
 | `pools enable <name>` | Re-enable a pool |
 | `pools restart <name>` | Replace a pool's workers: each is drained, and others launched as there's work |
+| `pools versions <name>` | List a pool's versions, newest first, with who made each and what it changed (`--limit`). `pools get <name>@<version>` shows the pool as it was at one |
+| `pools restore <name>@<version>` | Put a pool back to how it was at a version, as a new version, saved as any change is (`--no-check`). Makes a deleted pool again |
 | `pools check <name>` | Check that a pool can launch workers, without launching one. Exits with an error if a launch would fail. The same check is made when a pool is created, enabled, imported, or changed in what its workers are started with, and the save refused if it fails, unless given `--no-check` |
 | `pools workers <pool> [worker-id]` | View a pool's workers (`--watch`) |
 | `pools drain <pool> <worker-id>` | Drain a worker: no new work, and stopped once it's finished |
 | `pools undrain <pool> <worker-id>` | Put a drained worker back into service, if it hasn't been asked to stop |
-| `pools export` | Export pool configs as TOML (`-o`, `--only`) |
+| `pools export` | Export pool configs as TOML (`-o`, `--only`, where `<name>@<version>` is a pool as it was at a version) |
 | `pools import [file]` | Import pool configs from TOML or stdin. Declarative: pools absent from the file are deleted. Flags: `--dry-run`, `--yes`, `--only` |
 
 ### Pool creation flags

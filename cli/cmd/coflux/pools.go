@@ -13,6 +13,7 @@ import (
 	"reflect"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -39,6 +40,8 @@ func init() {
 	poolsCmd.AddCommand(poolsDisableCmd)
 	poolsCmd.AddCommand(poolsEnableCmd)
 	poolsCmd.AddCommand(poolsRestartCmd)
+	poolsCmd.AddCommand(poolsVersionsCmd)
+	poolsCmd.AddCommand(poolsRestoreCmd)
 	poolsCmd.AddCommand(poolsCheckCmd)
 	poolsCmd.AddCommand(poolsDrainCmd)
 	poolsCmd.AddCommand(poolsUndrainCmd)
@@ -118,14 +121,51 @@ func runPoolsList(cmd *cobra.Command, args []string) error {
 
 // pools get
 var poolsGetCmd = &cobra.Command{
-	Use:   "get <name>",
+	Use:   "get <name>[@<version>]",
 	Short: "Get pool configuration",
-	Args:  cobra.ExactArgs(1),
-	RunE:  runPoolsGet,
+	Long: `Show a pool's configuration, as it is, or as it was at one of its versions
+(see 'pools versions'):
+
+  coflux pools get mypool
+  coflux pools get mypool@7`,
+	Args: cobra.ExactArgs(1),
+	RunE: runPoolsGet,
+}
+
+// splitPoolVersion reads a pool named with one of its versions, as
+// "<name>@<version>": the name, and the version, or zero if none's given.
+func splitPoolVersion(arg string) (string, int, error) {
+	name, version, found := strings.Cut(arg, "@")
+	if !found {
+		return arg, 0, nil
+	}
+	number, err := strconv.Atoi(version)
+	if err != nil || number < 1 || name == "" {
+		return "", 0, fmt.Errorf("invalid pool version '%s' (expected <name>@<version>, such as mypool@7)", arg)
+	}
+	return name, number, nil
+}
+
+// poolAtVersion gets a pool as it was at one of its versions.
+func poolAtVersion(ctx context.Context, client *api.Client, workspaceID, name string, version int) (map[string]any, error) {
+	versions, err := client.GetPoolVersions(ctx, workspaceID, name, 1, version+1)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get pool '%s': %w", name, err)
+	}
+	if len(versions) == 0 || versions[0].Version != version {
+		return nil, fmt.Errorf("pool '%s' has no version %d", name, version)
+	}
+	if versions[0].Pool == nil {
+		return nil, fmt.Errorf("pool '%s' was deleted at version %d", name, version)
+	}
+	return versions[0].Pool, nil
 }
 
 func runPoolsGet(cmd *cobra.Command, args []string) error {
-	name := args[0]
+	name, version, err := splitPoolVersion(args[0])
+	if err != nil {
+		return err
+	}
 
 	workspace, err := requireWorkspace()
 	if err != nil {
@@ -142,9 +182,17 @@ func runPoolsGet(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
-	pool, err := client.GetPool(cmd.Context(), workspaceID, name)
-	if err != nil {
-		return fmt.Errorf("failed to get pool '%s': %w", name, err)
+	var pool map[string]any
+	if version > 0 {
+		pool, err = poolAtVersion(cmd.Context(), client, workspaceID, name, version)
+		if err != nil {
+			return err
+		}
+	} else {
+		pool, err = client.GetPool(cmd.Context(), workspaceID, name)
+		if err != nil {
+			return fmt.Errorf("failed to get pool '%s': %w", name, err)
+		}
 	}
 
 	if isOutput("json") {
@@ -361,6 +409,200 @@ func printIdentity(ctx context.Context, client *api.Client, launcher map[string]
 	fmt.Printf("  Issuer: %s\n", issuer)
 	fmt.Printf("  Audience: %s\n", awsAudience)
 	fmt.Printf("  Subject: workspace:%s:pool:%s\n", workspace, pool)
+}
+
+// pools versions
+var poolsVersionsLimit int
+
+var poolsVersionsCmd = &cobra.Command{
+	Use:   "versions <name>",
+	Short: "List a pool's versions",
+	Long: `List a pool's versions, newest first. Each time a pool is saved, enabled,
+disabled or deleted is a version of it, with who made it and what it changed.
+A deleted pool's versions are kept.
+
+'pools get <name>@<version>' shows the pool as it was at one, and
+'pools restore <name>@<version>' puts it back to that.`,
+	Args: cobra.ExactArgs(1),
+	RunE: runPoolsVersions,
+}
+
+func init() {
+	poolsVersionsCmd.Flags().IntVar(&poolsVersionsLimit, "limit", 50, "How many versions to list")
+	poolsRestoreCmd.Flags().Bool("no-check", false, "Save it without asking its launcher whether it could launch")
+}
+
+func runPoolsVersions(cmd *cobra.Command, args []string) error {
+	name := args[0]
+
+	workspace, err := requireWorkspace()
+	if err != nil {
+		return err
+	}
+
+	client, err := newClient()
+	if err != nil {
+		return err
+	}
+
+	workspaceID, err := resolveWorkspaceID(cmd.Context(), client, workspace)
+	if err != nil {
+		return err
+	}
+
+	if poolsVersionsLimit < 1 {
+		return fmt.Errorf("--limit must be at least 1")
+	}
+	versions, err := client.GetPoolVersions(cmd.Context(), workspaceID, name, poolsVersionsLimit, 0)
+	if err != nil {
+		return fmt.Errorf("failed to get pool '%s': %w", name, err)
+	}
+
+	if isOutput("json") {
+		return outputJSON(versions)
+	}
+
+	var rows [][]string
+	for _, version := range versions {
+		by := "-"
+		if version.CreatedBy != nil {
+			by = fmt.Sprintf("%s %s", getString(version.CreatedBy, "type"), getString(version.CreatedBy, "externalId"))
+		}
+		rows = append(rows, []string{
+			strconv.Itoa(version.Version),
+			formatTimestamp(version.CreatedAt / 1000),
+			by,
+			describePoolVersion(version),
+		})
+	}
+	printTable([]string{"Version", "When", "By", "Change"}, rows)
+	if len(versions) == 0 {
+		return nil
+	}
+	if oldest := versions[len(versions)-1].Version; oldest > 1 {
+		fmt.Printf("%s(%d earlier; --limit for more)%s\n", colorDim, oldest-1, colorReset)
+	}
+	return nil
+}
+
+// describePoolVersion says how a version came about, and what it changed.
+func describePoolVersion(version api.PoolVersion) string {
+	const shown = 3
+	var changes []string
+	for i, change := range version.Changes {
+		if i == shown {
+			changes = append(changes, fmt.Sprintf("and %d more", len(version.Changes)-shown))
+			break
+		}
+		changes = append(changes, describePoolChange(change))
+	}
+	summary := strings.Join(changes, ", ")
+	switch version.Change {
+	case "updated":
+		return summary
+	case "restored":
+		text := "restored"
+		if version.RestoredFrom != nil {
+			text += fmt.Sprintf(" from %d", *version.RestoredFrom)
+		}
+		if summary != "" {
+			text += ": " + summary
+		}
+		return text
+	}
+	return version.Change
+}
+
+// describePoolChange says what became of one setting, named as 'pools update
+// --set' names it: a launcher's settings by themselves, and a duration as one.
+func describePoolChange(change api.PoolChange) string {
+	name := strings.TrimPrefix(change.Path, "launcher.")
+	show := func(value any) string {
+		switch v := value.(type) {
+		case string:
+			return v
+		case float64:
+			if strings.HasSuffix(name, "Ms") {
+				return formatDurationMs(int64(v))
+			}
+			return strconv.FormatFloat(v, 'f', -1, 64)
+		}
+		encoded, _ := json.Marshal(value)
+		return string(encoded)
+	}
+	before, after := show(change.Before), show(change.After)
+	name = strings.TrimSuffix(name, "Ms")
+	switch {
+	case change.Before == nil:
+		return fmt.Sprintf("%s set to %s", name, after)
+	case change.After == nil:
+		return fmt.Sprintf("%s unset (was %s)", name, before)
+	}
+	return fmt.Sprintf("%s: %s → %s", name, before, after)
+}
+
+// pools restore
+var poolsRestoreCmd = &cobra.Command{
+	Use:   "restore <name>@<version>",
+	Short: "Put a pool back to how it was at a version",
+	Long: `Put a pool back to how it was at one of its versions (see 'pools versions'),
+as a new version of it. It's saved as any change to it is: its launcher is
+asked first whether it could launch it (unless --no-check), and its workers
+are replaced if what they're started with is different. Whether the pool is
+enabled is left as it is.
+
+A pool that's been deleted is made again:
+
+  coflux pools restore mypool@7`,
+	Args: cobra.ExactArgs(1),
+	RunE: runPoolsRestore,
+}
+
+func runPoolsRestore(cmd *cobra.Command, args []string) error {
+	name, version, err := splitPoolVersion(args[0])
+	if err != nil {
+		return err
+	}
+	if version == 0 {
+		return fmt.Errorf("which version of '%s' to restore isn't given (as %s@<version>; see 'coflux pools versions %s')", name, name, name)
+	}
+
+	workspace, err := requireWorkspace()
+	if err != nil {
+		return err
+	}
+
+	client, err := newClient()
+	if err != nil {
+		return err
+	}
+
+	workspaceID, err := resolveWorkspaceID(cmd.Context(), client, workspace)
+	if err != nil {
+		return err
+	}
+
+	restored, err := client.RestorePool(cmd.Context(), workspaceID, name, version, checkFlag(cmd))
+	var warnings []api.PoolSaveWarning
+	if restored != nil {
+		warnings = restored.Warnings
+	}
+	if err := savedPools(warnings, err); err != nil {
+		if err.Error() == "not_found" {
+			return fmt.Errorf("pool '%s' has no version %d", name, version)
+		}
+		if err.Error() == "version_deleted" {
+			return fmt.Errorf("pool '%s' was deleted at version %d, which isn't something to restore it to", name, version)
+		}
+		return err
+	}
+
+	if !restored.Changed {
+		fmt.Printf("Pool '%s' is already as it was at version %d.\n", name, version)
+		return nil
+	}
+	fmt.Printf("Restored pool '%s' to version %d, as version %d.\n", name, version, restored.Version)
+	return nil
 }
 
 // describeFailing says how a pool's launches are failing: how many in a row,
@@ -1570,7 +1812,7 @@ Importing it elsewhere needs the same secrets to exist there.`,
 
 func init() {
 	poolsExportCmd.Flags().StringVarP(&poolsExportOutput, "output", "o", "", "Output file (default: stdout)")
-	poolsExportCmd.Flags().StringSliceVar(&poolsExportOnly, "only", nil, "Export only named pools")
+	poolsExportCmd.Flags().StringSliceVar(&poolsExportOnly, "only", nil, "Export only named pools (one named as <name>@<version> is as it was at that version)")
 }
 
 func runPoolsExport(cmd *cobra.Command, args []string) error {
@@ -1599,8 +1841,20 @@ func runPoolsExport(cmd *cobra.Command, args []string) error {
 	// Filter by --only if specified
 	if len(poolsExportOnly) > 0 {
 		onlySet := make(map[string]bool)
-		for _, name := range poolsExportOnly {
+		for _, only := range poolsExportOnly {
+			name, version, err := splitPoolVersion(only)
+			if err != nil {
+				return err
+			}
 			onlySet[name] = true
+			// One named with a version is as it was then, whatever it is now.
+			if version > 0 {
+				pool, err := poolAtVersion(cmd.Context(), client, workspaceID, name, version)
+				if err != nil {
+					return err
+				}
+				pools[name] = exportedPool(pool)
+			}
 		}
 		for name := range pools {
 			if !onlySet[name] {
@@ -1965,6 +2219,28 @@ func init() {
 	// Old names, read on import and renamed with the camelCase ones.
 	snakeToCamel["server_host"] = "serverHost"
 	snakeToCamel["server_secure"] = "serverSecure"
+}
+
+// exportedPool is a pool at one of its versions as an export gives a pool:
+// with tags and modules left out where it has none.
+func exportedPool(pool map[string]any) map[string]any {
+	exported := make(map[string]any, len(pool))
+	for key, value := range pool {
+		switch v := value.(type) {
+		case map[string]any:
+			if len(v) == 0 && (key == "provides" || key == "accepts") {
+				continue
+			}
+		case []any:
+			if len(v) == 0 && key == "modules" {
+				continue
+			}
+		case nil:
+			continue
+		}
+		exported[key] = value
+	}
+	return exported
 }
 
 func apiPoolToTOML(pool map[string]any) map[string]any {

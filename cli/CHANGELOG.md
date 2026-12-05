@@ -18,6 +18,7 @@ Enhancements:
 - Says when the engine refuses to save a pool because it wouldn't launch, on `pools create`, `update`, `enable` and `import`, with what its launcher said. `--no-check` saves it anyway.
 - Adds `pools drain` and `pools undrain`, for one of a pool's workers.
 - Shows whether each pool is disabled in `pools list` and `pools get`.
+- Adds `pools versions`, which lists a pool's versions with who made each and what it changed, and `pools restore <name>@<version>`, which puts a pool back to how it was at one (and makes a deleted pool again). `pools get` and `pools export --only` take `<name>@<version>` for a pool as it was.
 - Adds `pools restart`, which replaces a pool's workers, for a change made where the pool doesn't say (a new image under the same tag, a task definition's new revision, a function's new code).
 - Shows the version of its pool each worker was launched from in `pools workers`, the pool's own in `pools get`, and a worker that's draining as such.
 

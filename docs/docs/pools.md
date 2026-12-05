@@ -603,6 +603,10 @@ coflux pools enable mypool
 # Replace a pool's workers with new ones
 coflux pools restart mypool
 
+# List a pool's versions, and put it back to how it was at one
+coflux pools versions mypool
+coflux pools restore mypool@7
+
 # Delete a pool
 coflux pools delete mypool
 ```
@@ -631,6 +635,46 @@ Either way, register the modules again if what they define has changed
 (`coflux manifests register`). `coflux pools workers` shows the version of
 the pool each worker was launched from, and `coflux pools get` the version the
 pool is at.
+
+### Versions
+
+Each time a pool is saved, enabled, disabled or deleted is a version of it,
+and all of them are kept, with who made each and what it changed:
+
+```
+$ coflux pools versions mypool
+Version  When                     By          Change
+6        2026-12-05 13:58:11 UTC  user joe    restored from 2: env.RELEASE: 3 → 2, maxWorkers set to 5
+5        2026-12-05 13:40:07 UTC  user joe    env.RELEASE: 2 → 3, maxWorkers unset (was 5)
+4        2026-12-04 18:12:30 UTC  token ci    enabled
+3        2026-12-04 18:10:02 UTC  token ci    disabled
+2        2026-12-04 09:31:45 UTC  token ci    env.LOG_LEVEL set to debug, env.RELEASE: 1 → 2, maxWorkers set to 5
+1        2026-11-20 16:05:19 UTC  user joe    created
+```
+
+A pool named with a version, as `mypool@2`, is the pool as it was then:
+`coflux pools get mypool@2` shows it, and `coflux pools export --only
+mypool@2` exports it. That's also what a worker's version in `coflux pools
+workers` refers to.
+
+`coflux pools restore mypool@2` puts the pool back to how it was at a version.
+It's saved as a new version, so nothing of its history is lost, and going back
+on it is another restore. It's a save like any other: the pool has to be valid
+as things now stand (the secrets it names still there), its launcher is
+[asked first](#when-a-pool-is-saved) whether it could launch it, and its
+workers are replaced if what they're started with is different. Whether the
+pool is enabled is left as it is.
+
+A deleted pool's versions are kept too, so restoring one makes it again:
+
+```bash
+coflux pools delete mypool
+coflux pools restore mypool@6
+```
+
+A pool that's managed with `coflux pools import` is put back to what its file
+says the next time that's applied, so a restore there is for now, and the file
+is what to change for good.
 
 ### Draining workers
 

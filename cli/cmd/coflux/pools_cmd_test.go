@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -420,6 +421,183 @@ func TestPoolsSavedWithoutACheckSaySo(t *testing.T) {
 		"warning: pool 'cpu' wasn't checked: its launcher couldn't be asked\n"
 	if run.stderr != want {
 		t.Errorf("stderr = %q", run.stderr)
+	}
+}
+
+// poolVersions is what get_pool_versions gives of a pool, newest first.
+func poolVersions(versions ...map[string]any) map[string]any {
+	listed := make([]any, len(versions))
+	for i, version := range versions {
+		listed[i] = version
+	}
+	return map[string]any{"versions": listed}
+}
+
+func poolVersion(number int, change string, more map[string]any) map[string]any {
+	version := map[string]any{
+		"version": number, "createdAt": 1796471000000 + int64(number)*60000, "createdBy": nil,
+		"change": change, "restoredFrom": nil, "changes": []any{},
+		"pool": map[string]any{
+			"modules": []any{"test"}, "provides": map[string]any{}, "accepts": map[string]any{},
+			"launcher": map[string]any{"type": "docker", "image": fmt.Sprintf("app:%d", number)},
+			"state":    "active", "version": number,
+		},
+	}
+	for key, value := range more {
+		version[key] = value
+	}
+	return version
+}
+
+func TestPoolsVersionsListsEachWithWhatItChanged(t *testing.T) {
+	engine := capturedEngine(t)
+	change := func(path string, before, after any) map[string]any {
+		return map[string]any{"path": path, "before": before, "after": after}
+	}
+	engine.Reply("POST", "/api/get_pool_versions", poolVersions(
+		poolVersion(10, "restored", map[string]any{"restoredFrom": 7, "changes": []any{change("launcher.image", "app:9", "app:7")}}),
+		poolVersion(9, "updated", map[string]any{
+			"createdBy": map[string]any{"type": "user", "externalId": "joe"},
+			"changes": []any{
+				change("idleTimeoutMs", 5000.0, 300000.0),
+				change("launcher.env.A", nil, "1"),
+				change("maxWorkers", 5.0, nil),
+				change("launcher.image", "app:7", "app:9"),
+				change("provides", map[string]any{}, map[string]any{"gpu": true}),
+			},
+		}),
+		poolVersion(8, "disabled", map[string]any{"createdBy": map[string]any{"type": "token", "externalId": "deploy"}}),
+		poolVersion(7, "deleted", map[string]any{"pool": nil}),
+	))
+
+	got := lines(plainText(mustRunCLI(t, engine, "pools", "versions", "gpu")))
+	want := []string{
+		"Version  When                     By            Change",
+		"10       2026-12-05 11:53:20 UTC  -             restored from 7: image: app:9 → app:7",
+		"9        2026-12-05 11:52:20 UTC  user joe      idleTimeout: 5s → 5m, env.A set to 1, maxWorkers unset (was 5), and 2 more",
+		"8        2026-12-05 11:51:20 UTC  token deploy  disabled",
+		"7        2026-12-05 11:50:20 UTC  -             deleted",
+		"(6 earlier; --limit for more)",
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("output:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
+	}
+	body := engine.Only("POST", "/api/get_pool_versions").JSON(t)
+	if want := map[string]any{"workspaceId": capturedWorkspace, "poolName": "gpu", "limit": 50.0}; !reflect.DeepEqual(body, want) {
+		t.Errorf("request = %v, want %v", body, want)
+	}
+
+	engine = capturedEngine(t)
+	engine.Reply("POST", "/api/get_pool_versions", poolVersions(poolVersion(1, "created", nil)))
+	if got := lines(plainText(mustRunCLI(t, engine, "pools", "versions", "gpu", "--limit", "5"))); len(got) != 2 || !strings.HasSuffix(got[1], "created") {
+		t.Errorf("output = %q", got)
+	}
+	if body := engine.Only("POST", "/api/get_pool_versions").JSON(t); body["limit"] != 5.0 {
+		t.Errorf("request = %v", body)
+	}
+
+	engine = capturedEngine(t)
+	engine.Fail("POST", "/api/get_pool_versions", http.StatusNotFound, fixture(t, "error_not_found"))
+	if run := runCLI(t, engine, "pools", "versions", "nope"); run.err == nil || run.err.Error() != "failed to get pool 'nope': not_found" {
+		t.Errorf("err = %v", run.err)
+	}
+}
+
+func TestPoolsGetAndExportAtAVersion(t *testing.T) {
+	engine := importEngine(t)
+	engine.Reply("POST", "/api/get_pool_versions", poolVersions(poolVersion(7, "updated", nil)))
+	got := mustRunCLI(t, engine, "pools", "get", "gpu@7")
+	want := "State: active\nVersion: 7\nModules: test\nLauncher: docker\nImage: app:7\n"
+	if got != want {
+		t.Errorf("output:\n%s\nwant:\n%s", got, want)
+	}
+	// The one version, by asking for what's below the next.
+	body := engine.Only("POST", "/api/get_pool_versions").JSON(t)
+	if want := map[string]any{"workspaceId": capturedWorkspace, "poolName": "gpu", "limit": 1.0, "before": 8.0}; !reflect.DeepEqual(body, want) {
+		t.Errorf("request = %v, want %v", body, want)
+	}
+
+	// Exported, it's as it was then, in place of what it is now.
+	got = mustRunCLI(t, engine, "pools", "export", "--only", "gpu@7")
+	want = "[gpu]\nmodules = [\"test\"]\n[gpu.launcher]\nimage = \"app:7\"\ntype = \"docker\"\n"
+	if got != want {
+		t.Errorf("output:\n%s\nwant:\n%s", got, want)
+	}
+
+	for arg, want := range map[string]string{
+		"gpu@6": "pool 'gpu' has no version 6",
+		"gpu@x": "invalid pool version 'gpu@x' (expected <name>@<version>, such as mypool@7)",
+		"gpu@0": "invalid pool version 'gpu@0' (expected <name>@<version>, such as mypool@7)",
+		"@3":    "invalid pool version '@3' (expected <name>@<version>, such as mypool@7)",
+	} {
+		if run := runCLI(t, engine, "pools", "get", arg); run.err == nil || run.err.Error() != want {
+			t.Errorf("%s: err = %v", arg, run.err)
+		}
+	}
+	engine = capturedEngine(t)
+	engine.Reply("POST", "/api/get_pool_versions", poolVersions(poolVersion(7, "deleted", map[string]any{"pool": nil})))
+	if run := runCLI(t, engine, "pools", "get", "gpu@7"); run.err == nil || run.err.Error() != "pool 'gpu' was deleted at version 7" {
+		t.Errorf("err = %v", run.err)
+	}
+}
+
+func TestPoolsRestorePutsAPoolBackToAVersion(t *testing.T) {
+	engine := capturedEngine(t)
+	engine.Reply("POST", "/api/restore_pool", map[string]any{"version": 10, "changed": true})
+	if got := mustRunCLI(t, engine, "pools", "restore", "gpu@7"); got != "Restored pool 'gpu' to version 7, as version 10.\n" {
+		t.Errorf("output = %q", got)
+	}
+	body := engine.Only("POST", "/api/restore_pool").JSON(t)
+	if want := map[string]any{"workspaceId": capturedWorkspace, "poolName": "gpu", "version": 7.0}; !reflect.DeepEqual(body, want) {
+		t.Errorf("request = %v, want %v", body, want)
+	}
+
+	// Unchecked if asked, and saying so where it wasn't checked regardless.
+	engine = capturedEngine(t)
+	engine.Reply("POST", "/api/restore_pool", map[string]any{"version": 10, "changed": true, "warnings": []any{
+		map[string]any{"pool": "gpu", "code": "check_unavailable"},
+	}})
+	run := runCLI(t, engine, "pools", "restore", "gpu@7", "--no-check")
+	if run.err != nil || run.stderr != "warning: pool 'gpu' wasn't checked: its launcher couldn't be asked\n" {
+		t.Errorf("run = %+v", run)
+	}
+	if body := engine.Only("POST", "/api/restore_pool").JSON(t); body["check"] != false {
+		t.Errorf("request = %v", body)
+	}
+
+	engine = capturedEngine(t)
+	engine.Reply("POST", "/api/restore_pool", map[string]any{"version": 9, "changed": false})
+	if got := mustRunCLI(t, engine, "pools", "restore", "gpu@7"); got != "Pool 'gpu' is already as it was at version 7.\n" {
+		t.Errorf("output = %q", got)
+	}
+
+	refusals := []struct {
+		status int
+		body   map[string]any
+		want   string
+	}{
+		{http.StatusNotFound, fixture(t, "error_not_found"), "pool 'gpu' has no version 7"},
+		{http.StatusConflict, map[string]any{"error": "version_deleted"}, "pool 'gpu' was deleted at version 7, which isn't something to restore it to"},
+		{http.StatusUnprocessableEntity, map[string]any{"error": "check_failed", "details": map[string]any{"pools": map[string]any{
+			"gpu": map[string]any{"error": "launch_image_not_found", "detail": "No such image: app:7"},
+		}}}, "pool 'gpu' wouldn't launch: launch_image_not_found\n  No such image: app:7\nNothing was changed. Use --no-check to save it anyway."},
+	}
+	for _, tt := range refusals {
+		engine = capturedEngine(t)
+		engine.Fail("POST", "/api/restore_pool", tt.status, tt.body)
+		if run := runCLI(t, engine, "pools", "restore", "gpu@7"); run.err == nil || run.err.Error() != tt.want {
+			t.Errorf("err = %v, want %s", run.err, tt.want)
+		}
+	}
+
+	// Which version has to be said.
+	engine = capturedEngine(t)
+	want := "which version of 'gpu' to restore isn't given (as gpu@<version>; see 'coflux pools versions gpu')"
+	if run := runCLI(t, engine, "pools", "restore", "gpu"); run.err == nil || run.err.Error() != want {
+		t.Errorf("err = %v", run.err)
+	}
+	if len(engine.Received("POST", "/api/restore_pool")) != 0 {
+		t.Error("asked for all the same")
 	}
 }
 

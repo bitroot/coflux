@@ -452,6 +452,75 @@ func (c *Client) DisablePool(ctx context.Context, workspaceID, poolName string) 
 	return err
 }
 
+// PoolVersion is one of a pool's versions: the pool as it then was (nil where
+// that's deleted), who made it and when, how it came about (created, updated,
+// enabled, disabled, deleted, or restored, from RestoredFrom), and what it
+// changed from the version before.
+type PoolVersion struct {
+	Version      int            `json:"version"`
+	CreatedAt    int64          `json:"createdAt"`
+	CreatedBy    map[string]any `json:"createdBy"`
+	Change       string         `json:"change"`
+	RestoredFrom *int           `json:"restoredFrom"`
+	Changes      []PoolChange   `json:"changes"`
+	Pool         map[string]any `json:"pool"`
+}
+
+// PoolChange is a setting that a version changed, by its path, with what it
+// was and what it became: nil for one that wasn't, or isn't, set.
+type PoolChange struct {
+	Path   string `json:"path"`
+	Before any    `json:"before"`
+	After  any    `json:"after"`
+}
+
+// GetPoolVersions gets a pool's versions, newest first: at most limit of
+// them, below a version if before is given (not zero). A deleted pool's are
+// kept, so it's one that never existed that's not found.
+func (c *Client) GetPoolVersions(ctx context.Context, workspaceID, poolName string, limit, before int) ([]PoolVersion, error) {
+	body := map[string]any{
+		"workspaceId": workspaceID,
+		"poolName":    poolName,
+		"limit":       limit,
+	}
+	if before > 0 {
+		body["before"] = before
+	}
+	var result struct {
+		Versions []PoolVersion `json:"versions"`
+	}
+	if _, err := c.post(ctx, "/api/get_pool_versions", body, &result); err != nil {
+		return nil, err
+	}
+	return result.Versions, nil
+}
+
+// PoolRestored is what restoring a pool did: the version it's now at, and
+// whether that's a new one (it isn't if the pool was already as it was then).
+type PoolRestored struct {
+	Version  int               `json:"version"`
+	Changed  bool              `json:"changed"`
+	Warnings []PoolSaveWarning `json:"warnings"`
+}
+
+// RestorePool puts a pool back to how it was at a version, as a new version.
+// It's a save like any other (see savePools), and makes a deleted pool again.
+func (c *Client) RestorePool(ctx context.Context, workspaceID, poolName string, version int, check bool) (*PoolRestored, error) {
+	body := map[string]any{
+		"workspaceId": workspaceID,
+		"poolName":    poolName,
+		"version":     version,
+	}
+	if !check {
+		body["check"] = false
+	}
+	var result PoolRestored
+	if _, err := c.post(ctx, "/api/restore_pool", body, &result); err != nil {
+		return nil, err
+	}
+	return &result, nil
+}
+
 // RestartPool replaces a pool's workers: each is drained, and others are
 // launched as there's work for them.
 func (c *Client) RestartPool(ctx context.Context, workspaceID, poolName string) error {
