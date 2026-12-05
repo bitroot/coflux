@@ -466,7 +466,11 @@ worker can take. How many it launches depends on its `launchPolicy`:
   what workers already starting will take. Suited to workers that start
   quickly, or to bursts of work.
 
-Either way, the pool never has more than `maxWorkers`.
+Either way, the pool never has more than `maxWorkers`. A worker that's
+[draining](#draining-workers) with work still to finish isn't counted: what
+it's running may be waiting on work that only another worker will take. So
+while a pool's workers are being replaced, it can have more than `maxWorkers`
+until the old ones are done.
 
 A worker that has taken `maxExecutions` executions takes no more, and is
 stopped once they finish. With `maxExecutions=1`, each worker runs one

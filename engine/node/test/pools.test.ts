@@ -1424,6 +1424,59 @@ test("a pool's workers are replaced when it's restarted, for what's changed wher
   );
 });
 
+test("a draining worker with work to finish doesn't count towards its pool's limit, so can't hold up what it's waiting on", () => {
+  const { harness, workspace } = fleet({ maxWorkers: 1, idleTimeoutMs: 600_000 });
+  const waiting = (id: string) => harness.get(`workspaces/${workspace}/queue`)[id].dependencies;
+  const full = [{ type: "workers", reason: "full", pools: ["p"] }];
+  const parent = harness.submit(workspace).executionId as string;
+  const [launch] = calls(harness, "launch");
+  harness.engine.launched(launch.worker, { ok: true, data: {} });
+  connectLaunched(harness, "w", workspace, launch, { concurrency: 2 });
+  assert.deepEqual(harness.executes("w"), [parent]);
+
+  // Replaced while it's running something, it's given nothing more: not even
+  // what that's waiting on, which would otherwise never run.
+  assert.equal(harness.request("restart_pool", { workspaceId: workspace, poolName: "p" }).status, 204);
+  const child = harness.submit(workspace).executionId as string;
+  assert.deepEqual(harness.executes("w"), [parent]);
+  const [replacement] = calls(harness, "launch");
+  assert.ok(replacement, "launched for, though the pool has a worker still");
+  harness.engine.launched(replacement.worker, { ok: true, data: {} });
+  connectLaunched(harness, "x", workspace, replacement);
+  assert.deepEqual(harness.executes("x"), [child]);
+
+  // The one in its place is in service, and is all the pool may have.
+  const more = harness.submit(workspace).executionId as string;
+  harness.advance(10_000);
+  assert.equal(calls(harness, "launch").length, 0);
+  assert.deepEqual(waiting(more), full);
+  // Drained by hand, it's as the first is, and another is launched.
+  assert.equal(
+    harness.request("drain_worker", { workspaceId: workspace, poolName: "p", workerId: replacement.worker }).status,
+    204,
+  );
+  const [third] = calls(harness, "launch");
+  assert.ok(third);
+  harness.engine.launched(third.worker, { ok: true, data: {} });
+  connectLaunched(harness, "y", workspace, third);
+  assert.deepEqual(harness.executes("y"), [more]);
+
+  // One with nothing left to finish is on its way out, and counts until it's
+  // gone: it's holding nothing up, and is still there.
+  harness.finish("y", more);
+  harness.finish("x", child);
+  harness.finish("w", parent);
+  assert.equal(sentTo(harness, "w", "stop").length, 1);
+  assert.equal(sentTo(harness, "x", "stop").length, 1);
+  assert.equal(
+    harness.request("drain_worker", { workspaceId: workspace, poolName: "p", workerId: third.worker }).status,
+    204,
+  );
+  const last = harness.submit(workspace).executionId as string;
+  assert.equal(calls(harness, "launch").length, 0);
+  assert.deepEqual(waiting(last), full);
+});
+
 test("a pool that's changed or enabled is tried again at once, whatever it had failed at", () => {
   const { harness, workspace } = fleet({ launchPolicy: "demand" });
   const request = (name: string, body: Record<string, unknown>) =>

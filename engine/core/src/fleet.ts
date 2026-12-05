@@ -1190,6 +1190,8 @@ function planLaunches(state: State, now: number): void {
 }
 
 interface Counts {
+  // What a pool's `maxWorkers` is a limit on: those in service, and those on
+  // their way out with nothing left to finish.
   active: number;
   // On their way to taking work: not landed, or not yet ready.
   pending: number;
@@ -1207,6 +1209,11 @@ function poolCounts(state: State): Map<Pool, Counts> {
     // One that's been taken out of service is on its way to taking nothing,
     // and is no reason to hold back the launch of one in its place.
     const serving = worker.state === "active";
+    // Nor does it count towards its pool's limit while it has work to finish:
+    // that can be waiting on work that only another worker will take, and
+    // would never finish if this one kept that worker from being launched.
+    // With nothing left, it's about to be gone, and counts until it is.
+    if (!serving && session && session.running.size > 0) continue;
     const pending = session && serving && (worker.data === null || !ready(session)) ? 1 : 0;
     const latestAt = serving ? worker.createdAt : null;
     const c = counts.get(pool);
