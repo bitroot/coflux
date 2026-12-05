@@ -31,6 +31,7 @@ type Parsed<T> = { ok: T } | { error: Json };
 
 const POOL_NAME = /^[a-z][a-z0-9_-]{0,19}$/i;
 const MODULE_NAME = /^[a-z_][a-z0-9_]*(\.[a-z_][a-z0-9_]*)*$/i;
+const KUBERNETES_NAMESPACE = /^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$/;
 const REGION = /^[a-z0-9-]{1,30}$/;
 const IAM_ROLE_ARN = /^arn:aws[a-z-]*:iam::\d{12}:role\/[\w+=,.@/-]+$/;
 const EXTERNAL_ID = /^[\w+=,.@:/-]{2,1224}$/;
@@ -182,7 +183,7 @@ const SPECS: { [type: string]: Spec } = {
   process: [["directory", string({ max: 500 }), true]],
   kubernetes: [
     ["image", string({ max: 200 }), true],
-    ["namespace", string({ max: 253 })],
+    ["namespace", string({ match: KUBERNETES_NAMESPACE })],
     ["serviceAccount", string({ max: 253 })],
     ["apiServer", string({ max: 500 })],
     ["tokenSecret", string({ secretName: true })],
@@ -590,7 +591,8 @@ function savePool(
   touchPool(state, workspaceId, name);
 }
 
-// What it had learnt about launching goes with it, as it would for a new pool.
+// What it had learnt about launching goes with it, as it would for a new pool,
+// and so do its workers.
 function deletePool(state: State, workspaceId: number, name: string): void {
   state.sql.run(
     `UPDATE pools SET launches = NULL
@@ -599,6 +601,7 @@ function deletePool(state: State, workspaceId: number, name: string): void {
     name,
   );
   savePool(state, workspaceId, name, null, false);
+  retireWorkers(state, workspaceId, name, "removed");
 }
 
 function touchPool(state: State, workspaceId: number, name: string): void {

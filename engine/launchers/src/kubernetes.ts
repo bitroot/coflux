@@ -164,7 +164,7 @@ export class KubernetesLauncher implements WorkerLauncher {
     try {
       const cluster = await this.cluster(launcher);
       const body = parseJson(
-        await this.request(cluster, "POST", `/apis/batch/v1/namespaces/${namespace}/jobs`, job),
+        await this.request(cluster, "POST", path`/apis/batch/v1/namespaces/${namespace}/jobs`, job),
       );
       const metadata = body["metadata"];
       const name = isObject(metadata) ? metadata["name"] : undefined;
@@ -183,7 +183,7 @@ export class KubernetesLauncher implements WorkerLauncher {
     const { job, namespace } = jobFor(launcher, env, args, pool);
     try {
       const cluster = await this.cluster(launcher);
-      await this.request(cluster, "POST", `/apis/batch/v1/namespaces/${namespace}/jobs?dryRun=All`, job);
+      await this.request(cluster, "POST", path`/apis/batch/v1/namespaces/${namespace}/jobs?dryRun=All`, job);
       return { ok: true, detail: `Job for image ${launcher["image"]} accepted in namespace ${namespace} (dry run)` };
     } catch (error) {
       return launchFailure(error);
@@ -197,7 +197,7 @@ export class KubernetesLauncher implements WorkerLauncher {
       await this.request(
         cluster,
         "DELETE",
-        `/apis/batch/v1/namespaces/${namespace}/jobs/${jobName}?propagationPolicy=Background`,
+        path`/apis/batch/v1/namespaces/${namespace}/jobs/${jobName}?propagationPolicy=Background`,
       );
       return { ok: true };
     } catch (error) {
@@ -213,7 +213,7 @@ export class KubernetesLauncher implements WorkerLauncher {
     try {
       cluster = await this.cluster(launcher);
       job = parseJson(
-        await this.request(cluster, "GET", `/apis/batch/v1/namespaces/${namespace}/jobs/${jobName}`),
+        await this.request(cluster, "GET", path`/apis/batch/v1/namespaces/${namespace}/jobs/${jobName}`),
       );
     } catch (error) {
       if (error instanceof ApiError && error.reason === "not_found") {
@@ -254,7 +254,7 @@ export class KubernetesLauncher implements WorkerLauncher {
         await this.request(
           cluster,
           "GET",
-          `/api/v1/namespaces/${namespace}/pods?labelSelector=job-name%3D${jobName}`,
+          path`/api/v1/namespaces/${namespace}/pods?labelSelector=job-name%3D${jobName}`,
         ),
       );
       const items = body["items"];
@@ -272,13 +272,19 @@ export class KubernetesLauncher implements WorkerLauncher {
       const body = await this.request(
         cluster,
         "GET",
-        `/api/v1/namespaces/${namespace}/pods/${name}/log?tailLines=${LOG_TAIL_LINES}`,
+        path`/api/v1/namespaces/${namespace}/pods/${name}/log?tailLines=${String(LOG_TAIL_LINES)}`,
       );
       return body === "" ? null : truncateBytes(body, LOG_MAX_BYTES);
     } catch {
       return null;
     }
   }
+}
+
+// An API path, with what's put into it escaped, so that a name can't make it
+// another path (or add to its query).
+function path(strings: TemplateStringsArray, ...parts: string[]): string {
+  return strings.reduce((out, string, i) => out + encodeURIComponent(parts[i - 1]!) + string);
 }
 
 // The job a launch creates for a worker, and the namespace it's in.

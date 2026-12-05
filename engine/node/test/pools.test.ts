@@ -440,6 +440,27 @@ test("a deleted pool's worker is stopped at once, though it never connected, thr
   assert.equal(worker.error, null, "stopped as it was asked to be");
 });
 
+test("a deleted pool's busy worker isn't taken up by a pool made again under its name", () => {
+  const { harness, workspace } = fleet({ launchPolicy: "demand", idleTimeoutMs: 600_000 });
+  const first = harness.submit(workspace).executionId as string;
+  const [launch] = calls(harness, "launch");
+  harness.engine.launched(launch.worker, { ok: true, data: {} });
+  connectLaunched(harness, "w", workspace, launch, { concurrency: 2 });
+  assert.deepEqual(harness.executes("w"), [first]);
+  harness.post("update_pool", { workspaceId: workspace, poolName: "p", pool: null });
+  assert.deepEqual(
+    poolWorkers(harness, workspace).map((w) => w.state),
+    ["draining"],
+    "left to finish what it has",
+  );
+  assert.equal(harness.request("restore_pool", { workspaceId: workspace, poolName: "p", version: 1 }).status, 200);
+  harness.submit(workspace);
+  assert.deepEqual(harness.executes("w"), [first], "nothing more for it");
+  assert.equal(calls(harness, "launch").length, 1, "but another launched");
+  harness.finish("w", first);
+  assert.equal(sentTo(harness, "w", "stop").length, 1);
+});
+
 test("a worker is from the version of its pool that launched it, whose launcher it's polled through once the pool has changed", () => {
   const { harness, workspace } = fleet();
   harness.submit(workspace);
@@ -734,6 +755,10 @@ test("a patch can set any of its launcher type's settings, and is checked as the
     refused({ "pool.launcher.imagePulPolicy": "unknown_field" }),
   );
   assert.deepEqual(update("p", { launcher: { image: "x".repeat(201) } }), refused({ "pool.launcher.image": "too_long" }));
+  // A namespace is one, not a way into the rest of the API's paths.
+  for (const namespace of ["default/jobs?x=", "../other", "Work"]) {
+    assert.deepEqual(update("p", { launcher: { namespace } }), refused({ "pool.launcher.namespace": "malformed" }));
+  }
   assert.deepEqual(update("p", { launcher: { labels: { team: 1 } } }), refused({ "pool.launcher.labels": "invalid" }));
   // Resources are the launcher's own few, so that nothing is taken and then
   // left out: Kubernetes' own shape, for one.
@@ -1250,6 +1275,27 @@ test("work sent to a Lambda worker is capped to finish before Lambda ends it, an
   harness.now += 25_001;
   harness.submit(workspace);
   assert.deepEqual(harness.executes("w"), [untimed, timed], "nothing new in its last 30s");
+});
+
+test("how long a Lambda pool's workers lived for is forgotten when they're replaced", () => {
+  const { harness, workspace, create, request } = pools(["lambda"]);
+  const waiting = (id: string) => harness.get(`workspaces/${workspace}/queue`)[id].dependencies;
+  create("p", { modules: ["test"], launcher: { ...LAMBDA }, launchPolicy: "demand", idleTimeoutMs: 600_000 });
+  harness.submit(workspace);
+  const [launch] = calls(harness, "launch");
+  const lives = (ms: number) => ({ ok: true as const, data: {}, launchedAt: harness.now, expiresAt: harness.now + ms });
+  harness.engine.launched(launch.worker, lives(60_000));
+  connectLaunched(harness, "w", workspace, launch);
+  const long = harness.submit(workspace, "ok", { timeoutMs: 300_000 }).executionId as string;
+  assert.deepEqual(waiting(long), [{ type: "workers", reason: "too_long", pools: ["p"] }]);
+  // The function's timeout is raised where the pool doesn't say, and the pool
+  // restarted for it: what's long enough for it is launched for again.
+  assert.equal(request("restart_pool", { poolName: "p" }).status, 204);
+  const [again] = calls(harness, "launch");
+  assert.ok(again);
+  harness.engine.launched(again.worker, lives(900_000));
+  connectLaunched(harness, "x", workspace, again);
+  assert.deepEqual(harness.executes("x"), [long]);
 });
 
 test("a worker that fails before it's ever ready counts against its pool, and one that fails after doesn't", () => {

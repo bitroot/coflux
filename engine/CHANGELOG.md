@@ -14,7 +14,8 @@ Enhancements:
 - Adds `restore_pool`, which puts a pool back to how it was at a version, as a new version, saved as any other is: checked by its launcher, with its workers replaced if what they're started with differs. A deleted pool is made again.
 - Checks a pool before a save that would have it launch something else (`create_pool`, `enable_pool`, and `update_pool` or `update_pools` where they change what its workers are started with), and refuses the save if its launcher says it wouldn't launch (`422 check_failed`, with each pool's error), leaving it and its workers as they were. `check: false` saves it regardless. A pool whose launcher couldn't be asked is saved, and the reply (`200`) says so in `warnings`.
 - Adds pool checks (`check_pool`): the pool's launcher is asked whether it could launch a worker, without launching one, and says why not with the error a launch would have. A Kubernetes pool's job is created as a dry run. A host answers a check as a `check` need, from `prefetch`.
-- Keeps what the Kubernetes API server said about a launch it refused, as the failure's detail.- Asks a worker to stop over its own connection before asking its launcher.
+- Keeps what the Kubernetes API server said about a launch it refused, as the failure's detail.
+- Asks a worker to stop over its own connection before asking its launcher.
 - Holds a pool back briefly when a launch is throttled, rather than counting it as a failure.
 - Adds project holds (`COFLUX_HOLD`): running work finishes, nothing new starts, and new runs are refused with `403 held`.
 - Adds project limits (`COFLUX_MAX_RUN_STEPS`, `COFLUX_MAX_WORKERS`, `COFLUX_MAX_QUEUED`), refusing what's past one with `limit_exceeded`.
@@ -49,6 +50,7 @@ Changes:
 - Sets several secrets in one request (`set_secrets`, replacing `set_secret`), so that values that change together, such as a key's ID and its secret, are never seen half changed.
 - Names a pool's AWS credentials as a secret for each part (`credentialsSecrets`, with `accessKeyId` and `secretAccessKey`), replacing `credentialsSecret` and its JSON value.
 - Refuses a Kubernetes pool's `resources` that have anything but `cpu`, `memory`, `gpu` and `limits` (of `cpu` and `memory`), which were taken before and then left out of the pod: `requests`, for one.
+- Refuses a Kubernetes pool's `namespace` that isn't a namespace's name (lowercase letters, digits and hyphens, at most 63), which was put into the API's paths as it was.
 - Changes a pool's `labels`, `annotations`, `nodeSelector` and `resources` a key at a time in `update_pool`, as its `env` is: a key that's given is set, or unset with `null`, and the rest are left. A patch used to replace each whole.
 - Gives workspace patterns one meaning everywhere: `name`, `name/*` (at any depth), or `*`.
 - Checks requests before acting on them, refusing a missing or wrongly typed field with `400 bad_request`.

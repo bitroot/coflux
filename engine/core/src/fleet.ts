@@ -785,7 +785,8 @@ function land(state: State, worker: Worker, result: LaunchResult): void {
     worker.id,
   );
   // How long its workers live for keeps work they couldn't finish off the pool.
-  if (pool && expiresAt !== null) {
+  // (Not a retired worker's, which was launched as the pool no longer is.)
+  if (pool && expiresAt !== null && worker.state === "active") {
     const lifetimeMs = expiresAt - (result.launchedAt ?? worker.createdAt);
     if (pool.launches.lifetimeMs !== lifetimeMs) {
       saveLaunches(state, pool, { ...pool.launches, lifetimeMs });
@@ -1462,14 +1463,16 @@ export function changeWorker(
 // Takes a pool's workers out of service, for others to be launched in their
 // place as there's work: because what a worker is started with has changed
 // (`replaced`), or because it was asked for (`restarted`), as it is when what's
-// changed is somewhere the pool can't see, like the image a tag names. Each is
-// drained: given nothing more, and stopped once it's done what it has, or at
-// once if it has nothing. How many there were.
+// changed is somewhere the pool can't see, like the image a tag names. Or for
+// none, as the pool's been deleted (`removed`), so that a busy one isn't taken
+// up by a pool made again under the name. Each is drained: given nothing more,
+// and stopped once it's done what it has, or at once if it has nothing. How
+// many there were.
 export function retireWorkers(
   state: State,
   workspaceId: number,
   name: string,
-  reason: "replaced" | "restarted",
+  reason: "replaced" | "restarted" | "removed",
 ): number {
   let retired = 0;
   for (const worker of state.fleet.values()) {
@@ -1478,9 +1481,17 @@ export function retireWorkers(
     setWorkerState(state, worker, "draining", reason);
     retired++;
   }
-  // The next is in place of these, not one more so soon after them.
+  // The next is in place of these, not one more so soon after them. Nor is how
+  // long these lived for any guide to how long it will: what's changed may be
+  // just that (a function's timeout), or the pool may not be Lambda any more.
   const pool = state.pools.get(workspaceId)?.get(name);
-  if (pool) pool.launchedAt = null;
+  if (pool) {
+    pool.launchedAt = null;
+    if (pool.launches.lifetimeMs !== undefined) {
+      const { lifetimeMs: _, ...launches } = pool.launches;
+      saveLaunches(state, pool, launches);
+    }
+  }
   return retired;
 }
 
