@@ -27,6 +27,7 @@ func newEngineCmd(use string) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   use,
 		Short: "Start a local Coflux engine",
+		Args:  noArgs,
 		Long: `Start a local Coflux engine.
 
 This is useful for running the engine in a development environment. The engine runs as

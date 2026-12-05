@@ -41,6 +41,7 @@ Changes:
 
 Fixes:
 
+- Refuses arguments to a command that takes none, rather than ignoring them: `workspaces archive staging` archived the configured workspace, not `staging`.
 - Sends each target's timeout from `manifests register`.
 - Prints the right dates in `inputs list` and `inputs inspect`.
 - Lists inputs newest first in `inputs list`, with each one's title in place of two columns that were always empty.

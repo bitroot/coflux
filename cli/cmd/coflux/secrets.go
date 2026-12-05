@@ -157,6 +157,7 @@ func readSecretValue() (string, error) {
 var secretsListCmd = &cobra.Command{
 	Use:   "list",
 	Short: "List secrets",
+	Args:  noArgs,
 	Long:  "List the project's secrets: their names, workspaces and versions. Never their values.",
 	RunE:  runSecretsList,
 }

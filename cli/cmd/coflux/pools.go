@@ -50,6 +50,7 @@ func init() {
 var poolsListCmd = &cobra.Command{
 	Use:   "list",
 	Short: "List pools",
+	Args:  noArgs,
 	RunE:  runPoolsList,
 }
 
@@ -1492,6 +1493,7 @@ var poolsExportOnly []string
 var poolsExportCmd = &cobra.Command{
 	Use:   "export",
 	Short: "Export pool configuration",
+	Args:  noArgs,
 	Long: `Export all pool configurations for the workspace as TOML. Writes to stdout by default.
 
 Pools refer to secrets by name, so an export never contains a secret's value.

@@ -18,6 +18,7 @@ var queueNoWatch bool
 var queueCmd = &cobra.Command{
 	Use:   "queue",
 	Short: "Show the execution queue",
+	Args:  noArgs,
 	Long: `Show the execution queue.
 
 In a terminal, the queue is watched as it changes. Otherwise (piped, or in a

@@ -21,6 +21,7 @@ var sessionsListWatch bool
 var sessionsListCmd = &cobra.Command{
 	Use:   "list",
 	Short: "List active sessions",
+	Args:  noArgs,
 	RunE:  runSessionsList,
 }
 

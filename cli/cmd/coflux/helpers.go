@@ -14,6 +14,7 @@ import (
 
 	"github.com/bitroot/coflux/cli/internal/api"
 	"github.com/bitroot/coflux/cli/internal/auth"
+	"github.com/spf13/cobra"
 	"github.com/spf13/viper"
 )
 
@@ -95,6 +96,25 @@ func newClient() (*api.Client, error) {
 		return nil, err
 	}
 	return api.NewClient(getHost(), isSecure(), token), nil
+}
+
+// noArgs refuses arguments to a command that takes none, which cobra would
+// otherwise ignore.
+func noArgs(cmd *cobra.Command, args []string) error {
+	if len(args) > 0 {
+		return fmt.Errorf("unexpected argument %q: '%s' takes none", args[0], cmd.CommandPath())
+	}
+	return nil
+}
+
+// noWorkspaceArg is noArgs for a command that acts on the workspace, which is
+// the one configured rather than one named as an argument: ignoring the
+// argument would have the command act on another workspace than was meant.
+func noWorkspaceArg(cmd *cobra.Command, args []string) error {
+	if len(args) > 0 {
+		return fmt.Errorf("unexpected argument %q: '%s' acts on the workspace given with --workspace (-w)", args[0], cmd.CommandPath())
+	}
+	return nil
 }
 
 // requireWorkspace returns the workspace name or an error if not set

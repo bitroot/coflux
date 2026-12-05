@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"reflect"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/bitroot/coflux/cli/internal/enginetest"
@@ -133,5 +134,37 @@ func TestWorkspacesArchivePauseAndResume(t *testing.T) {
 				t.Errorf("err = %v", run.err)
 			}
 		})
+	}
+}
+
+// A workspace named as an argument isn't the one a command would act on, so
+// the command is refused rather than run on the configured one.
+func TestWorkspaceNamedAsAnArgumentIsRefused(t *testing.T) {
+	for _, command := range []string{"archive", "pause", "resume", "update"} {
+		t.Run(command, func(t *testing.T) {
+			engine := workspacesEngine(t)
+			run := runCLI(t, engine, "workspaces", command, "-w", "staging", "dev/joe")
+			want := `unexpected argument "dev/joe": 'coflux workspaces ` + command + `' acts on the workspace given with --workspace (-w)`
+			if run.err == nil || run.err.Error() != want {
+				t.Errorf("err = %v", run.err)
+			}
+			if requests := engine.Requests(); len(requests) != 0 {
+				t.Errorf("requests = %v", requests)
+			}
+		})
+	}
+}
+
+func TestCommandsThatTakeNoArgumentsRefuseThem(t *testing.T) {
+	engine := workspacesEngine(t)
+	for _, args := range [][]string{{"workspaces", "list"}, {"pools", "list"}, {"queue"}, {"tokens", "create"}, {"logout"}} {
+		run := runCLI(t, engine, append(args, "extra")...)
+		want := `unexpected argument "extra": 'coflux ` + strings.Join(args, " ") + `' takes none`
+		if run.err == nil || run.err.Error() != want {
+			t.Errorf("%v: err = %v", args, run.err)
+		}
+	}
+	if requests := engine.Requests(); len(requests) != 0 {
+		t.Errorf("requests = %v", requests)
 	}
 }
