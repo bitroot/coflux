@@ -1014,13 +1014,20 @@ lambda).
 Use --set to set field values. Values are parsed as JSON if valid, otherwise
 treated as strings.
 
+Use --from in place of --type to make it from another pool, as that one is, or
+as it was at one of its versions (see 'pools versions'), with --set and --unset
+for what's to be different. The other pool can be one that's been deleted, by
+a version it had.
+
 Examples:
   coflux pools create my-pool --type kubernetes --set image=foo:latest --set namespace=default
   coflux pools create my-pool --type docker --set image=myapp:v1 --modules mod1,mod2
   coflux pools create my-pool --type process --set directory=/app --set concurrency=5
   coflux pools create my-pool --type ecs --set cluster=workers --set taskDefinition=myapp --set region=eu-west-2 --set subnets=subnet-1
   coflux pools create my-pool --type lambda --set function=coflux-worker --set region=eu-west-2
-  coflux pools create my-pool --type ecs ... --set launchPolicy=demand --set maxWorkers=20`,
+  coflux pools create my-pool --type ecs ... --set launchPolicy=demand --set maxWorkers=20
+  coflux pools create staging --from my-pool --set image=myapp:staging --unset maxWorkers
+  coflux pools create my-pool-v7 --from my-pool@7`,
 	Args: cobra.ExactArgs(1),
 	RunE: runPoolsCreate,
 }
@@ -1048,7 +1055,10 @@ Examples:
 func init() {
 	// pools create flags
 	poolsCreateCmd.Flags().String("type", "", "Launcher type (kubernetes, docker, process, ecs, lambda)")
-	_ = poolsCreateCmd.MarkFlagRequired("type")
+	poolsCreateCmd.Flags().String("from", "", "A pool to make it from, as <name> or <name>@<version>, in place of --type")
+	poolsCreateCmd.Flags().StringArray("unset", nil, "With --from, a field to leave unset")
+	poolsCreateCmd.MarkFlagsOneRequired("type", "from")
+	poolsCreateCmd.MarkFlagsMutuallyExclusive("type", "from")
 	poolsCreateCmd.Flags().StringArray("set", nil, "Set a field value (key=value)")
 	poolsCreateCmd.Flags().StringSliceP("modules", "m", nil, "Modules to be hosted (a name covers its submodules; default: all)")
 	poolsCreateCmd.Flags().StringSlice("provides", nil, "Features that workers provide")
@@ -1397,6 +1407,32 @@ func runPoolsCreate(cmd *cobra.Command, args []string) error {
 	ops, err := collectFieldOps(cmd)
 	if err != nil {
 		return err
+	}
+
+	// From another pool, what's given is how it's to differ.
+	if from, _ := cmd.Flags().GetString("from"); from != "" {
+		source, version, err := splitPoolVersion(from)
+		if err != nil {
+			return err
+		}
+		warnings, err := client.CreatePoolFrom(cmd.Context(), workspaceID, name, source, version, applyOps(ops, true), checkFlag(cmd))
+		if err := savedPools(warnings, err); err != nil {
+			// (The engine says it's the pool to make it from that isn't there.)
+			switch {
+			case strings.HasPrefix(err.Error(), "not_found") && version > 0:
+				return fmt.Errorf("pool '%s' has no version %d", source, version)
+			case strings.HasPrefix(err.Error(), "not_found"):
+				return fmt.Errorf("pool '%s' not found", source)
+			case err.Error() == "version_deleted":
+				return fmt.Errorf("pool '%s' was deleted at version %d", source, version)
+			}
+			return err
+		}
+		fmt.Printf("Created pool '%s', from '%s'.\n", name, from)
+		return nil
+	}
+	if unset, _ := cmd.Flags().GetStringArray("unset"); len(unset) > 0 {
+		return fmt.Errorf("--unset is for a pool made from another (--from)")
 	}
 
 	// Build the pool definition

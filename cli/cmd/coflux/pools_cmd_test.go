@@ -286,7 +286,9 @@ func TestPoolsCreateRefusesWhatItCantSend(t *testing.T) {
 		args    []string
 		wantErr string
 	}{
-		{"no type", []string{"p"}, `required flag(s) "type" not set`},
+		{"no type", []string{"p"}, `at least one of the flags in the group [type from] is required`},
+		{"a type and a pool to make it from", []string{"p", "--type", "docker", "--from", "q"}, `if any flags in the group [type from] are set none of the others can be; [from type] were all set`},
+		{"something unset of nothing", []string{"p", "--type", "docker", "--unset", "image"}, `--unset is for a pool made from another (--from)`},
 		{"an unknown field", []string{"p", "--type", "docker", "--set", "colour=red"}, `unknown field "colour"`},
 		{"no value", []string{"p", "--type", "docker", "--set", "image"}, `invalid --set value "image": must be key=value`},
 		{"a bare number for a duration", []string{"p", "--type", "docker", "--set", "idleTimeout=300"}, `--set idleTimeout: invalid duration "300"`},
@@ -598,6 +600,59 @@ func TestPoolsRestorePutsAPoolBackToAVersion(t *testing.T) {
 	}
 	if len(engine.Received("POST", "/api/restore_pool")) != 0 {
 		t.Error("asked for all the same")
+	}
+}
+
+func TestPoolsCreateFromAnotherPool(t *testing.T) {
+	engine := capturedEngine(t)
+	engine.Handle("POST", "/api/create_pool", enginetest.Response{Status: http.StatusNoContent})
+	got := mustRunCLI(t, engine, "pools", "create", "staging", "--from", "gpu@7",
+		"--set", "image=app:staging", "--set", "env.A=1", "--unset", "maxWorkers", "--modules", "other")
+	if got != "Created pool 'staging', from 'gpu@7'.\n" {
+		t.Errorf("output = %q", got)
+	}
+	// What's given is sent as changes to it, as an update's are.
+	body := engine.Only("POST", "/api/create_pool").JSON(t)
+	want := map[string]any{
+		"workspaceId": capturedWorkspace,
+		"poolName":    "staging",
+		"from":        map[string]any{"poolName": "gpu", "version": 7.0},
+		"pool": map[string]any{
+			"modules":    []any{"other"},
+			"maxWorkers": nil,
+			"launcher":   map[string]any{"image": "app:staging", "env": map[string]any{"A": "1"}},
+		},
+	}
+	if !reflect.DeepEqual(body, want) {
+		t.Errorf("request = %v, want %v", body, want)
+	}
+
+	// As it is now, with nothing different.
+	engine = capturedEngine(t)
+	engine.Handle("POST", "/api/create_pool", enginetest.Response{Status: http.StatusNoContent})
+	mustRunCLI(t, engine, "pools", "create", "copy", "--from", "gpu", "--no-check")
+	body = engine.Only("POST", "/api/create_pool").JSON(t)
+	if !reflect.DeepEqual(body["from"], map[string]any{"poolName": "gpu"}) || body["check"] != false {
+		t.Errorf("request = %v", body)
+	}
+
+	refusals := []struct {
+		from   string
+		status int
+		body   map[string]any
+		want   string
+	}{
+		{"gpu", http.StatusNotFound, map[string]any{"error": "not_found", "details": map[string]any{"from": "not_found"}}, "pool 'gpu' not found"},
+		{"gpu@7", http.StatusNotFound, map[string]any{"error": "not_found", "details": map[string]any{"from": "not_found"}}, "pool 'gpu' has no version 7"},
+		{"gpu@7", http.StatusConflict, map[string]any{"error": "version_deleted"}, "pool 'gpu' was deleted at version 7"},
+		{"gpu", http.StatusConflict, map[string]any{"error": "already_exists"}, "already_exists"},
+	}
+	for _, tt := range refusals {
+		engine = capturedEngine(t)
+		engine.Fail("POST", "/api/create_pool", tt.status, tt.body)
+		if run := runCLI(t, engine, "pools", "create", "copy", "--from", tt.from); run.err == nil || run.err.Error() != tt.want {
+			t.Errorf("err = %v, want %s", run.err, tt.want)
+		}
 	}
 }
 

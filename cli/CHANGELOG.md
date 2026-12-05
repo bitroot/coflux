@@ -19,6 +19,7 @@ Enhancements:
 - Adds `pools drain` and `pools undrain`, for one of a pool's workers.
 - Shows whether each pool is disabled in `pools list` and `pools get`.
 - Adds `pools versions`, which lists a pool's versions with who made each and what it changed, and `pools restore <name>@<version>`, which puts a pool back to how it was at one (and makes a deleted pool again). `pools get` and `pools export --only` take `<name>@<version>` for a pool as it was.
+- Adds `--from` to `pools create`, for a pool made from another, as it is or as it was at a version (`--from mypool@7`), with `--set` and `--unset` for what's to be different.
 - Adds `pools restart`, which replaces a pool's workers, for a change made where the pool doesn't say (a new image under the same tag, a task definition's new revision, a function's new code).
 - Shows the version of its pool each worker was launched from in `pools workers`, the pool's own in `pools get`, and a worker that's draining as such.
 

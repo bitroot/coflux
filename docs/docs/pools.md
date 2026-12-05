@@ -676,6 +676,14 @@ A pool that's managed with `coflux pools import` is put back to what its file
 says the next time that's applied, so a restore there is for now, and the file
 is what to change for good.
 
+A new pool can be made from another, as that one is or as it was at a version,
+with whatever's to be different about it:
+
+```bash
+coflux pools create staging --from mypool --set image=myorg/myapp:staging --unset maxWorkers
+coflux pools create mypool-old --from mypool@2
+```
+
 ### Draining workers
 
 A worker that's draining is given no more work, and once it has finished what

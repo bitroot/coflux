@@ -202,7 +202,7 @@ All manifest commands accept `--adapter` to specify the adapter command. `discov
 |---------|-------------|
 | `pools list` | List pools |
 | `pools get <name>` | Get pool configuration |
-| `pools create <name>` | Create a pool |
+| `pools create <name>` | Create a pool, of a type (`--type`) or from another pool, as it is or as it was at a version (`--from <name>[@<version>]`, with `--set` and `--unset` for what's different) |
 | `pools update <name>` | Update a pool |
 | `pools delete <name>` | Delete a pool |
 | `pools disable <name>` | Disable a pool (drain workers) |

@@ -434,6 +434,22 @@ func (c *Client) CreatePool(ctx context.Context, workspaceID, poolName string, p
 	}, check)
 }
 
+// CreatePoolFrom creates a pool from another: as that one is, or as it was at
+// a version (if one's given, not zero), with a patch applied to it as
+// UpdatePool applies one.
+func (c *Client) CreatePoolFrom(ctx context.Context, workspaceID, poolName, from string, version int, patch any, check bool) ([]PoolSaveWarning, error) {
+	source := map[string]any{"poolName": from}
+	if version > 0 {
+		source["version"] = version
+	}
+	return c.savePools(ctx, "/api/create_pool", map[string]any{
+		"workspaceId": workspaceID,
+		"poolName":    poolName,
+		"from":        source,
+		"pool":        patch,
+	}, check)
+}
+
 // UpdatePool changes a pool, or deletes it (a nil pool)
 func (c *Client) UpdatePool(ctx context.Context, workspaceID, poolName string, pool any, check bool) ([]PoolSaveWarning, error) {
 	return c.savePools(ctx, "/api/update_pool", map[string]any{
