@@ -227,7 +227,9 @@ class TestPoolLifecycle:
         without launching one, and one that couldn't fails as a launch would.
         It's made as a pool is saved, too, and one that fails isn't."""
         host = pool_env["host"]
-        _create_pool(pool_env, "test-pool", adapter=_adapter(pool_env), modules=["test"])
+        _create_pool(
+            pool_env, "test-pool", adapter=_adapter(pool_env), modules=["test"]
+        )
         check = cli.pools_check("test-pool", host=host)
         assert check["ok"] is True, check
         assert check["detail"]
