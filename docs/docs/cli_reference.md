@@ -209,7 +209,7 @@ All manifest commands accept `--adapter` to specify the adapter command. `discov
 | `pools enable <name>` | Re-enable a pool |
 | `pools restart <name>` | Replace a pool's workers: each is drained, and others launched as there's work |
 | `pools check <name>` | Check that a pool can launch workers, without launching one. Exits with an error if a launch would fail |
-| `pools launches <pool> [worker-id]` | View launched workers (`--watch`) |
+| `pools workers <pool> [worker-id]` | View a pool's workers (`--watch`) |
 | `pools drain <pool> <worker-id>` | Drain a worker: no new work, and stopped once it's finished |
 | `pools undrain <pool> <worker-id>` | Put a drained worker back into service, if it hasn't been asked to stop |
 | `pools export` | Export pool configs as TOML (`-o`, `--only`) |

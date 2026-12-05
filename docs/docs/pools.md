@@ -579,11 +579,11 @@ coflux pools update mypool --set image=myorg/myapp:v2
 # Check that the pool can launch workers, without launching one
 coflux pools check mypool
 
-# View launched workers
-coflux pools launches mypool
+# View a pool's workers
+coflux pools workers mypool
 
-# Watch launches in real-time
-coflux pools launches mypool --watch
+# Watch them in real-time
+coflux pools workers mypool --watch
 
 # Drain one worker (no new work; stops once it's finished), and undo that
 coflux pools drain mypool <worker-id>
@@ -623,7 +623,7 @@ family, or new code for a Lambda function. The engine can't see those, so say
 so with `coflux pools restart`, which replaces the pool's workers the same way.
 
 Either way, register the modules again if what they define has changed
-(`coflux manifests register`). `coflux pools launches` shows the version of
+(`coflux manifests register`). `coflux pools workers` shows the version of
 the pool each worker was launched from, and `coflux pools get` the version the
 pool is at.
 
@@ -659,7 +659,7 @@ Where that's a worker, it says why none has taken it:
 | a worker with room | Workers started by hand host it, and all are busy |
 
 A pool that's failing says so in `coflux pools list` and `coflux pools get`,
-and `coflux pools launches mypool <worker-id>` shows what a failed worker
+and `coflux pools workers mypool <worker-id>` shows what a failed worker
 printed. Changing or enabling a pool tries it again at once, rather than
 leaving it to wait out its backoff.
 

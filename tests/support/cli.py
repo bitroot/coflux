@@ -274,8 +274,8 @@ def pools_delete(name, host=None, workspace="default"):
     _coflux("pools", "delete", name, host=host, workspace=workspace, output=None)
 
 
-def pools_launches(name, host=None, workspace="default"):
-    result = _coflux("pools", "launches", name, host=host, workspace=workspace)
+def pools_workers(name, host=None, workspace="default"):
+    result = _coflux("pools", "workers", name, host=host, workspace=workspace)
     return json.loads(result.stdout)
 
 

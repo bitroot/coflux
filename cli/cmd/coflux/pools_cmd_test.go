@@ -463,7 +463,7 @@ func TestPoolsCheckFailsWithTheErrorALaunchWouldHave(t *testing.T) {
 	}
 }
 
-func launchesEngine(t *testing.T) *enginetest.Engine {
+func workersEngine(t *testing.T) *enginetest.Engine {
 	engine := capturedEngine(t)
 	engine.Topic("workspaces/"+capturedWorkspace+"/pools/gpu", map[string]any{
 		"pool": fixture(t, "pool")["pool"],
@@ -477,9 +477,9 @@ func launchesEngine(t *testing.T) *enginetest.Engine {
 	return engine
 }
 
-func TestPoolsLaunchesListsWorkersNewestFirst(t *testing.T) {
-	engine := launchesEngine(t)
-	got := lines(plainText(mustRunCLI(t, engine, "pools", "launches", "gpu")))
+func TestPoolsWorkersListsNewestFirst(t *testing.T) {
+	engine := workersEngine(t)
+	got := lines(plainText(mustRunCLI(t, engine, "pools", "workers", "gpu")))
 	want := []string{
 		"2026-11-29 20:38:21 UTC  Wrun  v3  ◆ Running",
 		"2026-11-29 20:37:31 UTC  Wout  v2  ◆ Draining",
@@ -491,7 +491,7 @@ func TestPoolsLaunchesListsWorkersNewestFirst(t *testing.T) {
 	}
 
 	var workers map[string]any
-	if err := json.Unmarshal([]byte(mustRunCLI(t, engine, "pools", "launches", "gpu", "-o", "json")), &workers); err != nil {
+	if err := json.Unmarshal([]byte(mustRunCLI(t, engine, "pools", "workers", "gpu", "-o", "json")), &workers); err != nil {
 		t.Fatal(err)
 	}
 	if len(workers) != 4 {
@@ -499,14 +499,14 @@ func TestPoolsLaunchesListsWorkersNewestFirst(t *testing.T) {
 	}
 
 	engine = poolsEngine(t)
-	if got := plainText(mustRunCLI(t, engine, "pools", "launches", "gpu")); got != "No launches.\n" {
+	if got := plainText(mustRunCLI(t, engine, "pools", "workers", "gpu")); got != "No workers.\n" {
 		t.Errorf("output = %q", got)
 	}
 }
 
-func TestPoolsLaunchesShowsOneWorker(t *testing.T) {
-	engine := launchesEngine(t)
-	got := plainText(mustRunCLI(t, engine, "pools", "launches", "gpu", "Wbad"))
+func TestPoolsWorkersShowsOne(t *testing.T) {
+	engine := workersEngine(t)
+	got := plainText(mustRunCLI(t, engine, "pools", "workers", "gpu", "Wbad"))
 	want := "Status:         ✗ Failed  no image\n" +
 		"Starting at:    2026-11-29 20:36:40 UTC\n" +
 		"Deactivated at: 2026-11-29 20:36:42 UTC\n" +
@@ -515,7 +515,7 @@ func TestPoolsLaunchesShowsOneWorker(t *testing.T) {
 		t.Errorf("output:\n%s\nwant:\n%s", got, want)
 	}
 
-	got = plainText(mustRunCLI(t, engine, "pools", "launches", "gpu", "Wold"))
+	got = plainText(mustRunCLI(t, engine, "pools", "workers", "gpu", "Wold"))
 	want = "Status:         ◇ Stopped\n" +
 		"Starting at:    2026-11-29 20:35:00 UTC\n" +
 		"Started at:     2026-11-29 20:35:01 UTC\n" +
@@ -527,7 +527,7 @@ func TestPoolsLaunchesShowsOneWorker(t *testing.T) {
 		t.Errorf("output:\n%s\nwant:\n%s", got, want)
 	}
 
-	got = plainText(mustRunCLI(t, engine, "pools", "launches", "gpu", "Wout"))
+	got = plainText(mustRunCLI(t, engine, "pools", "workers", "gpu", "Wout"))
 	want = "Status:         ◆ Draining\n" +
 		"Starting at:    2026-11-29 20:37:30 UTC\n" +
 		"Started at:     2026-11-29 20:37:31 UTC\n" +
@@ -539,11 +539,25 @@ func TestPoolsLaunchesShowsOneWorker(t *testing.T) {
 		t.Errorf("output:\n%s\nwant:\n%s", got, want)
 	}
 
-	if run := runCLI(t, engine, "pools", "launches", "gpu", "Wnone"); run.err == nil || run.err.Error() != "worker 'Wnone' not found" {
+	if run := runCLI(t, engine, "pools", "workers", "gpu", "Wnone"); run.err == nil || run.err.Error() != "worker 'Wnone' not found" {
 		t.Errorf("err = %v", run.err)
 	}
-	if run := runCLI(t, engine, "pools", "launches", "other"); run.err == nil || run.err.Error() != "pool 'other' not found" {
+	if run := runCLI(t, engine, "pools", "workers", "other"); run.err == nil || run.err.Error() != "pool 'other' not found" {
 		t.Errorf("err = %v", run.err)
+	}
+}
+
+func TestPoolsLaunchesStillWorksWithAWarning(t *testing.T) {
+	engine := workersEngine(t)
+	run := runCLI(t, engine, "pools", "launches", "gpu")
+	if run.err != nil || run.stdout != mustRunCLI(t, engine, "pools", "workers", "gpu") {
+		t.Errorf("run = %+v", run)
+	}
+	if !strings.Contains(run.stderr, "'coflux pools launches' is deprecated; use 'coflux pools workers'") {
+		t.Errorf("stderr = %q", run.stderr)
+	}
+	if run := runCLI(t, engine, "pools", "workers", "gpu"); run.stderr != "" {
+		t.Errorf("stderr = %q", run.stderr)
 	}
 }
 

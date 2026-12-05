@@ -187,7 +187,7 @@ def _wait_for_worker(host, pool_name, predicate, timeout=30):
     deadline = time.time() + timeout
     workers = {}
     while time.time() < deadline:
-        workers = cli.pools_launches(pool_name, host=host)
+        workers = cli.pools_workers(pool_name, host=host)
         for worker in workers.values():
             if predicate(worker):
                 return worker
@@ -229,7 +229,7 @@ class TestPoolLifecycle:
         check = cli.pools_check("test-pool", host=host)
         assert check["ok"] is True, check
         assert check["detail"]
-        assert cli.pools_launches("test-pool", host=host) == {}
+        assert cli.pools_workers("test-pool", host=host) == {}
 
         if pool_env["launcher"] == "process":
             cli.pools_create(
@@ -328,8 +328,8 @@ class TestPoolModules:
         result_b = poll_result(resp_b["runId"], host, timeout=_RESULT_TIMEOUT)
         assert result_b["value"]["data"] == "from_b"
 
-        launches = cli.pools_launches("test-pool", host=host)
-        assert len(launches) == 1
+        workers = cli.pools_workers("test-pool", host=host)
+        assert len(workers) == 1
 
 
 class TestPoolSecrets:

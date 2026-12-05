@@ -16,7 +16,7 @@ Enhancements:
 - Adds `pools drain` and `pools undrain`, for one of a pool's workers.
 - Shows whether each pool is disabled in `pools list` and `pools get`.
 - Adds `pools restart`, which replaces a pool's workers, for a change made where the pool doesn't say (a new image under the same tag, a task definition's new revision, a function's new code).
-- Shows the version of its pool each worker was launched from in `pools launches`, the pool's own in `pools get`, and a worker that's draining as such.
+- Shows the version of its pool each worker was launched from in `pools workers`, the pool's own in `pools get`, and a worker that's draining as such.
 
 Changes:
 
@@ -25,6 +25,7 @@ Changes:
 - Addresses a project by its host alone. `--project`, and `project` in `coflux.toml`, are removed.
 - Takes durations as durations: `submit --delay 30s`, and `flush_interval = "500ms"` in `coflux.toml`. A bare number is no longer accepted.
 - Follows the engine's renamed duration fields. A CLI of this version needs an engine of this version.
+- Renames `pools launches` to `pools workers`. The old name still works, with a warning.
 - Renames the pool fields `serverHost` and `serverSecure` to `engineHost` and `engineSecure`. The old names are still accepted.
 - Keeps a login for each Studio, and sends a device token only to the Studio that gave it. `logout` has Studio revoke the token (`--all` for every Studio). An existing login is kept.
 - Finds the team from the host when authenticating through Studio, where just one of your teams has a project there.
@@ -53,7 +54,7 @@ Fixes:
 - Passes on an awaited execution that was abandoned or crashed, rather than reporting a select error.
 - Cleans up executor processes that have finished, which were left as zombies holding file descriptors.
 - Sets a Kubernetes pool's resource limits with `--set resources.limits.memory=2Gi`, which was kept under a name with a dot in it and never applied.
-- Shows the settings `pools get` left out (a Kubernetes pool's CA certificate, resources, labels, annotations and the rest, and a Docker pool's network mode), and a worker's session, execution count and what its launcher last said of it in `pools launches`.
+- Shows the settings `pools get` left out (a Kubernetes pool's CA certificate, resources, labels, annotations and the rest, and a Docker pool's network mode), and a worker's session, execution count and what its launcher last said of it in `pools workers`.
 - Lists a new pool's modules in the plan `pools import` prints.
 - Keeps a value set under `env`, `labels`, `annotations` or `nodeSelector` as text (`--set env.PORT=8080`), which was sent as a number or a boolean when it looked like one, and refused.
 - Says a deleted pool isn't found in `pools get`, rather than printing an empty one.

@@ -64,7 +64,7 @@ Then deploy, pointing the workers at the tunnel:
   --set engineHost=<something>.trycloudflare.com --set engineSecure=true
 
 coflux submit lambda_demo/fan_out 10
-coflux pools launches lambda --watch
+coflux pools workers lambda --watch
 ```
 
 `nap` shows what happens to work that would outlast the function: with a

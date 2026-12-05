@@ -34,7 +34,8 @@ func init() {
 	poolsCmd.AddCommand(poolsCreateCmd)
 	poolsCmd.AddCommand(poolsUpdateCmd)
 	poolsCmd.AddCommand(poolsDeleteCmd)
-	poolsCmd.AddCommand(poolsLaunchesCmd)
+	poolsCmd.AddCommand(newPoolsWorkersCmd("workers"))
+	poolsCmd.AddCommand(newPoolsWorkersCmd("launches"))
 	poolsCmd.AddCommand(poolsDisableCmd)
 	poolsCmd.AddCommand(poolsEnableCmd)
 	poolsCmd.AddCommand(poolsRestartCmd)
@@ -373,39 +374,56 @@ func printSettingLines(prefix string, settings map[string]any) {
 	}
 }
 
-// pools launches
-var poolsLaunchesWatch bool
+// pools workers (and the deprecated pools launches)
+var poolsWorkersWatch bool
 
-var poolsLaunchesCmd = &cobra.Command{
-	Use:   "launches <pool> [worker-id]",
-	Short: "Show pool launches",
-	Long: `Show launches for a pool. Without a worker ID, lists all workers.
-With a worker ID, shows details for that specific launch.
+func newPoolsWorkersCmd(use string) *cobra.Command {
+	cmd := &cobra.Command{
+		Use:   use + " <pool> [worker-id]",
+		Short: "Show a pool's workers",
+		Long: `Show a pool's workers, newest first, including those that have stopped or
+failed to start. With a worker ID, shows the details of that worker.
 
 Use --watch to stream live updates.`,
-	Args: cobra.RangeArgs(1, 2),
-	RunE: runPoolsLaunches,
+		Args: cobra.RangeArgs(1, 2),
+		RunE: runPoolsWorkers,
+	}
+	cmd.Flags().BoolVar(&poolsWorkersWatch, "watch", false, "Watch for changes")
+
+	if use == "launches" {
+		cmd.Hidden = true
+		cmd.Short = "Deprecated: use 'coflux pools workers'"
+		cmd.SetHelpFunc(func(c *cobra.Command, args []string) {
+			warnLaunchesCommand()
+			c.Parent().HelpFunc()(c, args)
+		})
+	}
+	return cmd
 }
 
-func init() {
-	poolsLaunchesCmd.Flags().BoolVar(&poolsLaunchesWatch, "watch", false, "Watch for changes")
+func warnLaunchesCommand() {
+	fmt.Fprintln(os.Stderr, "warning: 'coflux pools launches' is deprecated; use 'coflux pools workers'")
 }
 
-func runPoolsLaunches(cmd *cobra.Command, args []string) error {
+func runPoolsWorkers(cmd *cobra.Command, args []string) error {
+	if cmd.Name() == "launches" {
+		warnLaunchesCommand()
+	}
+
 	poolName := args[0]
 
 	if len(args) == 2 {
-		return runPoolsLaunchDetail(cmd, poolName, args[1])
+		return runPoolsWorkerDetail(cmd, poolName, args[1])
 	}
 
-	if poolsLaunchesWatch {
-		return runPoolsLaunchFollow(cmd, poolName)
+	if poolsWorkersWatch {
+		return runPoolsWorkerFollow(cmd, poolName)
 	}
 
-	return runPoolsLaunchList(cmd, poolName)
+	return runPoolsWorkerList(cmd, poolName)
 }
 
-func runPoolsLaunchList(cmd *cobra.Command, poolName string) error {
+func runPoolsWorkerList(cmd *cobra.Command, poolName string) error {
 	workspace, err := requireWorkspace()
 	if err != nil {
 		return err
@@ -438,7 +456,7 @@ func runPoolsLaunchList(cmd *cobra.Command, poolName string) error {
 	return nil
 }
 
-func runPoolsLaunchFollow(cmd *cobra.Command, poolName string) error {
+func runPoolsWorkerFollow(cmd *cobra.Command, poolName string) error {
 	workspace, err := requireWorkspace()
 	if err != nil {
 		return err
@@ -503,13 +521,13 @@ func buildWorkerRows(workers map[string]any) []workerRow {
 func renderWorkerLines(data map[string]any) []string {
 	workers, _ := data["workers"].(map[string]any)
 	if workers == nil {
-		return []string{colorDim + "No launches." + colorReset}
+		return []string{colorDim + "No workers." + colorReset}
 	}
 
 	rows := buildWorkerRows(workers)
 
 	if len(rows) == 0 {
-		return []string{colorDim + "No launches." + colorReset}
+		return []string{colorDim + "No workers." + colorReset}
 	}
 
 	var lines []string
@@ -594,7 +612,7 @@ func formatWorkerStatus(status string) string {
 	}
 }
 
-func runPoolsLaunchDetail(cmd *cobra.Command, poolName, workerID string) error {
+func runPoolsWorkerDetail(cmd *cobra.Command, poolName, workerID string) error {
 	workspace, err := requireWorkspace()
 	if err != nil {
 		return err
@@ -1325,7 +1343,7 @@ what it's running, it's asked to stop. The pool launches another worker if
 there's work waiting for one.
 
 Until the worker has been asked to stop, 'pools undrain' puts it back into service.
-Worker IDs are listed by 'pools launches'.`,
+Worker IDs are listed by 'pools workers'.`,
 	Args: cobra.ExactArgs(2),
 	RunE: func(cmd *cobra.Command, args []string) error {
 		return runPoolsChangeWorker(cmd, args, (*api.Client).DrainWorker, "Draining")
