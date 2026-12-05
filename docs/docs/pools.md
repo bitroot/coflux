@@ -255,7 +255,8 @@ Some engines have an identity of another kind: they sign tokens of their
 own, as an OpenID Connect issuer, which AWS exchanges for a role's
 credentials. Each project on Coflux Cloud is one, at its own host, and
 the pool dialog in Studio shows the details below for the project and
-pool. A pool that names a `roleArn` and no `credentialsSecrets` then has
+pool, as does `coflux pools get` (the issuer, audience and subject, under
+"Identity"). A pool that names a `roleArn` and no `credentialsSecrets` then has
 its role assumed with a token, so there's no key to store or replace:
 
 ```bash

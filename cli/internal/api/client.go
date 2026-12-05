@@ -127,6 +127,19 @@ func (c *Client) WantsToken(ctx context.Context) bool {
 	return resp.StatusCode == http.StatusUnauthorized
 }
 
+// IdentityIssuer is where the engine issues tokens from, as an OpenID Connect
+// issuer, for a pool's role to trust. It's empty for an engine that doesn't
+// issue any (or, before 0.13, doesn't say).
+func (c *Client) IdentityIssuer(ctx context.Context) (string, error) {
+	var result struct {
+		IdentityIssuer string `json:"identityIssuer"`
+	}
+	if err := c.get(ctx, "/api/discover", nil, &result); err != nil {
+		return "", err
+	}
+	return result.IdentityIssuer, nil
+}
+
 // NewClient creates a new API client
 func NewClient(host string, secure bool, token string) *Client {
 	scheme := "http"

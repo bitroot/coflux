@@ -310,6 +310,7 @@ func runPoolsGet(cmd *cobra.Command, args []string) error {
 		if externalID := getString(launcher, "roleExternalId"); externalID != "" {
 			fmt.Printf("Role external ID: %s\n", externalID)
 		}
+		printIdentity(cmd.Context(), client, launcher, workspace, name)
 		if endpoint := getString(launcher, "endpoint"); endpoint != "" {
 			fmt.Printf("Endpoint: %s\n", endpoint)
 		}
@@ -335,6 +336,31 @@ func runPoolsGet(cmd *cobra.Command, args []string) error {
 	}
 
 	return nil
+}
+
+// awsAudience is whom the engine's tokens for AWS are addressed to.
+const awsAudience = "sts.amazonaws.com"
+
+// printIdentity prints whom the engine's tokens say a pool is, where its role
+// would be assumed with one: an ECS or Lambda pool with no credentials of its
+// own, on an engine that signs tokens. It's what the role's trust policy is
+// written against, so it's shown before there's a role as well.
+func printIdentity(ctx context.Context, client *api.Client, launcher map[string]any, workspace, pool string) {
+	if t := getString(launcher, "type"); t != "ecs" && t != "lambda" {
+		return
+	}
+	if _, ok := launcher["credentialsSecrets"].(map[string]any); ok {
+		return
+	}
+	// Left out if the engine can't be asked: the pool is still the pool.
+	issuer, err := client.IdentityIssuer(ctx)
+	if err != nil || issuer == "" {
+		return
+	}
+	fmt.Printf("Identity:\n")
+	fmt.Printf("  Issuer: %s\n", issuer)
+	fmt.Printf("  Audience: %s\n", awsAudience)
+	fmt.Printf("  Subject: workspace:%s:pool:%s\n", workspace, pool)
 }
 
 // describeFailing says how a pool's launches are failing: how many in a row,

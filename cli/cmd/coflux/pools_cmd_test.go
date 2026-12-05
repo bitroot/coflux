@@ -119,6 +119,47 @@ func TestPoolsGetShowsThePoolsConfiguration(t *testing.T) {
 	}
 }
 
+func TestPoolsGetShowsTheIdentityARoleIsAssumedWith(t *testing.T) {
+	pool := func(launcher map[string]any) map[string]any {
+		return map[string]any{"pool": map[string]any{"launcher": launcher}}
+	}
+	identity := "Identity:\n" +
+		"  Issuer: https://abc234.cflx.io\n" +
+		"  Audience: sts.amazonaws.com\n" +
+		"  Subject: workspace:default:pool:"
+	tests := []struct {
+		name     string
+		launcher map[string]any
+		issuer   any
+		want     bool
+	}{
+		{"with a role", map[string]any{"type": "ecs", "roleArn": "arn:r"}, "https://abc234.cflx.io", true},
+		{"before there's a role", map[string]any{"type": "lambda", "function": "fn"}, "https://abc234.cflx.io", true},
+		{"with credentials of its own", map[string]any{"type": "ecs", "roleArn": "arn:r", "credentialsSecrets": map[string]any{"accessKeyId": "a", "secretAccessKey": "b"}}, "https://abc234.cflx.io", false},
+		{"on an engine with no identity", map[string]any{"type": "ecs", "roleArn": "arn:r"}, nil, false},
+		{"of another type", map[string]any{"type": "docker", "image": "i"}, "https://abc234.cflx.io", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			engine := capturedEngine(t)
+			engine.Topic("workspaces/"+capturedWorkspace+"/pools/p", pool(tt.launcher))
+			engine.Reply("GET", "/api/discover", map[string]any{"identityIssuer": tt.issuer})
+			got := mustRunCLI(t, engine, "pools", "get", "p")
+			if strings.Contains(got, identity+"p\n") != tt.want {
+				t.Errorf("output:\n%s", got)
+			}
+		})
+	}
+
+	// An engine that can't be asked leaves it out, and the pool is still shown.
+	engine := capturedEngine(t)
+	engine.Topic("workspaces/"+capturedWorkspace+"/pools/p", pool(map[string]any{"type": "ecs", "roleArn": "arn:r"}))
+	engine.Fail("GET", "/api/discover", http.StatusInternalServerError, map[string]any{"error": "broken"})
+	if got := mustRunCLI(t, engine, "pools", "get", "p"); got != "Modules: (all)\nLauncher: ecs\nRole ARN: arn:r\n" {
+		t.Errorf("output:\n%s", got)
+	}
+}
+
 func TestPoolsGetShowsEveryLauncherSetting(t *testing.T) {
 	engine := capturedEngine(t)
 	engine.Topic("workspaces/"+capturedWorkspace+"/pools/many", map[string]any{"pool": map[string]any{
