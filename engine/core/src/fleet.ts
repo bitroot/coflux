@@ -846,11 +846,31 @@ export type PoolCheck = { warnings: CheckWarning[] } & (
   | { result: CheckResult }
 );
 
-// Undefined for a pool there isn't. The key changes with the pool, so that a
-// result is only for the pool as it was checked.
+// Undefined for a pool there isn't.
 export function poolCheck(state: State, workspaceId: number, name: string): PoolCheck | undefined {
   const pool = state.pools.get(workspaceId)?.get(name);
-  if (!pool) return undefined;
+  return pool && definitionCheck(state, workspaceId, name, pool.definition, pool.disabled);
+}
+
+// The check of a pool as it is, or as a save would leave it. The key changes
+// with the definition, so that a result is only for the pool as it was checked.
+export function definitionCheck(
+  state: State,
+  workspaceId: number,
+  name: string,
+  definition: Obj,
+  disabled: boolean,
+): PoolCheck {
+  const pool: Pool = {
+    workspaceId,
+    name,
+    version: 0,
+    definition,
+    disabled,
+    launches: {},
+    launchedAt: null,
+    undeclared: new Map(),
+  };
   const warnings = checkWarnings(state, pool);
   const resolved = resolveLauncher(state, workspaceId, name, launcherOf(pool));
   if ("error" in resolved) {

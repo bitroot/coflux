@@ -1,4 +1,4 @@
-import { type HttpRequest, type HttpResponse, failure, json, operation } from "./api.ts";
+import { type HttpRequest, type HttpResponse, failure, json, operation, poolChecksNeeded } from "./api.ts";
 import {
   type Access,
   type Principal,
@@ -987,13 +987,23 @@ const READ_ONLY = new Set([
 
 // A pool check is answered from what its launcher said, which only the host
 // can ask, so it's asked for here, for a pool the caller may see that has no
-// result waiting. One that can't get as far as asking is answered without.
+// result waiting. One that can't get as far as asking is answered without. So
+// are the checks of what a save would leave pools as, before it's made.
 function checkNeeds(state: State, request: HttpRequest, access: Access): Need[] {
-  if (request.method !== "POST" || request.path !== "/api/check_pool") return [];
+  if (request.method !== "POST" || !request.path.startsWith("/api/")) return [];
   if (access.type === "session") return [];
   const body = parseBody(request.body);
   const workspace = body && liveWorkspace(state, body["workspaceId"]);
   if (!workspace || !coversAny(access.workspaces, workspace.name)) return [];
+  if (request.path !== "/api/check_pool") {
+    const ifMatch = request.headers["if-match"]?.trim().replace(/^"|"$/g, "") ?? null;
+    const operation = request.path.slice("/api/".length);
+    return poolChecksNeeded(state, operation, body, ifMatch).map((check) => ({
+      type: "check",
+      key: check.key,
+      ...check.request,
+    }));
+  }
   const name = body["poolName"];
   const check = typeof name === "string" ? poolCheck(state, workspace.id, name) : undefined;
   if (!check || !("key" in check) || state.checks.has(check.key)) return [];

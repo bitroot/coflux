@@ -8,10 +8,13 @@
 
 import { principalJson } from "./auth.ts";
 import {
+  type PoolCheck,
+  definitionCheck,
   forgetFailures,
   poolFailing,
   refreshPool,
   retireWorkers,
+  takeCheck,
   workersValue,
 } from "./fleet.ts";
 import { sha256 } from "./hash.ts";
@@ -641,6 +644,95 @@ type Workspace = { id: number; name: string };
 // as `invalid`, in the shape a parse gives.
 export type PoolError = { status: number; error: string; details?: Json } | { invalid: Json };
 
+// Checking before saving
+//
+// A save that would have a pool launch something else takes its workers out
+// of service for ones that have yet to be launched. So its launcher is asked
+// first whether it could launch the pool as it would be left, and a save that
+// it couldn't is refused, with nothing changed. That's for a pool that's new,
+// or enabled again, or whose workers the save would replace; not one that's
+// disabled, or has no launcher, which launches nothing.
+//
+// Only the host can ask a launcher, and it has to before the request, so a
+// save is gone through twice: once to find what it would leave to be asked
+// about (see `prefetch`), and then to be made, with the answers.
+
+// Settles the pools a save is about to leave that are worth asking about: an
+// error stops the save, before anything's changed. Every save goes through
+// it, with none to ask about if that's so, which is what keeps one that's
+// only being gone through from being made.
+export type Gate = (workspace: Workspace, pools: [string, Obj][]) => PoolError | null;
+
+// A save that isn't to be checked.
+export const unchecked: Gate = () => null;
+
+// What a check says that leaves it open whether a launch would work: the
+// launcher couldn't be reached, or wouldn't say. A save isn't held up by that.
+const UNSETTLED = new Set([
+  "launch_request_failed",
+  "launch_throttled",
+  "launch_server_error",
+  "launch_api_error",
+  "check_crashed",
+]);
+
+// What there is to say of a pool that's saved all the same: that it couldn't be
+// checked (`check_unavailable`), with the error if its launcher gave one.
+export type SaveWarning = { pool: string; code: string; error?: string; detail?: string };
+
+// For finding the checks a save needs, by going as far as it would without
+// making it: each that has no result waiting is added to `needs`.
+export function checksNeeded(
+  state: State,
+  needs: Extract<PoolCheck, { key: string }>[],
+): Gate {
+  return (workspace, pools) => {
+    for (const [name, pool] of pools) {
+      const check = definitionCheck(state, workspace.id, name, pool, false);
+      if ("key" in check && !state.checks.has(check.key)) needs.push(check);
+    }
+    return { status: 0, error: "unsaved" };
+  };
+}
+
+// For making a save: refused if a launcher says a pool wouldn't launch, with
+// what each said, and otherwise let through, with anything worth saying of it
+// added to `warnings`.
+export function checksPassed(state: State, warnings: SaveWarning[]): Gate {
+  return (workspace, pools) => {
+    const failed: Obj = {};
+    const found: SaveWarning[] = [];
+    for (const [name, pool] of pools) {
+      const check = definitionCheck(state, workspace.id, name, pool, false);
+      const result = "result" in check ? check.result : takeCheck(state, check.key);
+      if (!result) {
+        found.push({ pool: name, code: "check_unavailable" });
+      } else if (!result.ok && UNSETTLED.has(result.error)) {
+        const detail = result.detail ? { detail: result.detail } : {};
+        found.push({ pool: name, code: "check_unavailable", error: result.error, ...detail });
+      } else if (!result.ok) {
+        failed[name] = { error: result.error, detail: result.detail ?? null };
+      }
+    }
+    if (Object.keys(failed).length > 0) {
+      return { status: 422, error: "check_failed", details: { pools: failed } };
+    }
+    warnings.push(...found);
+    return null;
+  };
+}
+
+// Whether a pool would launch anything, as it's defined.
+const launches = (pool: Obj): boolean => isObj(pool["launcher"]);
+
+// Whether saving a pool as this would have it launch something else: it's
+// new, or its workers would be replaced. Not if it's disabled.
+function relaunches(row: PoolRow | undefined, pool: Obj): boolean {
+  if (!launches(pool)) return false;
+  if (!row) return true;
+  return row.disabled === 0 && startedWith(readDefinition(row.definition)) !== startedWith(pool);
+}
+
 const secretsNotFound = (names: string[]): PoolError => ({
   status: 400,
   error: "secrets_not_found",
@@ -652,10 +744,13 @@ export function createPool(
   workspace: Workspace,
   name: string,
   pool: Obj,
+  gate: Gate,
 ): PoolError | null {
   const missing = missingSecrets(state, workspace.name, pool);
   if (missing.length > 0) return secretsNotFound(missing);
   if (poolRow(state, workspace.id, name)) return { status: 409, error: "already_exists" };
+  const refused = gate(workspace, relaunches(undefined, pool) ? [[name, pool]] : []);
+  if (refused) return refused;
   save(state, workspace.id, name, pool);
   return null;
 }
@@ -667,10 +762,13 @@ export function updatePool(
   workspace: Workspace,
   name: string,
   patch: Obj | null,
+  gate: Gate,
 ): PoolError | null {
   const row = poolRow(state, workspace.id, name);
   if (!row) return { status: 404, error: "not_found" };
   if (patch === null) {
+    const refused = gate(workspace, []);
+    if (refused) return refused;
     deletePool(state, workspace.id, name);
     return null;
   }
@@ -683,23 +781,30 @@ export function updatePool(
   const pool = parsed.ok;
   const missing = missingSecrets(state, workspace.name, pool);
   if (missing.length > 0) return secretsNotFound(missing);
-  if (canonical(pool) !== row.definition) save(state, workspace.id, name, pool);
+  if (canonical(pool) === row.definition) return null;
+  const refused = gate(workspace, relaunches(row, pool) ? [[name, pool]] : []);
+  if (refused) return refused;
+  save(state, workspace.id, name, pool);
   return null;
 }
 
+// A pool that's enabled is asked about as a new one is: it's about to launch.
 export function setPoolEnabled(
   state: State,
-  workspaceId: number,
+  workspace: Workspace,
   name: string,
   enabled: boolean,
-): boolean {
-  const row = poolRow(state, workspaceId, name);
-  if (!row) return false;
-  if ((row.disabled === 0) !== enabled) {
-    savePool(state, workspaceId, name, row.definition, !enabled);
-    if (enabled) forgetFailures(state, workspaceId, name);
-  }
-  return true;
+  gate: Gate,
+): PoolError | null {
+  const row = poolRow(state, workspace.id, name);
+  if (!row) return { status: 404, error: "not_found" };
+  if ((row.disabled === 0) === enabled) return null;
+  const pool = readDefinition(row.definition);
+  const refused = gate(workspace, enabled && launches(pool) ? [[name, pool]] : []);
+  if (refused) return refused;
+  savePool(state, workspace.id, name, row.definition, !enabled);
+  if (enabled) forgetFailures(state, workspace.id, name);
+  return null;
 }
 
 const poolsHash = (rows: PoolRow[]) =>
@@ -729,6 +834,7 @@ export function replacePools(
   workspace: Workspace,
   pools: { [name: string]: Obj },
   expected: string | null,
+  gate: Gate,
 ): PoolError | null {
   for (const pool of Object.values(pools)) {
     const missing = missingSecrets(state, workspace.name, pool);
@@ -742,14 +848,19 @@ export function replacePools(
       details: { message: "Pool configuration has changed" },
     };
   }
+  // All of them or none: one that wouldn't launch stops the lot.
+  const current = new Map(rows.map((r) => [r.name, r]));
+  const changed = Object.entries(pools).filter(
+    ([name, pool]) => current.get(name)?.definition !== canonical(pool),
+  );
+  const asked = changed.filter(([name, pool]) => relaunches(current.get(name), pool));
+  const refused = gate(workspace, asked);
+  if (refused) return refused;
   for (const row of rows) {
     if (Object.hasOwn(pools, row.name)) continue;
     deletePool(state, workspace.id, row.name);
   }
-  const current = new Map(rows.map((r) => [r.name, r.definition]));
-  for (const [name, pool] of Object.entries(pools)) {
-    if (current.get(name) !== canonical(pool)) save(state, workspace.id, name, pool);
-  }
+  for (const [name, pool] of changed) save(state, workspace.id, name, pool);
   return null;
 }
 

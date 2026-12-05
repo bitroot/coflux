@@ -689,6 +689,33 @@ and the command exits with an error. It also warns of a pool that's disabled,
 and of one whose workers run elsewhere (ECS, Lambda, Kubernetes) but would
 connect to the engine at `localhost`.
 
+#### When a pool is saved
+
+The engine makes the same check itself before a save that would have a pool
+launch something else: a new pool, one that's enabled, or a change to what its
+workers are started with (see [Rolling out a change](#rolling-out-a-change)).
+If the launcher says the pool wouldn't launch, the save is refused and nothing
+is changed, so a pool's working workers aren't taken out of service for ones
+that can't be launched:
+
+```
+$ coflux pools update mypool --set image=myorg/myapp:v3
+pool 'mypool' wouldn't launch: launch_image_not_found
+  No such image: myorg/myapp:v3
+Nothing was changed. Use --no-check to save it anyway.
+```
+
+`--no-check` (on `pools create`, `update`, `enable` and `import`) saves it
+without asking, for a pool that's set up before what it launches is there. A
+disabled pool isn't checked until it's enabled, and an import is refused as a
+whole if any of its pools wouldn't launch.
+
+A launcher that can't be asked (it can't be reached, or is throttling) doesn't
+hold a save up: the pool is saved, with a warning that it wasn't checked. Nor
+does a check see everything a launch can fail at: an image a cluster can't
+pull, or a worker that starts and then can't connect, is only found by
+launching.
+
 ### Exporting and importing
 
 Pool configurations can be exported to TOML and imported back, making it easy to replicate setups across environments or manage configurations declaratively:

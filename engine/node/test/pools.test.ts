@@ -646,6 +646,7 @@ test("where an engine isn't to be sent just anywhere, a pool can't say where its
   assert.deepEqual(calls(harness, "launch"), []);
   const [worker] = poolWorkers(harness, workspace);
   assert.equal(worker.startError, "launch_endpoint_unsupported");
+  harness.checks = [];
   assert.deepEqual(request("check_pool").body, {
     ok: false,
     error: "launch_endpoint_unsupported",
@@ -1577,6 +1578,7 @@ test("a pool that launches one worker at a time is tried at once when it's chang
 test("a pool is checked by its launcher with what a launch would be, less a session, afresh each time, and launches nothing", () => {
   const { harness, workspace, create, request } = pools();
   create("p", { modules: ["test"], launcher: { ...PROCESS, env: { A: "1" } } });
+  harness.checks = [];
   harness.checker = () => ({ ok: true, detail: "Runs the CLI in /tmp" });
   assert.deepEqual(request("check_pool", { poolName: "p" }), {
     status: 200,
@@ -1603,6 +1605,140 @@ test("a pool is checked by its launcher with what a launch would be, less a sess
   assert.equal(harness.checks.length, 2, "asked again");
   assert.deepEqual(harness.launcherCalls, []);
   assert.deepEqual(harness.get(`workspaces/${workspace}/pools/p`).workers, {});
+});
+
+test("a save that would have a pool launch something else is refused if its launcher says it wouldn't, with nothing changed", () => {
+  const { harness, workspace, create, update, request } = pools();
+  const pool = () => harness.get(`workspaces/${workspace}/pools`).p;
+  const wont = { ok: false as const, error: "launch_process_failed", detail: "There's no directory /nope" };
+  const refused = {
+    status: 422,
+    body: { error: "check_failed", details: { pools: { p: { error: wont.error, detail: wont.detail } } } },
+  };
+  const definition = { modules: ["test"], launcher: { type: "process", directory: "/nope" } };
+
+  // A new pool, which is saved all the same if it's said not to be checked.
+  harness.checker = () => wont;
+  assert.deepEqual(create("p", definition), refused);
+  assert.equal(pool(), undefined);
+  assert.equal(harness.checks.length, 1);
+  assert.equal(request("create_pool", { poolName: "p", pool: definition, check: false }).status, 204);
+  assert.equal(harness.checks.length, 1, "not asked");
+
+  // A change to what its workers are started with: it's asked about as it
+  // would be left, and refused with the pool and its worker as they were.
+  harness.submit(workspace);
+  const [launch] = calls(harness, "launch");
+  harness.engine.launched(launch.worker, { ok: true, data: {} });
+  connectLaunched(harness, "w", workspace, launch);
+  assert.deepEqual(update("p", { launcher: { directory: "/gone" } }), refused);
+  assert.equal(harness.checks.at(-1)!.launcher["directory"], "/gone");
+  assert.equal(pool().launcher.directory, "/nope");
+  assert.equal(pool().version, 1);
+  assert.deepEqual(poolWorkers(harness, workspace).map((w) => w.state), ["active"]);
+  // The rest of it isn't something a launcher has a say in.
+  assert.equal(update("p", { maxWorkers: 3 }).status, 204);
+  assert.equal(harness.checks.length, 2, "not asked");
+
+  // Disabled, it launches nothing, so it's saved as it's given, and asked
+  // about when it's enabled: refused, it stays disabled.
+  assert.equal(request("disable_pool", { poolName: "p" }).status, 204);
+  assert.equal(update("p", { launcher: { directory: "/gone" } }).status, 204);
+  assert.equal(harness.checks.length, 2, "not asked");
+  assert.deepEqual(request("enable_pool", { poolName: "p" }), refused);
+  assert.equal(pool().state, "disabled");
+  harness.checker = () => ({ ok: true });
+  assert.equal(request("enable_pool", { poolName: "p" }).status, 204);
+  assert.equal(pool().state, "active");
+  assert.equal(request("enable_pool", { poolName: "p" }).status, 204);
+  assert.equal(harness.checks.length, 4, "nor when there's nothing to enable");
+
+  // A launcher that can't be asked, or that the host didn't ask, doesn't hold
+  // a save up: it's made, and says that it wasn't checked.
+  harness.checker = () => ({ ok: false, error: "launch_request_failed", detail: "No reply" });
+  assert.deepEqual(update("p", { launcher: { directory: "/a" } }), {
+    status: 200,
+    body: {
+      warnings: [{ pool: "p", code: "check_unavailable", error: "launch_request_failed", detail: "No reply" }],
+    },
+  });
+  harness.checker = () => null;
+  assert.deepEqual(update("p", { launcher: { directory: "/b" } }), {
+    status: 200,
+    body: { warnings: [{ pool: "p", code: "check_unavailable" }] },
+  });
+  assert.equal(pool().launcher.directory, "/b");
+});
+
+test("finding what a save needs checked makes none of it", () => {
+  const { harness, workspace, create, request } = pools();
+  const at = (directory: string) => ({ modules: ["test"], launcher: { type: "process", directory } });
+  create("p", at("/p"));
+  create("bare", { modules: ["test"] });
+  const versions = () =>
+    harness.sql.get<{ n: number }>("SELECT COUNT(*) AS n FROM pool_versions")!.n;
+  const before = versions();
+  const saves: [string, Record<string, unknown>][] = [
+    ["create_pool", { poolName: "new", pool: at("/new") }],
+    ["create_pool", { poolName: "plain", pool: { modules: ["test"] } }],
+    ["update_pool", { poolName: "p", pool: { maxWorkers: 2 } }],
+    ["update_pool", { poolName: "p", pool: { launcher: { directory: "/q" } } }],
+    ["update_pool", { poolName: "p", pool: null }],
+    ["disable_pool", { poolName: "p" }],
+    ["update_pools", { pools: { other: at("/other") } }],
+  ];
+  for (const [name, body] of saves) {
+    harness.engine.prefetch({
+      method: "POST",
+      path: `/api/${name}`,
+      query: {},
+      headers: {},
+      body: JSON.stringify({ workspaceId: workspace, ...body }),
+    });
+    assert.equal(versions(), before, name);
+  }
+  // As each then is, when it's made.
+  assert.equal(request("update_pool", { poolName: "p", pool: { maxWorkers: 2 } }).status, 204);
+  assert.equal(request("disable_pool", { poolName: "p" }).status, 204);
+  assert.equal(request("update_pool", { poolName: "p", pool: null }).status, 204);
+  assert.equal(request("create_pool", { poolName: "plain", pool: { modules: ["test"] } }).status, 204);
+  assert.equal(versions(), before + 4);
+});
+
+test("pools replaced together are each asked about, and none is saved if one wouldn't launch", () => {
+  const { harness, workspace, create, request } = pools();
+  const shown = () => harness.get(`workspaces/${workspace}/pools`);
+  const at = (directory: string) => ({ modules: ["test"], launcher: { type: "process", directory } });
+  create("kept", at("/kept"));
+  create("changed", at("/before"));
+  create("off", at("/before"));
+  create("dropped", at("/dropped"));
+  request("disable_pool", { poolName: "off" });
+  harness.checks = [];
+
+  const replace = () =>
+    request("update_pools", {
+      pools: { kept: at("/kept"), changed: at("/after"), off: at("/after"), added: at("/added") },
+    });
+  harness.checker = (need) =>
+    need.pool === "added" ? { ok: false, error: "launch_process_failed", detail: "There's no directory /added" } : { ok: true };
+  assert.deepEqual(replace(), {
+    status: 422,
+    body: {
+      error: "check_failed",
+      details: { pools: { added: { error: "launch_process_failed", detail: "There's no directory /added" } } },
+    },
+  });
+  // Only what would launch something else: not the one that's unchanged, nor
+  // the one that's disabled.
+  assert.deepEqual(harness.checks.map((need) => need.pool).sort(), ["added", "changed"]);
+  assert.deepEqual(Object.keys(shown()).sort(), ["changed", "dropped", "kept", "off"]);
+  assert.equal(shown().changed.launcher.directory, "/before");
+
+  harness.checker = () => ({ ok: true });
+  assert.equal(replace().status, 204);
+  assert.deepEqual(Object.keys(shown()).sort(), ["added", "changed", "kept", "off"]);
+  assert.equal(shown().off.launcher.directory, "/after");
 });
 
 test("a pool that can't be launched for is said to be without asking its launcher, and one the host doesn't check is unavailable", () => {

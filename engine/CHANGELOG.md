@@ -9,6 +9,7 @@ Enhancements:
 - Adds a Lambda launcher (`lambda`).
 - Adds pool launch policies and limits: `launchPolicy`, `maxWorkers`, `maxExecutions` and `maxDuration`.
 - Adds role assumption to the ECS launcher (`roleArn`, `roleExternalId`), and the tail of a failed ECS worker's logs.
+- Checks a pool before a save that would have it launch something else (`create_pool`, `enable_pool`, and `update_pool` or `update_pools` where they change what its workers are started with), and refuses the save if its launcher says it wouldn't launch (`422 check_failed`, with each pool's error), leaving it and its workers as they were. `check: false` saves it regardless. A pool whose launcher couldn't be asked is saved, and the reply (`200`) says so in `warnings`.
 - Adds pool checks (`check_pool`): the pool's launcher is asked whether it could launch a worker, without launching one, and says why not with the error a launch would have. A Kubernetes pool's job is created as a dry run. A host answers a check as a `check` need, from `prefetch`.
 - Keeps what the Kubernetes API server said about a launch it refused, as the failure's detail.- Asks a worker to stop over its own connection before asking its launcher.
 - Holds a pool back briefly when a launch is throttled, rather than counting it as a failure.

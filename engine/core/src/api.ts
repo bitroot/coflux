@@ -29,13 +29,18 @@ import {
 } from "./fields.ts";
 import { sha256 } from "./hash.ts";
 import { IDEMPOTENCY_WINDOW_MS, startForced } from "./cold.ts";
-import { changeWorker, openSession, poolCheck, takeCheck } from "./fleet.ts";
+import { type PoolCheck, changeWorker, openSession, poolCheck, takeCheck } from "./fleet.ts";
 import { closeInput, inputValue, readInput, respondInput } from "./inputs.ts";
 import { cancel, executionKey, rerun } from "./lifecycle.ts";
 import { saveManifest } from "./manifests.ts";
 import {
+  type Gate,
   type PoolError,
+  type SaveWarning,
+  checksNeeded,
+  checksPassed,
   createPool,
+  unchecked,
   getPools,
   parsePool,
   parsePoolPatch,
@@ -452,8 +457,41 @@ function workspaceFor(
   return liveWorkspace(state, body["workspaceId"]);
 }
 
-function poolOperation(state: State, name: string, body: Body, ifMatch: string | null) {
+// The operations that save pools, which a launcher is asked about first (see
+// "Checking before saving" in pools.ts) unless they say not to (`check`).
+const POOL_SAVES = new Set(["create_pool", "update_pool", "update_pools", "enable_pool"]);
+
+type CheckNeeded = Extract<PoolCheck, { key: string }>;
+
+// The checks a request that saves pools needs made before it, for the host to
+// make: found by going as far as the save would, without making it.
+export function poolChecksNeeded(
+  state: State,
+  name: string,
+  body: Body,
+  ifMatch: string | null,
+): CheckNeeded[] {
+  if (!POOL_SAVES.has(name) || body["check"] === false) return [];
+  const [required, optional] = FIELDS[name]!;
+  if (checkFields(body, required, optional)) return [];
+  const needs: CheckNeeded[] = [];
+  poolOperation(state, name, body, ifMatch, checksNeeded(state, needs));
+  return needs;
+}
+
+function poolOperation(
+  state: State,
+  name: string,
+  body: Body,
+  ifMatch: string | null,
+  // In place of the checks the host has made, for finding which it needs to.
+  finding?: Gate,
+) {
   const workspace = workspaceFor(state, body);
+  const warnings: SaveWarning[] = [];
+  const gate = body["check"] === false ? unchecked : (finding ?? checksPassed(state, warnings));
+  // Saved, with anything worth saying of what was.
+  const saved = () => (warnings.length > 0 ? json(200, { warnings }) : { status: 204 });
   if (name === "get_pools") {
     if (!workspace) return failure(404, "not_found");
     const { pools, hash } = getPools(state, workspace.id);
@@ -464,8 +502,8 @@ function poolOperation(state: State, name: string, body: Body, ifMatch: string |
     const pools = parsePools(state, body["pools"]);
     if ("error" in pools) return badRequest(flatten("pools", pools.error));
     if (!workspace) return failure(404, "not_found");
-    const error = replacePools(state, workspace, pools.ok, ifMatch);
-    return error ? poolFailure(error) : { status: 204 };
+    const error = replacePools(state, workspace, pools.ok, ifMatch, gate);
+    return error ? poolFailure(error) : saved();
   }
   if (!validPoolName(body["poolName"])) return badRequest({ poolName: "invalid" });
   const poolName = body["poolName"];
@@ -474,8 +512,8 @@ function poolOperation(state: State, name: string, body: Body, ifMatch: string |
       const pool = parsePool(state, body["pool"]);
       if ("error" in pool) return badRequest(flatten("pool", pool.error));
       if (!workspace) return failure(404, "not_found");
-      const error = createPool(state, workspace, poolName, pool.ok);
-      return error ? poolFailure(error) : { status: 204 };
+      const error = createPool(state, workspace, poolName, pool.ok, gate);
+      return error ? poolFailure(error) : saved();
     }
     // Answered from the check the host made before the request (see
     // `prefetch`), or without one for a pool that couldn't get that far.
@@ -499,8 +537,8 @@ function poolOperation(state: State, name: string, body: Body, ifMatch: string |
       const patch = parsePoolPatch(state, body["pool"]);
       if ("error" in patch) return badRequest(flatten("pool", patch.error));
       if (!workspace) return failure(404, "not_found");
-      const error = updatePool(state, workspace, poolName, patch.ok);
-      return error ? poolFailure(error) : { status: 204 };
+      const error = updatePool(state, workspace, poolName, patch.ok, gate);
+      return error ? poolFailure(error) : saved();
     }
     case "restart_pool": {
       if (!workspace) return failure(404, "not_found");
@@ -508,8 +546,8 @@ function poolOperation(state: State, name: string, body: Body, ifMatch: string |
     }
     default: {
       if (!workspace) return failure(404, "not_found");
-      const found = setPoolEnabled(state, workspace.id, poolName, name === "enable_pool");
-      return found ? { status: 204 } : failure(404, "not_found");
+      const error = setPoolEnabled(state, workspace, poolName, name === "enable_pool", gate);
+      return error ? poolFailure(error) : saved();
     }
   }
 }
@@ -657,6 +695,7 @@ const FIELDS: { [operation: string]: [{ [field: string]: Check }, { [field: stri
   publish_catalog: [WORKSPACE],
   cancel_execution: [{ ...WORKSPACE, executionId: string() }],
   ...Object.fromEntries([...POOLS].map((name) => [name, [WORKSPACE]])),
+  ...Object.fromEntries([...POOL_SAVES].map((name) => [name, [WORKSPACE, { check: boolean }]])),
 };
 
 // Why new work can't be asked for from outside, if it can't: the project's on
