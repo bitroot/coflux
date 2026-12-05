@@ -811,6 +811,7 @@ func init() {
 	poolsCreateCmd.Flags().StringSliceP("modules", "m", nil, "Modules to be hosted (a name covers its submodules; default: all)")
 	poolsCreateCmd.Flags().StringSlice("provides", nil, "Features that workers provide")
 	poolsCreateCmd.Flags().StringSlice("accepts", nil, "Tags that executions must have")
+	poolsCreateCmd.Flags().Bool("no-check", false, "Save it without asking its launcher whether it could launch")
 
 	// pools update flags
 	poolsUpdateCmd.Flags().StringArray("set", nil, "Set a field value (key=value)")
@@ -820,6 +821,7 @@ func init() {
 	poolsUpdateCmd.Flags().StringSlice("accepts", nil, "Tags that executions must have")
 	poolsUpdateCmd.Flags().Bool("no-provides", false, "Clear provides")
 	poolsUpdateCmd.Flags().Bool("no-accepts", false, "Clear accepts")
+	poolsUpdateCmd.Flags().Bool("no-check", false, "Save it without asking its launcher whether it could launch")
 }
 
 // parseSetValue parses the value part of a --set flag.
@@ -1166,7 +1168,7 @@ func runPoolsCreate(cmd *cobra.Command, args []string) error {
 	launcher["type"] = launcherType
 	pool["launcher"] = launcher
 
-	if err := client.CreatePool(cmd.Context(), workspaceID, name, pool); err != nil {
+	if err := savedPools(client.CreatePool(cmd.Context(), workspaceID, name, pool, checkFlag(cmd))); err != nil {
 		return err
 	}
 
@@ -1205,7 +1207,7 @@ func runPoolsUpdate(cmd *cobra.Command, args []string) error {
 	// Build the patch (only includes fields that were explicitly set/unset)
 	pool := applyOps(ops, true)
 
-	if err := client.UpdatePool(cmd.Context(), workspaceID, name, pool); err != nil {
+	if err := savedPools(client.UpdatePool(cmd.Context(), workspaceID, name, pool, checkFlag(cmd))); err != nil {
 		return err
 	}
 
@@ -1242,7 +1244,7 @@ func runPoolsDelete(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
-	if err := client.UpdatePool(cmd.Context(), workspaceID, name, nil); err != nil {
+	if _, err := client.UpdatePool(cmd.Context(), workspaceID, name, nil, true); err != nil {
 		return err
 	}
 
@@ -1330,9 +1332,48 @@ func runPoolsRestart(cmd *cobra.Command, args []string) error {
 var poolsEnableCmd = &cobra.Command{
 	Use:   "enable <name>",
 	Short: "Enable a pool",
-	Long:  `Enable a previously disabled pool. The pool will resume accepting new executions and launching workers.`,
-	Args:  cobra.ExactArgs(1),
-	RunE:  runPoolsEnable,
+	Long: `Enable a previously disabled pool. The pool will resume accepting new executions and launching workers.
+
+The pool's launcher is asked first whether it could launch a worker, and the
+pool is left disabled if it couldn't (see 'pools check'). Use --no-check to
+enable it anyway.`,
+	Args: cobra.ExactArgs(1),
+	RunE: runPoolsEnable,
+}
+
+func init() {
+	poolsEnableCmd.Flags().Bool("no-check", false, "Save it without asking its launcher whether it could launch")
+}
+
+// checkFlag is whether a save is to be checked: it is unless --no-check.
+func checkFlag(cmd *cobra.Command) bool {
+	skip, _ := cmd.Flags().GetBool("no-check")
+	return !skip
+}
+
+// savedPools reports on a save of pools. One that was refused because a pool
+// wouldn't launch says how to make it anyway, and one made without a
+// launcher having been asked says so, as a warning.
+func savedPools(warnings []api.PoolSaveWarning, err error) error {
+	var wont *api.PoolsWontLaunch
+	if errors.As(err, &wont) {
+		return fmt.Errorf("%w\nNothing was changed. Use --no-check to save it anyway.", err)
+	}
+	if err != nil {
+		return err
+	}
+	for _, warning := range warnings {
+		reason := ""
+		if warning.Error != "" {
+			reason = " (" + warning.Error
+			if warning.Detail != "" {
+				reason += ": " + warning.Detail
+			}
+			reason += ")"
+		}
+		fmt.Fprintf(os.Stderr, "warning: pool '%s' wasn't checked: its launcher couldn't be asked%s\n", warning.Pool, reason)
+	}
+	return nil
 }
 
 func runPoolsEnable(cmd *cobra.Command, args []string) error {
@@ -1353,7 +1394,7 @@ func runPoolsEnable(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
-	if err := client.EnablePool(cmd.Context(), workspaceID, name); err != nil {
+	if err := savedPools(client.EnablePool(cmd.Context(), workspaceID, name, checkFlag(cmd))); err != nil {
 		return err
 	}
 
@@ -1623,6 +1664,7 @@ func init() {
 	poolsImportCmd.Flags().BoolVar(&poolsImportDryRun, "dry-run", false, "Show changes without applying")
 	poolsImportCmd.Flags().BoolVar(&poolsImportYes, "yes", false, "Skip confirmation prompt")
 	poolsImportCmd.Flags().StringSliceVar(&poolsImportOnly, "only", nil, "Only apply changes to named pools")
+	poolsImportCmd.Flags().Bool("no-check", false, "Save them without asking their launchers whether they could launch")
 }
 
 func runPoolsImport(cmd *cobra.Command, args []string) error {
@@ -1747,7 +1789,7 @@ func runPoolsImport(cmd *cobra.Command, args []string) error {
 	}
 
 	// Apply
-	if err := client.UpdatePools(cmd.Context(), workspaceID, desiredPools, result.ETag); err != nil {
+	if err := savedPools(client.UpdatePools(cmd.Context(), workspaceID, desiredPools, result.ETag, checkFlag(cmd))); err != nil {
 		if errors.Is(err, api.ErrConflict) {
 			return fmt.Errorf("pool configuration has changed since plan was generated, re-run to see updated plan")
 		}

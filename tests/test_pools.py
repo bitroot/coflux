@@ -10,6 +10,7 @@ and a stand-in for the Lambda API that runs the shipped handler.
 
 import json
 import os
+import subprocess
 import time
 from contextlib import contextmanager
 
@@ -223,7 +224,8 @@ class TestPoolLifecycle:
 
     def test_check(self, pool_env):
         """A pool's check asks its launcher whether it could launch a worker,
-        without launching one, and one that couldn't fails as a launch would."""
+        without launching one, and one that couldn't fails as a launch would.
+        It's made as a pool is saved, too, and one that fails isn't."""
         host = pool_env["host"]
         _create_pool(pool_env, "test-pool", adapter=_adapter(pool_env), modules=["test"])
         check = cli.pools_check("test-pool", host=host)
@@ -231,14 +233,24 @@ class TestPoolLifecycle:
         assert check["detail"]
         assert cli.pools_workers("test-pool", host=host) == {}
 
-        if pool_env["launcher"] == "process":
-            cli.pools_create(
-                "broken", type="process", process_dir="/nonexistent", host=host
-            )
-            error = "launch_process_failed"
-        else:
-            _create_pool(pool_env, "broken", sets=["cluster=missing"])
-            error = "launch_cluster_not_found"
+        def create(check):
+            if pool_env["launcher"] == "process":
+                cli.pools_create(
+                    "broken",
+                    type="process",
+                    process_dir="/nonexistent",
+                    check=check,
+                    host=host,
+                )
+                return "launch_process_failed"
+            _create_pool(pool_env, "broken", sets=["cluster=missing"], check=check)
+            return "launch_cluster_not_found"
+
+        with pytest.raises(subprocess.CalledProcessError) as refused:
+            create(check=True)
+        assert "pool 'broken' wouldn't launch" in refused.value.stderr
+        assert "broken" not in cli.pools_list(host=host)
+        error = create(check=False)
         check = cli.pools_check("broken", host=host)
         assert check["ok"] is False
         assert check["error"] == error
@@ -485,8 +497,9 @@ class TestLambdaLauncher:
         result = poll_result(resp["runId"], host, timeout=_RESULT_TIMEOUT)
         assert result["value"]["data"] == "hello world"
 
-        [configuration] = fake.requests_for("configuration")
-        assert configuration["method"] == "GET"
+        # Asked for as the pool's saved, to check it, and again to launch.
+        configurations = fake.requests_for("configuration")
+        assert [c["method"] for c in configurations] == ["GET", "GET"]
 
         [invoke] = fake.requests_for("invocations")
         headers = invoke["headers"]

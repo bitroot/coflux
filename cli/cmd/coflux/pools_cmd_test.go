@@ -364,6 +364,65 @@ func TestPoolsUpdateReportsTheEnginesRefusal(t *testing.T) {
 	}
 }
 
+// The engine asks a launcher before a save that would have a pool launch
+// something else, and refuses one that wouldn't launch.
+func TestPoolsSavesAreRefusedForWhatWouldntLaunchUnlessTheyreNotChecked(t *testing.T) {
+	wont := map[string]any{"error": "check_failed", "details": map[string]any{"pools": map[string]any{
+		"gpu": map[string]any{"error": "launch_image_not_found", "detail": "No such image: app:2\nPull it first"},
+	}}}
+	want := "pool 'gpu' wouldn't launch: launch_image_not_found\n" +
+		"  No such image: app:2\n" +
+		"  Pull it first\n" +
+		"Nothing was changed. Use --no-check to save it anyway."
+	tests := []struct {
+		endpoint string
+		args     []string
+	}{
+		{"/api/create_pool", []string{"pools", "create", "gpu", "--type", "docker", "--set", "image=app:2"}},
+		{"/api/update_pool", []string{"pools", "update", "gpu", "--set", "image=app:2"}},
+		{"/api/enable_pool", []string{"pools", "enable", "gpu"}},
+		{"/api/update_pools", []string{"pools", "import", writeFile(t, importedPools), "--yes"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.endpoint, func(t *testing.T) {
+			engine := importEngine(t)
+			engine.Fail("POST", tt.endpoint, http.StatusUnprocessableEntity, wont)
+			if run := runCLI(t, engine, tt.args...); run.err == nil || run.err.Error() != want {
+				t.Errorf("err = %v", run.err)
+			}
+			if body := engine.Only("POST", tt.endpoint).JSON(t); body["check"] != nil {
+				t.Errorf("request = %v, want it checked", body)
+			}
+
+			engine = importEngine(t)
+			engine.Handle("POST", tt.endpoint, enginetest.Response{Status: http.StatusNoContent})
+			if run := runCLI(t, engine, append(tt.args, "--no-check")...); run.err != nil || run.stderr != "" {
+				t.Errorf("run = %+v", run)
+			}
+			if body := engine.Only("POST", tt.endpoint).JSON(t); body["check"] != false {
+				t.Errorf("request = %v, want it not checked", body)
+			}
+		})
+	}
+}
+
+func TestPoolsSavedWithoutACheckSaySo(t *testing.T) {
+	engine := capturedEngine(t)
+	engine.Reply("POST", "/api/update_pool", map[string]any{"warnings": []any{
+		map[string]any{"pool": "gpu", "code": "check_unavailable", "error": "launch_request_failed", "detail": "No reply"},
+		map[string]any{"pool": "cpu", "code": "check_unavailable"},
+	}})
+	run := runCLI(t, engine, "pools", "update", "gpu", "--set", "image=app:2")
+	if run.err != nil || run.stdout != "Updated pool 'gpu'.\n" {
+		t.Errorf("run = %+v", run)
+	}
+	want := "warning: pool 'gpu' wasn't checked: its launcher couldn't be asked (launch_request_failed: No reply)\n" +
+		"warning: pool 'cpu' wasn't checked: its launcher couldn't be asked\n"
+	if run.stderr != want {
+		t.Errorf("stderr = %q", run.stderr)
+	}
+}
+
 func TestPoolsDeleteDisableAndEnable(t *testing.T) {
 	tests := []struct {
 		command  string

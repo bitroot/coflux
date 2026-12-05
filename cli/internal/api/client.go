@@ -77,6 +77,12 @@ func apiError(statusCode int, body []byte) error {
 		return fmt.Errorf("HTTP %d: %s", statusCode, string(body))
 	}
 
+	if parsed.Error == "check_failed" {
+		if wont := poolsWontLaunch(parsed.Details); wont != nil {
+			return wont
+		}
+	}
+
 	// The error code is left as-is: it is a stable identifier that scripts
 	// and tests match on, and the detail lines below carry the prose.
 	headline := parsed.Error
@@ -345,26 +351,96 @@ func (c *Client) GetPool(ctx context.Context, workspaceID, pool string) (map[str
 	return result, nil
 }
 
-// CreatePool creates a new pool (fails if it already exists)
-func (c *Client) CreatePool(ctx context.Context, workspaceID, poolName string, pool any) error {
-	body := map[string]any{
-		"workspaceId": workspaceID,
-		"poolName":    poolName,
-		"pool":        pool,
-	}
-	_, err := c.post(ctx, "/api/create_pool", body, nil)
-	return err
+// PoolsWontLaunch is a save of pools that the engine refused, because a
+// launcher said a pool wouldn't launch as the save would leave it: each such
+// pool, with the error a launch would fail with, and what its launcher said.
+// Nothing was changed.
+type PoolsWontLaunch struct {
+	Pools map[string]PoolCheckFailure
 }
 
-// UpdatePool updates or creates a pool
-func (c *Client) UpdatePool(ctx context.Context, workspaceID, poolName string, pool any) error {
-	body := map[string]any{
+type PoolCheckFailure struct {
+	Error  string
+	Detail string
+}
+
+func (e *PoolsWontLaunch) Error() string {
+	names := make([]string, 0, len(e.Pools))
+	for name := range e.Pools {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	var lines []string
+	for _, name := range names {
+		lines = append(lines, fmt.Sprintf("pool '%s' wouldn't launch: %s", name, e.Pools[name].Error))
+		if detail := e.Pools[name].Detail; detail != "" {
+			for _, line := range strings.Split(detail, "\n") {
+				lines = append(lines, "  "+line)
+			}
+		}
+	}
+	return strings.Join(lines, "\n")
+}
+
+// poolsWontLaunch reads a `check_failed` error's details, or nil if they
+// aren't as expected.
+func poolsWontLaunch(details map[string]any) *PoolsWontLaunch {
+	pools, _ := details["pools"].(map[string]any)
+	if len(pools) == 0 {
+		return nil
+	}
+	wont := &PoolsWontLaunch{Pools: map[string]PoolCheckFailure{}}
+	for name, value := range pools {
+		failure, _ := value.(map[string]any)
+		code, _ := failure["error"].(string)
+		detail, _ := failure["detail"].(string)
+		wont.Pools[name] = PoolCheckFailure{Error: code, Detail: detail}
+	}
+	return wont
+}
+
+// PoolSaveWarning is what the engine says of a pool it saved without its
+// launcher having been asked whether it could launch (`check_unavailable`),
+// with the launcher's error where it gave one.
+type PoolSaveWarning struct {
+	Pool   string `json:"pool"`
+	Code   string `json:"code"`
+	Error  string `json:"error,omitempty"`
+	Detail string `json:"detail,omitempty"`
+}
+
+// savePools makes a request that saves pools. The engine asks each launcher
+// first whether it could launch a pool as the save would leave it, and
+// refuses (PoolsWontLaunch) if one couldn't, unless check is false.
+func (c *Client) savePools(ctx context.Context, path string, body map[string]any, check bool) ([]PoolSaveWarning, error) {
+	if !check {
+		body["check"] = false
+	}
+	var saved struct {
+		Warnings []PoolSaveWarning `json:"warnings"`
+	}
+	if _, err := c.post(ctx, path, body, &saved); err != nil {
+		return nil, err
+	}
+	return saved.Warnings, nil
+}
+
+// CreatePool creates a new pool (fails if it already exists)
+func (c *Client) CreatePool(ctx context.Context, workspaceID, poolName string, pool any, check bool) ([]PoolSaveWarning, error) {
+	return c.savePools(ctx, "/api/create_pool", map[string]any{
 		"workspaceId": workspaceID,
 		"poolName":    poolName,
 		"pool":        pool,
-	}
-	_, err := c.post(ctx, "/api/update_pool", body, nil)
-	return err
+	}, check)
+}
+
+// UpdatePool changes a pool, or deletes it (a nil pool)
+func (c *Client) UpdatePool(ctx context.Context, workspaceID, poolName string, pool any, check bool) ([]PoolSaveWarning, error) {
+	return c.savePools(ctx, "/api/update_pool", map[string]any{
+		"workspaceId": workspaceID,
+		"poolName":    poolName,
+		"pool":        pool,
+	}, check)
 }
 
 func (c *Client) DisablePool(ctx context.Context, workspaceID, poolName string) error {
@@ -460,18 +536,22 @@ func (c *Client) GetPoolConfigs(ctx context.Context, workspaceID string) (*GetPo
 
 // UpdatePools atomically replaces all pool configs for a workspace.
 // The ifMatch parameter should be the ETag from a previous GetPoolConfigs call.
-func (c *Client) UpdatePools(ctx context.Context, workspaceID string, pools map[string]map[string]any, ifMatch string) error {
-	jsonBody, err := json.Marshal(map[string]any{
+func (c *Client) UpdatePools(ctx context.Context, workspaceID string, pools map[string]map[string]any, ifMatch string, check bool) ([]PoolSaveWarning, error) {
+	body := map[string]any{
 		"workspaceId": workspaceID,
 		"pools":       pools,
-	})
+	}
+	if !check {
+		body["check"] = false
+	}
+	jsonBody, err := json.Marshal(body)
 	if err != nil {
-		return fmt.Errorf("failed to marshal request: %w", err)
+		return nil, fmt.Errorf("failed to marshal request: %w", err)
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.baseURL+"/api/update_pools", bytes.NewReader(jsonBody))
 	if err != nil {
-		return fmt.Errorf("failed to create request: %w", err)
+		return nil, fmt.Errorf("failed to create request: %w", err)
 	}
 
 	req.Header.Set("Content-Type", "application/json")
@@ -480,36 +560,42 @@ func (c *Client) UpdatePools(ctx context.Context, workspaceID string, pools map[
 
 	resp, err := c.client.Do(req)
 	if err != nil {
-		return fmt.Errorf("request failed: %w", err)
+		return nil, fmt.Errorf("request failed: %w", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	respBody, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return fmt.Errorf("failed to read response: %w", err)
+		return nil, fmt.Errorf("failed to read response: %w", err)
 	}
 
 	if resp.StatusCode == 412 {
-		return ErrConflict
+		return nil, ErrConflict
 	}
 
 	if resp.StatusCode >= 400 {
 		if err := checkVersionMismatch(resp.StatusCode, respBody); err != nil {
-			return err
+			return nil, err
 		}
-		return c.errorFor(resp.StatusCode, respBody)
+		return nil, c.errorFor(resp.StatusCode, respBody)
 	}
 
-	return nil
+	var saved struct {
+		Warnings []PoolSaveWarning `json:"warnings"`
+	}
+	if len(respBody) > 0 {
+		if err := json.Unmarshal(respBody, &saved); err != nil {
+			return nil, fmt.Errorf("failed to parse response: %w", err)
+		}
+	}
+	return saved.Warnings, nil
 }
 
-func (c *Client) EnablePool(ctx context.Context, workspaceID, poolName string) error {
-	body := map[string]any{
+func (c *Client) EnablePool(ctx context.Context, workspaceID, poolName string, check bool) ([]PoolSaveWarning, error) {
+	return c.savePools(ctx, "/api/enable_pool", map[string]any{
 		"workspaceId": workspaceID,
 		"poolName":    poolName,
-	}
-	_, err := c.post(ctx, "/api/enable_pool", body, nil)
-	return err
+	}, check)
 }
 
 // Tokens API

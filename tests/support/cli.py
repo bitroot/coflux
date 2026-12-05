@@ -235,10 +235,15 @@ def pools_create(
     idle_timeout=None,
     env=None,
     sets=(),
+    check=True,
     host=None,
     workspace="default",
 ):
+    """Create a pool, which the engine refuses if its launcher says it
+    wouldn't launch, unless it's not to be checked."""
     args = ["pools", "create", name, "--type", type]
+    if not check:
+        args.append("--no-check")
     args.extend(
         _pools_set_args(
             modules=modules,
