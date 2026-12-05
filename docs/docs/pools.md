@@ -645,7 +645,8 @@ pool drains it again.
 ### When work isn't being taken
 
 `coflux queue` says what each execution that's ready to run is waiting on.
-Where that's a worker, it says why none has taken it:
+Where that's a worker, it says why none has taken it, as does the run that
+`coflux submit` and `coflux runs inspect` show, beside the step:
 
 | Waiting on | Meaning |
 |---|---|

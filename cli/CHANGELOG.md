@@ -10,6 +10,7 @@ Enhancements:
 - Shows who started each session in `sessions list`.
 - Shows a project that's on hold in `coflux queue`.
 - Says why no worker has taken an execution that's ready, in `coflux queue`: that one is starting, that its pool is failing (and when it's next tried), disabled or full, or that nothing hosts it. The column is now "Waiting on".
+- Says the same beside a step that's waiting for a worker in the run that `submit`, `runs inspect` and `runs rerun` show.
 - Shows a pool whose launches are failing as such in `pools list`, and how in `pools get`.
 - Adds `--all` to `inputs list`, for a workspace's recent inputs that aren't pending.
 - Adds `pools check`, which asks a pool's launcher whether it could launch a worker, without launching one, and exits with an error if it couldn't.
