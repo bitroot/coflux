@@ -39,6 +39,7 @@ import {
   type SaveWarning,
   checksNeeded,
   checksPassed,
+  copyPool,
   createPool,
   unchecked,
   getPools,
@@ -517,6 +518,23 @@ function poolOperation(
   const poolName = body["poolName"];
   switch (name) {
     case "create_pool": {
+      // From another pool, where it says so (`from`, its name and perhaps
+      // one of its versions), with the pool it gives as changes to that.
+      const from = body["from"] as Body | null | undefined;
+      if (from != null) {
+        const version = from["version"] ?? null;
+        const valid =
+          typeof from === "object" &&
+          validPoolName(from["poolName"]) &&
+          (version === null || Number.isInteger(version));
+        if (!valid) return badRequest({ from: "invalid" });
+        const patch = parsePoolPatch(state, body["pool"] ?? {});
+        if ("error" in patch) return badRequest(flatten("pool", patch.error));
+        if (!workspace) return failure(404, "not_found");
+        const source = { name: from["poolName"] as string, version: version as number | null };
+        const error = copyPool(state, workspace, poolName, source, patch.ok ?? {}, gate);
+        return error ? poolFailure(error) : saved();
+      }
       const pool = parsePool(state, body["pool"]);
       if ("error" in pool) return badRequest(flatten("pool", pool.error));
       if (!workspace) return failure(404, "not_found");

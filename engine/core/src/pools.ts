@@ -764,6 +764,36 @@ export function createPool(
   return null;
 }
 
+// A pool made from another: as that one is, or as it was at one of its
+// versions (which may since have been deleted), with a patch on top, as an
+// update would apply it. It's created as any pool is.
+export function copyPool(
+  state: State,
+  workspace: Workspace,
+  name: string,
+  from: { name: string; version: number | null },
+  patch: Obj,
+  gate: Gate,
+): PoolError | null {
+  const source =
+    from.version === null
+      ? poolRow(state, workspace.id, from.name)
+      : state.sql.get<{ definition: string | null }>(
+          `SELECT definition FROM pool_versions
+           WHERE workspace_id = ? AND name = ? AND version = ?`,
+          workspace.id,
+          from.name,
+          from.version,
+        );
+  if (!source) return { status: 404, error: "not_found", details: { from: "not_found" } };
+  if (source.definition === null) return { status: 409, error: "version_deleted" };
+  const patched = applyPatch(readDefinition(source.definition), patch);
+  if (patched === "type_change") return { status: 409, error: "type_change" };
+  const parsed = parsePool(state, patched);
+  if ("error" in parsed) return { invalid: parsed.error };
+  return createPool(state, workspace, name, parsed.ok, gate);
+}
+
 // The checks are against the definition the patch leaves, not the patch: one
 // that names no secret can still leave the pool naming one that's gone.
 export function updatePool(

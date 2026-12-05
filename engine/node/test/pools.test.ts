@@ -1699,6 +1699,61 @@ test("a pool isn't put back to a version that names a secret that's gone", () =>
   assert.equal(harness.get(`workspaces/${workspace}/pools`).p.version, 2);
 });
 
+test("a pool is made from another, as it is or as it was at a version, with changes on top", () => {
+  const { harness, workspace, create, update, request } = pools(["process", "docker"]);
+  const shown = () => harness.get(`workspaces/${workspace}/pools`);
+  const copy = (poolName: string, from: unknown, pool?: unknown) =>
+    request("create_pool", { poolName, from, ...(pool === undefined ? {} : { pool }) });
+  create("p", { modules: ["test"], launcher: { type: "process", directory: "/one", env: { A: "1" } }, maxWorkers: 2 });
+  update("p", { launcher: { directory: "/two" } });
+
+  assert.equal(copy("same", { poolName: "p" }).status, 204);
+  assert.deepEqual(
+    [shown().same.launcher, shown().same.maxWorkers, shown().same.version],
+    [{ type: "process", directory: "/two", env: { A: "1" } }, 2, 1],
+  );
+  // The changes are applied as an update's are: a variable beside the rest,
+  // and a setting unset.
+  const patch = { launcher: { env: { B: "2" } }, maxWorkers: null, modules: ["other"] };
+  assert.equal(copy("old", { poolName: "p", version: 1 }, patch).status, 204);
+  assert.deepEqual(shown().old, {
+    modules: ["other"],
+    provides: {},
+    accepts: {},
+    launcher: { type: "process", directory: "/one", env: { A: "1", B: "2" } },
+    state: "active",
+    version: 1,
+  });
+  // From one that's been deleted, by a version it had.
+  update("p", null);
+  assert.equal(copy("back", { poolName: "p", version: 2 }).status, 204);
+  assert.equal(shown().back.launcher.directory, "/two");
+
+  // Checked as any new pool is, and refused as one.
+  harness.checker = () => ({ ok: false, error: "launch_process_failed" });
+  assert.equal(copy("unchecked", { poolName: "same" }).status, 422);
+  harness.checker = () => ({ ok: true });
+  assert.deepEqual(copy("same", { poolName: "old" }), { status: 409, body: { error: "already_exists" } });
+  assert.deepEqual(copy("x", { poolName: "p" }), {
+    status: 404,
+    body: { error: "not_found", details: { from: "not_found" } },
+  });
+  assert.deepEqual(copy("x", { poolName: "p", version: 3 }), {
+    status: 409,
+    body: { error: "version_deleted" },
+  });
+  assert.deepEqual(copy("x", { poolName: "old" }, { launcher: { type: "docker" } }), {
+    status: 409,
+    body: { error: "type_change" },
+  });
+  assert.deepEqual(copy("x", { poolName: "old" }, { maxWorkers: 0 }).body.details, {
+    "pool.maxWorkers": "invalid",
+  });
+  for (const from of ["old", { poolName: "!" }, { poolName: "old", version: "1" }]) {
+    assert.deepEqual(copy("x", from).body, { error: "bad_request", details: { from: "invalid" } });
+  }
+});
+
 // Checking
 
 test("a pool is checked by its launcher with what a launch would be, less a session, afresh each time, and launches nothing", () => {
