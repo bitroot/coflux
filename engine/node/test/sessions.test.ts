@@ -325,7 +325,8 @@ test("a session that's over is kept without the hash of its secret, however it e
 
   // And those that were over before this was so.
   const sql = new NodeSql(":memory:");
-  migrate(sql, migrations.slice(0, -1));
+  const clearing = migrations.findIndex((migration) => migration.includes("SET secret_hash = ''"));
+  migrate(sql, migrations.slice(0, clearing));
   sql.run("INSERT INTO workspaces (id, external_id, name, base_id, created_at) VALUES (1, 'W1', '#W1', NULL, 10)");
   const insert = (id: number, expiredAt: number | null) =>
     sql.run(

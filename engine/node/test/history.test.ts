@@ -195,6 +195,7 @@ test("a database from before configuration was kept as history is brought over",
       disabled: 1,
       created_at: 50,
       created_by: '{"type":"token","externalId":"T1"}',
+      restored: null,
     },
   ]);
   assert.deepEqual(rows(sql, "SELECT * FROM worker_states"), [

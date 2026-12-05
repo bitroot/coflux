@@ -45,8 +45,10 @@ import {
   parsePool,
   parsePoolPatch,
   parsePools,
+  poolVersions,
   replacePools,
   restartPool,
+  restorePool,
   setPoolEnabled,
   updatePool,
   validPoolName,
@@ -459,7 +461,13 @@ function workspaceFor(
 
 // The operations that save pools, which a launcher is asked about first (see
 // "Checking before saving" in pools.ts) unless they say not to (`check`).
-const POOL_SAVES = new Set(["create_pool", "update_pool", "update_pools", "enable_pool"]);
+const POOL_SAVES = new Set([
+  "create_pool",
+  "update_pool",
+  "update_pools",
+  "enable_pool",
+  "restore_pool",
+]);
 
 type CheckNeeded = Extract<PoolCheck, { key: string }>;
 
@@ -543,6 +551,19 @@ function poolOperation(
     case "restart_pool": {
       if (!workspace) return failure(404, "not_found");
       return restartPool(state, workspace.id, poolName) ? { status: 204 } : failure(404, "not_found");
+    }
+    case "get_pool_versions": {
+      if (!workspace) return failure(404, "not_found");
+      const limit = Math.min(Math.max((body["limit"] as number | undefined) || 50, 1), 500);
+      const before = (body["before"] as number | undefined) ?? null;
+      const versions = poolVersions(state, workspace.id, poolName, limit, before);
+      return versions ? json(200, { versions }) : failure(404, "not_found");
+    }
+    case "restore_pool": {
+      if (!workspace) return failure(404, "not_found");
+      const result = restorePool(state, workspace, poolName, body["version"] as number, gate);
+      if (!("changed" in result)) return poolFailure(result);
+      return json(200, { ...result, ...(warnings.length > 0 ? { warnings } : {}) });
     }
     default: {
       if (!workspace) return failure(404, "not_found");
@@ -647,6 +668,8 @@ const POOLS = new Set([
   "disable_pool",
   "restart_pool",
   "check_pool",
+  "get_pool_versions",
+  "restore_pool",
 ]);
 const INPUTS = new Set(["get_input", "respond_input", "dismiss_input"]);
 
@@ -696,6 +719,8 @@ const FIELDS: { [operation: string]: [{ [field: string]: Check }, { [field: stri
   cancel_execution: [{ ...WORKSPACE, executionId: string() }],
   ...Object.fromEntries([...POOLS].map((name) => [name, [WORKSPACE]])),
   ...Object.fromEntries([...POOL_SAVES].map((name) => [name, [WORKSPACE, { check: boolean }]])),
+  get_pool_versions: [WORKSPACE, { limit: integer, before: integer }],
+  restore_pool: [{ ...WORKSPACE, version: integer }, { check: boolean }],
 };
 
 // Why new work can't be asked for from outside, if it can't: the project's on

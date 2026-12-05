@@ -983,6 +983,7 @@ const READ_ONLY = new Set([
   "get_catalog_versions",
   "get_pools",
   "check_pool",
+  "get_pool_versions",
 ]);
 
 // A pool check is answered from what its launcher said, which only the host

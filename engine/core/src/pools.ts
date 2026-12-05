@@ -6,7 +6,7 @@
 // them, and a pool that names one its workspace can't see is refused when it's
 // saved, rather than found out when it's used.
 
-import { principalJson } from "./auth.ts";
+import { parsePrincipal, principalJson } from "./auth.ts";
 import {
   type PoolCheck,
   definitionCheck,
@@ -556,12 +556,14 @@ function poolRow(state: State, workspaceId: number, name: string): PoolRow | und
 
 // Appends what the pool now is: its definition, or null once it's deleted. A
 // pool made again with a name that's been used carries on that one's history.
+// One that's made by going back to an earlier version says which.
 function savePool(
   state: State,
   workspaceId: number,
   name: string,
   definition: string | null,
   disabled: boolean,
+  restored: number | null = null,
 ): void {
   const now = state.now();
   state.sql.run(
@@ -572,9 +574,9 @@ function savePool(
   );
   state.sql.run(
     `INSERT INTO pool_versions (workspace_id, name, version, definition, disabled, created_at,
-       created_by)
+       created_by, restored)
      VALUES (?, ?, (SELECT COALESCE(MAX(version), 0) + 1 FROM pool_versions
-       WHERE workspace_id = ? AND name = ?), ?, ?, ?, ?)`,
+       WHERE workspace_id = ? AND name = ?), ?, ?, ?, ?, ?)`,
     workspaceId,
     name,
     workspaceId,
@@ -583,6 +585,7 @@ function savePool(
     disabled ? 1 : 0,
     now,
     principalJson(state.actor),
+    restored,
   );
   touchPool(state, workspaceId, name);
 }
@@ -617,9 +620,15 @@ const startedWith = (pool: Obj): string =>
 // A pool that's kept keeps whether it's disabled, but not what it had failed
 // at: it's been changed since. Nor its workers, where they were started with
 // something else: they're taken out of service, for ones as it now is.
-function save(state: State, workspaceId: number, name: string, pool: Obj): void {
+function save(
+  state: State,
+  workspaceId: number,
+  name: string,
+  pool: Obj,
+  restored: number | null = null,
+): void {
   const before = poolRow(state, workspaceId, name);
-  savePool(state, workspaceId, name, canonical(pool), before?.disabled === 1);
+  savePool(state, workspaceId, name, canonical(pool), before?.disabled === 1, restored);
   forgetFailures(state, workspaceId, name);
   if (before && startedWith(readDefinition(before.definition)) !== startedWith(pool)) {
     retireWorkers(state, workspaceId, name, "replaced");
@@ -807,6 +816,120 @@ export function setPoolEnabled(
   return null;
 }
 
+// Versions
+//
+// Every save of a pool, and each time it's enabled, disabled or deleted, is a
+// version of it, and all of them are kept. So a pool can be read as it was,
+// and put back to how it was, which is a save like any other: of an old
+// definition, as a new version.
+
+interface VersionRow {
+  version: number;
+  definition: string | null;
+  disabled: number;
+  created_at: number;
+  created_by: string | null;
+  restored: number | null;
+}
+
+// What differs between two definitions, a setting at a time, by its path. A
+// map is gone into, with one that isn't there taken as empty, so that a
+// variable added to an environment that had none is that variable; anything
+// else is the setting. Null for a setting that isn't set on that side.
+function differences(before: Json, after: Json, path = "", out: Obj[] = []): Obj[] {
+  const map = (value: Json) => value === null || isObj(value);
+  if ((isObj(before) || isObj(after)) && map(before) && map(after)) {
+    const from = isObj(before) ? before : {};
+    const to = isObj(after) ? after : {};
+    for (const key of [...new Set([...Object.keys(from), ...Object.keys(to)])].sort()) {
+      differences(from[key] ?? null, to[key] ?? null, path ? `${path}.${key}` : key, out);
+    }
+  } else if (canonical(before) !== canonical(after)) {
+    out.push({ path, before, after });
+  }
+  return out;
+}
+
+// How a version came about, going by the one before it.
+function changeOf(row: VersionRow, previous: VersionRow | undefined): string {
+  if (row.definition === null) return "deleted";
+  if (row.restored !== null) return "restored";
+  if (!previous || previous.definition === null) return "created";
+  if (row.definition !== previous.definition) return "updated";
+  return row.disabled ? "disabled" : "enabled";
+}
+
+// A pool's versions, newest first, below a number if one's given, including
+// those of a pool that's since been deleted: each with the pool as it then
+// was (null where it was deleted), how it came about, and what that changed
+// from the version before. Undefined for a pool there's never been.
+export function poolVersions(
+  state: State,
+  workspaceId: number,
+  name: string,
+  limit: number,
+  before: number | null,
+): Json[] | undefined {
+  // (And the one before the last of them, to compare it with.)
+  const rows = state.sql.all<VersionRow>(
+    `SELECT version, definition, disabled, created_at, created_by, restored FROM pool_versions
+     WHERE workspace_id = ? AND name = ? AND version < ? ORDER BY version DESC LIMIT ?`,
+    workspaceId,
+    name,
+    before ?? Number.MAX_SAFE_INTEGER,
+    limit + 1,
+  );
+  if (rows.length === 0 && before === null) return undefined;
+  return rows.slice(0, limit).map((row, index) => {
+    const previous = rows[index + 1];
+    const definition = row.definition === null ? null : readDefinition(row.definition);
+    const earlier = previous?.definition ? readDefinition(previous.definition) : null;
+    return {
+      version: row.version,
+      createdAt: row.created_at,
+      createdBy: parsePrincipal(row.created_by),
+      change: changeOf(row, previous),
+      restoredFrom: row.restored,
+      changes: definition && earlier ? differences(earlier, definition) : [],
+      pool: definition && shownPool(definition, row.disabled === 1, row.version),
+    };
+  });
+}
+
+// Puts a pool back to how it was at one of its versions, as a new version of
+// it, which is checked and saved as any other would be: it has to be valid as
+// things now stand, its launcher is asked first if it would launch something
+// else, and its workers are replaced if so. A pool that's been deleted is made
+// again. Whether it changed anything, and the version the pool is then at.
+export function restorePool(
+  state: State,
+  workspace: Workspace,
+  name: string,
+  version: number,
+  gate: Gate,
+): PoolError | { version: number; changed: boolean } {
+  const target = state.sql.get<{ definition: string | null }>(
+    "SELECT definition FROM pool_versions WHERE workspace_id = ? AND name = ? AND version = ?",
+    workspace.id,
+    name,
+    version,
+  );
+  if (!target) return { status: 404, error: "not_found" };
+  // (Deleting it is how a pool is put back to that.)
+  if (target.definition === null) return { status: 409, error: "version_deleted" };
+  const parsed = parsePool(state, readDefinition(target.definition));
+  if ("error" in parsed) return { invalid: parsed.error };
+  const pool = parsed.ok;
+  const missing = missingSecrets(state, workspace.name, pool);
+  if (missing.length > 0) return secretsNotFound(missing);
+  const row = poolRow(state, workspace.id, name);
+  if (row && canonical(pool) === row.definition) return { version: row.version, changed: false };
+  const refused = gate(workspace, relaunches(row, pool) ? [[name, pool]] : []);
+  if (refused) return refused;
+  save(state, workspace.id, name, pool, version);
+  return { version: poolRow(state, workspace.id, name)!.version, changed: true };
+}
+
 const poolsHash = (rows: PoolRow[]) =>
   sha256(rows.map((r) => `${r.name}:${r.definition}`).join("\0"));
 
@@ -876,19 +999,26 @@ export function parsePools(state: State, value: Json | undefined): Parsed<{ [nam
   return { ok: pools };
 }
 
-// As the topics show a pool.
-function poolValue(state: State, row: PoolRow): Json {
-  const { modules, provides, accepts, launcher, ...settings } = readDefinition(row.definition);
-  const failing = poolFailing(state, row.workspace_id, row.name);
+// A pool as it's shown, at one of its versions.
+function shownPool(definition: Obj, disabled: boolean, version: number): Obj {
+  const { modules, provides, accepts, launcher, ...settings } = definition;
   return {
     modules: modules ?? [],
     provides: provides ?? {},
     accepts: accepts ?? {},
     launcher: launcher ?? null,
-    state: row.disabled ? "disabled" : "active",
+    state: disabled ? "disabled" : "active",
     // Which of its versions this is, to tell a worker from an earlier one by.
-    version: row.version,
+    version,
     ...settings,
+  };
+}
+
+// As the topics show a pool.
+function poolValue(state: State, row: PoolRow): Json {
+  const failing = poolFailing(state, row.workspace_id, row.name);
+  return {
+    ...shownPool(readDefinition(row.definition), row.disabled === 1, row.version),
     // Only while its launches are failing.
     ...(failing ? { failing } : {}),
   };

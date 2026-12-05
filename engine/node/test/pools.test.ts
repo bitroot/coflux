@@ -1573,6 +1573,132 @@ test("a pool that launches one worker at a time is tried at once when it's chang
   assert.equal(calls(harness, "launch").length, 1);
 });
 
+// Versions
+
+test("a pool's versions say how each came about and what it changed, a page at a time", () => {
+  const { harness, create, update, request } = pools();
+  create("p", { modules: ["test"], launcher: { type: "process", directory: "/one", env: { A: "1" } }, maxWorkers: 2 });
+  harness.advance(1_000);
+  update("p", { launcher: { directory: "/two", env: { B: "2" } }, maxWorkers: null });
+  request("disable_pool", { poolName: "p" });
+  request("enable_pool", { poolName: "p" });
+  const versions = (o: Record<string, unknown> = {}) =>
+    request("get_pool_versions", { poolName: "p", ...o }).body.versions as any[];
+
+  const changed = [
+    { path: "launcher.directory", before: "/one", after: "/two" },
+    { path: "launcher.env.B", before: null, after: "2" },
+    { path: "maxWorkers", before: 2, after: null },
+  ];
+  assert.deepEqual(
+    versions().map((v) => [v.version, v.change, v.changes]),
+    [
+      [4, "enabled", []],
+      [3, "disabled", []],
+      [2, "updated", changed],
+      [1, "created", []],
+    ],
+  );
+  // Each with the pool as it then was, and when it was made (and by whom,
+  // which is nobody in particular with authentication off).
+  const [, disabled, second, first] = versions();
+  assert.deepEqual(first.pool, {
+    modules: ["test"],
+    provides: {},
+    accepts: {},
+    launcher: { type: "process", directory: "/one", env: { A: "1" } },
+    state: "active",
+    version: 1,
+    maxWorkers: 2,
+  });
+  assert.deepEqual(second.pool.launcher, { type: "process", directory: "/two", env: { A: "1", B: "2" } });
+  assert.equal(disabled.pool.state, "disabled");
+  assert.equal(second.createdAt - first.createdAt, 1_000);
+  assert.equal(first.createdBy, null);
+  assert.equal(first.restoredFrom, null);
+
+  // Newest first, below a version if one's given, and compared with the one
+  // before whether or not that's on the page.
+  assert.deepEqual(versions({ limit: 2 }).map((v) => v.version), [4, 3]);
+  assert.deepEqual(versions({ limit: 1, before: 3 }).map((v) => [v.version, v.changes]), [[2, changed]]);
+  assert.deepEqual(versions({ before: 1 }), []);
+  assert.deepEqual(request("get_pool_versions", { poolName: "nope" }), {
+    status: 404,
+    body: { error: "not_found" },
+  });
+});
+
+test("a pool is put back to how it was at a version, as a new version, saved as any other is", () => {
+  const { harness, workspace, create, update, request } = pools();
+  const pool = () => harness.get(`workspaces/${workspace}/pools`).p;
+  const restore = (version: number, o: Record<string, unknown> = {}) =>
+    request("restore_pool", { poolName: "p", version, ...o });
+  const latest = () => request("get_pool_versions", { poolName: "p", limit: 1 }).body.versions[0];
+  create("p", { modules: ["test"], launcher: { type: "process", directory: "/one" }, maxWorkers: 2 });
+  update("p", { launcher: { directory: "/two" }, maxWorkers: null });
+  harness.submit(workspace);
+  const [launch] = calls(harness, "launch");
+  harness.engine.launched(launch.worker, { ok: true, data: {} });
+  connectLaunched(harness, "w", workspace, launch);
+
+  // Its workers are replaced, as they were started with something else, and
+  // the version says where it came from.
+  assert.deepEqual(restore(1), { status: 200, body: { version: 3, changed: true } });
+  assert.equal(pool().launcher.directory, "/one");
+  assert.equal(pool().maxWorkers, 2);
+  assert.deepEqual(poolWorkers(harness, workspace).map((w) => w.state), ["draining"]);
+  const restored = latest();
+  assert.deepEqual([restored.version, restored.change, restored.restoredFrom], [3, "restored", 1]);
+  assert.deepEqual(restored.changes, [
+    { path: "launcher.directory", before: "/two", after: "/one" },
+    { path: "maxWorkers", before: null, after: 2 },
+  ]);
+  // To how it already is, there's nothing to do.
+  assert.deepEqual(restore(1), { status: 200, body: { version: 3, changed: false } });
+  assert.deepEqual(restore(3), { status: 200, body: { version: 3, changed: false } });
+  assert.deepEqual(restore(9), { status: 404, body: { error: "not_found" } });
+
+  // Its launcher is asked first, as it would launch something else.
+  harness.checker = () => ({ ok: false, error: "launch_process_failed", detail: "There's no directory /two" });
+  const refused = restore(2);
+  assert.equal(refused.status, 422);
+  assert.equal(refused.body.error, "check_failed");
+  assert.equal(pool().version, 3);
+  assert.deepEqual(restore(2, { check: false }), { status: 200, body: { version: 4, changed: true } });
+  harness.checker = () => ({ ok: true });
+
+  // Disabled, it stays so, and isn't asked about.
+  request("disable_pool", { poolName: "p" });
+  const asked = harness.checks.length;
+  assert.deepEqual(restore(1).body, { version: 6, changed: true });
+  assert.equal(pool().state, "disabled");
+  assert.equal(harness.checks.length, asked);
+
+  // Deleted, its versions are still there, and it's made again from one of
+  // them, though not from the one that deleted it.
+  update("p", null);
+  assert.equal(pool(), undefined);
+  assert.deepEqual([latest().version, latest().change, latest().pool], [7, "deleted", null]);
+  assert.deepEqual(restore(7), { status: 409, body: { error: "version_deleted" } });
+  assert.deepEqual(restore(2).body, { version: 8, changed: true });
+  assert.equal(pool().launcher.directory, "/two");
+  assert.equal(pool().state, "active");
+  assert.equal(latest().change, "restored");
+});
+
+test("a pool isn't put back to a version that names a secret that's gone", () => {
+  const { harness, workspace, create, update, request } = pools();
+  harness.post("set_secrets", { values: { key: "v" }, workspaces: ["*"] });
+  create("p", { modules: ["test"], launcher: { ...PROCESS, envSecrets: { KEY: "key" } } });
+  update("p", { launcher: { envSecrets: null } });
+  harness.post("delete_secret", { name: "key", workspaces: ["*"] });
+  assert.deepEqual(request("restore_pool", { poolName: "p", version: 1 }), {
+    status: 400,
+    body: { error: "secrets_not_found", details: { secrets: ["key"] } },
+  });
+  assert.equal(harness.get(`workspaces/${workspace}/pools`).p.version, 2);
+});
+
 // Checking
 
 test("a pool is checked by its launcher with what a launch would be, less a session, afresh each time, and launches nothing", () => {

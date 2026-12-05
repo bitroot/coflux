@@ -674,4 +674,9 @@ export const migrations: readonly string[] = [
   -- that ended before it did.
   UPDATE sessions SET secret_hash = '' WHERE expired_at IS NOT NULL AND secret_hash <> '';
   `,
+  `
+  -- The version a pool was restored to, for a version that was made by going
+  -- back to an earlier one, so that its history says so.
+  ALTER TABLE pool_versions ADD COLUMN restored INTEGER;
+  `,
 ];
