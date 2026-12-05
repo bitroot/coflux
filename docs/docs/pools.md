@@ -657,6 +657,7 @@ Where that's a worker, it says why none has taken it, as does the run that
 |---|---|
 | a worker starting | A pool has launched a worker for it, or is about to |
 | pool failing | Every pool that would take it is failing to launch workers. The latest error is shown, and when it's next tried: failures back off, from 5 seconds |
+| workers of the pool don't run it | The pool hosts its module, but its workers come up without the target: their code is older than what's registered, or the module isn't in their image. The pool tries again at growing intervals, from 5 seconds, and at once if it's changed or restarted. The rest of its work is unaffected |
 | pool at its worker limit | The pool has its `maxWorkers`, and none has room |
 | pool disabled | The only pools that would take it are disabled |
 | timeout longer than the pool takes | Its timeout is past the pool's `maxDuration` |

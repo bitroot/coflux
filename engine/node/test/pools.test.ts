@@ -1477,6 +1477,53 @@ test("a draining worker with work to finish doesn't count towards its pool's lim
   assert.deepEqual(waiting(last), full);
 });
 
+test("a pool holds off launching for a target its workers come up without, for longer each time, and for that alone", () => {
+  const { harness, workspace } = fleet({ launchPolicy: "demand", idleTimeoutMs: 600_000 });
+  const waiting = (id: string) => harness.get(`workspaces/${workspace}/queue`)[id].dependencies;
+  const undeclared = (retryAt: number) => [{ type: "workers", reason: "undeclared", pools: ["p"], retryAt }];
+  const land = (conn: string, targets = ["ok"]) => {
+    const [launch] = calls(harness, "launch");
+    assert.ok(launch, `a launch for ${conn}`);
+    harness.engine.launched(launch.worker, { ok: true, data: {} });
+    connectLaunched(harness, conn, workspace, launch, { targets });
+  };
+
+  // The pool hosts the module, so it launches for a workflow in it, which the
+  // worker turns out not to have. Another isn't launched straight away.
+  const gone = harness.submit(workspace, "gone").executionId as string;
+  land("a");
+  assert.deepEqual(harness.executes("a"), []);
+  assert.deepEqual(waiting(gone), undeclared(harness.now + 5_000));
+  harness.advance(4_999);
+  assert.equal(calls(harness, "launch").length, 0);
+  harness.advance(1);
+  land("b");
+  assert.deepEqual(waiting(gone), undeclared(harness.now + 10_000), "twice as long the next time");
+
+  // What its workers do have isn't held up: they take it, and more are
+  // launched for it as ever, which says nothing new about what's missing.
+  const held = harness.now + 10_000;
+  const first = harness.submit(workspace).executionId as string;
+  const second = harness.submit(workspace).executionId as string;
+  assert.deepEqual([...harness.executes("a"), ...harness.executes("b")].sort(), [first, second].sort());
+  harness.submit(workspace);
+  land("c");
+  assert.deepEqual(waiting(gone), undeclared(held));
+
+  // A worker that has it is the end of that.
+  harness.advance(10_000);
+  land("d", ["ok", "gone"]);
+  assert.deepEqual(harness.executes("d"), [gone]);
+  const again = harness.submit(workspace, "gone").executionId as string;
+  land("e");
+  assert.deepEqual(waiting(again), undeclared(harness.now + 5_000), "from the start");
+
+  // And a pool that's changed may have been put right, so is tried at once.
+  harness.post("update_pool", { workspaceId: workspace, poolName: "p", pool: { launcher: { env: { A: "1" } } } });
+  assert.equal(calls(harness, "launch").length, 1);
+  assert.deepEqual(waiting(again), [{ type: "workers", reason: "starting", pools: ["p"] }]);
+});
+
 test("a pool that's changed or enabled is tried again at once, whatever it had failed at", () => {
   const { harness, workspace } = fleet({ launchPolicy: "demand" });
   const request = (name: string, body: Record<string, unknown>) =>

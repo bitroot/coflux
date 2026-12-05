@@ -25,6 +25,7 @@ import { resolveSecret } from "./secrets.ts";
 import { canMeet } from "./tags.ts";
 import { sha256, toHex } from "./hash.ts";
 import type { Launches, Pool, Queued, Session, State, Tags, Worker, WorkerState } from "./state.ts";
+import { targetKey } from "./state.ts";
 import { workspaceName } from "./workspaces.ts";
 import type { Json } from "./topics.ts";
 
@@ -124,6 +125,7 @@ function cache(state: State, row: PoolRow): void {
     disabled: row.disabled === 1,
     launches: row.launches ? (JSON.parse(row.launches) as Launches) : {},
     launchedAt: pools.get(row.name)?.launchedAt ?? null,
+    undeclared: pools.get(row.name)?.undeclared ?? new Map(),
   });
 }
 
@@ -272,9 +274,46 @@ function clearFailures(state: State, pool: Pool | undefined): void {
 // it's tried again at once rather than left to wait out its failures.
 export function forgetFailures(state: State, workspaceId: number, name: string): void {
   const pool = state.pools.get(workspaceId)?.get(name);
-  // Nor is it left to wait out the time since it last launched one.
-  if (pool) pool.launchedAt = null;
+  // Nor is it left to wait out the time since it last launched one, or to
+  // hold off from what its workers came up without.
+  if (pool) {
+    pool.launchedAt = null;
+    pool.undeclared.clear();
+  }
   clearFailures(state, pool);
+}
+
+// A pool launches for what it hosts, which it knows by module, and a worker
+// can come up without a target in one: its code is older than the manifest, or
+// its image hasn't the module. That worker doesn't take what it was launched
+// for, and left at that the pool would launch another, and another. So the
+// pool holds off launching for the target, for longer each time, as it does
+// when a launch fails. It's for that target alone: the worker is a good one
+// for the rest of what the pool hosts.
+function noteDeclared(state: State, pool: Pool, session: Session): void {
+  const now = state.now();
+  let changed = false;
+  for (const key of [...pool.undeclared.keys()]) {
+    if (session.targets.has(key)) changed = pool.undeclared.delete(key) || changed;
+  }
+  for (const queue of state.queues.values()) {
+    const head = queue[0];
+    if (!head || head.workspaceId !== pool.workspaceId) continue;
+    const key = targetKey(head.workspaceId, head.module, head.target);
+    if (session.targets.has(key) || undeclaredUntil(pool, key) > now) continue;
+    if (!hostsModule(pool, head.module)) continue;
+    if (!poolMatches(pool, head.options.effectiveRequires ?? {})) continue;
+    pool.undeclared.set(key, { count: (pool.undeclared.get(key)?.count ?? 0) + 1, at: now });
+    changed = true;
+  }
+  // The queue says so.
+  if (changed) state.touchWorkers(pool.workspaceId, pool.name);
+}
+
+// Until when a pool is holding off launching for a target, if it is.
+function undeclaredUntil(pool: Pool, key: string): number {
+  const missed = pool.undeclared.get(key);
+  return missed ? missed.at + backoffMs(missed.count) : -Infinity;
 }
 
 // Sessions
@@ -419,7 +458,11 @@ export function declared(state: State, session: Session): void {
   session.readyDeadline = null;
   session.idleAt = state.now();
   const worker = workerOf(state, session);
-  if (worker) clearFailures(state, poolOf(state, worker));
+  if (!worker) return;
+  const pool = poolOf(state, worker);
+  clearFailures(state, pool);
+  // One that's being replaced says nothing about those in its place.
+  if (pool && worker.state === "active") noteDeclared(state, pool, session);
 }
 
 // A worker that has connected but not said what it can run is given until a
@@ -1150,13 +1193,23 @@ function planLaunches(state: State, now: number): void {
     const head = queue[0];
     if (!head || !state.gives(head.workspaceId)) continue;
     const requires = head.options.effectiveRequires ?? {};
-    const candidates = [...(state.pools.get(head.workspaceId)?.values() ?? [])].filter(
-      (pool) =>
-        !pool.disabled &&
-        launcherOf(pool) !== null &&
-        hostsModule(pool, head.module) &&
-        poolMatches(pool, requires),
-    );
+    const key = targetKey(head.workspaceId, head.module, head.target);
+    const candidates = [...(state.pools.get(head.workspaceId)?.values() ?? [])]
+      .filter(
+        (pool) =>
+          !pool.disabled &&
+          launcherOf(pool) !== null &&
+          hostsModule(pool, head.module) &&
+          poolMatches(pool, requires),
+      )
+      // Not one whose workers come up without the target, until it's due
+      // another try.
+      .filter((pool) => {
+        const until = undeclaredUntil(pool, key);
+        if (until <= now) return true;
+        state.nextLaunchAt = Math.min(state.nextLaunchAt ?? Infinity, until);
+        return false;
+      });
     if (candidates.length === 0) continue;
     // Spread between the pools that would take each, as far as matters: past
     // what a pool could launch for, more demand changes nothing, and stopping
@@ -1285,6 +1338,8 @@ function launchDueAt(pool: Pool, counts: Counts): number {
 //   `retryAt`, if a pool is holding off).
 // - `failing`: launches are failing, the latest with `error`, and are next
 //   tried at `retryAt`.
+// - `undeclared`: the pools' workers come up without the target, and one is
+//   next tried at `retryAt`.
 // - `full`: the pools have as many workers as they may.
 // - `busy`: there are only workers started some other way, and they're full.
 // - `disabled`: the pools that would take it are disabled.
@@ -1293,7 +1348,7 @@ function launchDueAt(pool: Pool, counts: Counts): number {
 // - `none`: nothing hosts its module at all.
 export function poolsGate(
   state: State,
-  queued: Pick<Queued, "workspaceId" | "module" | "options">,
+  queued: Pick<Queued, "workspaceId" | "module" | "target" | "options">,
   busy: boolean,
   now: number,
 ): Json {
@@ -1310,12 +1365,20 @@ export function poolsGate(
     poolMatches(pool, queued.options.effectiveRequires ?? {}),
   );
   const taking = matching.filter((pool) => withinMaxDuration(pool, queued.options.timeoutMs));
-  const enabled = taking.filter((pool) => !pool.disabled);
-  if (enabled.length === 0) {
+  const willing = taking.filter((pool) => !pool.disabled);
+  if (willing.length === 0) {
     if (busy) return gate("busy", []);
     if (taking.length > 0) return gate("disabled", taking);
     if (matching.length > 0) return gate("too_long", matching);
     return hosting.length > 0 ? gate("requires", hosting) : gate("none", []);
+  }
+  // Those whose workers have the target, as far as is known. With none, it's
+  // waiting on one that's holding off to try again.
+  const key = targetKey(queued.workspaceId, queued.module, queued.target);
+  const enabled = willing.filter((pool) => undeclaredUntil(pool, key) <= now);
+  if (enabled.length === 0) {
+    const retryAt = Math.min(...willing.map((pool) => undeclaredUntil(pool, key)));
+    return gate("undeclared", willing, { retryAt });
   }
   const counts = poolCounts(state);
   const count = (pool: Pool) => counts.get(pool) ?? EMPTY;

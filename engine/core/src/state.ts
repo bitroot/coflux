@@ -189,6 +189,11 @@ export interface Pool {
   // that one that exits at once isn't replaced at once. Only in memory: after
   // losing it, the latest of its active workers stands in.
   launchedAt: number | null;
+  // The targets (by `targetKey`) that workers it launched came up without,
+  // though it hosts their modules: how many times running, and when the
+  // latest was, for holding off launching for them again. Only in memory:
+  // losing it costs a launch.
+  undeclared: Map<string, { count: number; at: number }>;
 }
 
 export interface Queued {
