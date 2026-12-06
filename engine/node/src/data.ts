@@ -178,6 +178,13 @@ export async function blobs(
   if (reply.body === undefined || typeof reply.body === "string" || request.method === "HEAD") {
     response.end(typeof reply.body === "string" ? reply.body : undefined);
   } else {
-    await pipeline(reply.body, response);
+    // Closed here if the client goes (which it can before this starts, when
+    // the pipeline leaves the file open), as an open file that's collected
+    // stops the process.
+    try {
+      await pipeline(reply.body, response);
+    } catch {
+      reply.body.destroy();
+    }
   }
 }
