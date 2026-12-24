@@ -6,7 +6,7 @@ import { chmodSync, mkdtempSync, writeFileSync } from "node:fs";
 import { type IncomingHttpHeaders, createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { test } from "node:test";
 import {
   Aws,
@@ -442,6 +442,14 @@ test("a process pool is checked for its directory and the CLI it runs", async ()
     error: "launch_process_failed",
     detail: "The CLI /nonexistent/coflux can't be run",
   });
+
+  // Found as it is to launch it: by name on the path, or from the directory.
+  const named = new ProcessLauncher(basename(cli), tmpdir());
+  const checkWith = (path: string) =>
+    named.check({ pool: "p", launcher: { type: "process", directory: tmpdir() }, env: { PATH: path }, args: [] });
+  assert.equal((await checkWith(`/nonexistent:${dirname(cli)}`)).ok, true);
+  assert.equal((await checkWith("/nonexistent")).ok, false);
+  assert.equal((await check(new ProcessLauncher(`./${basename(cli)}`, tmpdir()), dirname(cli))).ok, true);
 });
 
 test("a process the engine stopped as it stopped is found to have been stopped once it starts again, and one killed otherwise to be lost", async () => {

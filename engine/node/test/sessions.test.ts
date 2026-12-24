@@ -273,14 +273,14 @@ test("an execution whose assignment was lost with the connection is abandoned, a
   const { harness, workspace } = setup();
   const session = harness.worker("a", workspace, ["ok"], { concurrency: 1 });
   const { executionId } = harness.submit(workspace, "ok", { retries: { limit: 1 } });
+  // It may only just have been sent, so it isn't missed yet.
+  harness.message("a", "record_heartbeats", [{}]);
+  assert.equal(harness.execution(workspace, executionId).result ?? null, null);
   harness.disconnect("a");
   harness.now += 2_000;
   harness.reconnect("b", workspace, session);
   harness.declare("b", ["ok"], { concurrency: 1 });
-  // It may only just have been sent, so it's given time to be reported.
-  harness.message("b", "record_heartbeats", [{}]);
-  assert.equal(harness.execution(workspace, executionId).result ?? null, null);
-  harness.now += 30_000;
+  // An idle worker sends one on each connection, and no more.
   harness.message("b", "record_heartbeats", [{}]);
   assert.equal(harness.execution(workspace, executionId).result.type, "abandoned");
   harness.advance(60_000);

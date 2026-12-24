@@ -602,6 +602,15 @@ function resolveLauncher(
       reason: "endpoint_unsupported",
     };
   }
+  // Nor with this, which was how AWS credentials were named. Without them the
+  // engine's own would be used, which could be for another account.
+  if (config["credentialsSecret"] !== undefined) {
+    return {
+      error: "launch_credentials_unsupported",
+      detail: "credentialsSecret has been replaced by credentialsSecrets",
+      reason: "credentials_unsupported",
+    };
+  }
   const workspace = workspaceName(state, workspaceId) ?? "";
   const launcher: Launcher = {
     ...(config as Launcher),
@@ -919,15 +928,21 @@ function checkWarnings(state: State, pool: Pool): CheckWarning[] {
 // The host has made a check.
 export function checked(state: State, key: string, result: CheckResult): void {
   const now = state.now();
-  for (const [other, { at }] of state.checks) {
-    if (now - at > CHECK_TTL_MS) state.checks.delete(other);
+  for (const other of state.checks.keys()) {
+    if (!hasCheck(state, other)) state.checks.delete(other);
   }
   state.checks.set(key, { result, at: now });
 }
 
+// Whether there's a result waiting that's recent enough to use.
+export function hasCheck(state: State, key: string): boolean {
+  const entry = state.checks.get(key);
+  return entry !== undefined && state.now() - entry.at <= CHECK_TTL_MS;
+}
+
 // A check's result, for the request that asked for it, which has it once.
 export function takeCheck(state: State, key: string): CheckResult | undefined {
-  const entry = state.checks.get(key);
+  const entry = hasCheck(state, key) ? state.checks.get(key) : undefined;
   state.checks.delete(key);
   return entry?.result;
 }

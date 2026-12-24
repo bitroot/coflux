@@ -18,7 +18,7 @@ import { type ChildProcess, execFile, spawn } from "node:child_process";
 import { closeSync, constants as fs, existsSync, mkdirSync, openSync, rmSync, writeFileSync } from "node:fs";
 import { access, open, stat } from "node:fs/promises";
 import { constants } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import type {
   CheckRequest,
   CheckResult,
@@ -85,7 +85,7 @@ export class ProcessLauncher implements WorkerLauncher {
   ) {}
 
   // What a worker would be started in, and with.
-  async check({ launcher, args }: CheckRequest): Promise<CheckResult> {
+  async check({ launcher, env, args }: CheckRequest): Promise<CheckResult> {
     const directory = launcher["directory"] as string;
     const isDirectory = await stat(directory).then(
       (s) => s.isDirectory(),
@@ -94,11 +94,7 @@ export class ProcessLauncher implements WorkerLauncher {
     if (!isDirectory) {
       return { ok: false, error: "launch_process_failed", detail: `There's no directory ${directory}` };
     }
-    const runnable = await access(this.cliPath, fs.X_OK).then(
-      () => true,
-      () => false,
-    );
-    if (!runnable) {
+    if (!(await runnable(this.cliPath, directory, workerEnv(env)["PATH"]))) {
       return { ok: false, error: "launch_process_failed", detail: `The CLI ${this.cliPath} can't be run` };
     }
     return { ok: true, detail: `Runs ${this.cliPath} worker ${args.join(" ")} in ${directory}` };
@@ -239,6 +235,23 @@ export class ProcessLauncher implements WorkerLauncher {
 
 // The engine's environment, less its own settings (its secret among them),
 // with what the worker needs on top.
+// Whether there's a command to run, looked for as `spawn` does: a bare name on
+// the path, and a path from the directory it would be run in.
+async function runnable(command: string, directory: string, path = "/usr/bin:/bin"): Promise<boolean> {
+  const candidates = command.includes("/")
+    ? [resolve(directory, command)]
+    : path.split(":").map((entry) => resolve(directory, entry, command));
+  for (const candidate of candidates) {
+    try {
+      await access(candidate, fs.X_OK);
+      if ((await stat(candidate)).isFile()) return true;
+    } catch {
+      // Not there, or not to be run.
+    }
+  }
+  return false;
+}
+
 function workerEnv(env: { [name: string]: string }): NodeJS.ProcessEnv {
   const inherited = Object.fromEntries(
     Object.entries(process.env).filter(([name]) => !name.startsWith("COFLUX_")),

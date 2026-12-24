@@ -27,7 +27,6 @@ import {
   recordResultDependency,
   suspend,
 } from "./lifecycle.ts";
-import { LIVENESS_TIMEOUT_MS } from "./scheduler.ts";
 import type { Session, State, Retries, Tags } from "./state.ts";
 import { targetKey } from "./state.ts";
 import {
@@ -184,13 +183,9 @@ export function workerMessage(state: State, session: Session, message: WorkerMes
         if (session.running.has(id)) session.running.set(id, true);
         else if (finishedOn(state, session, id)) state.command(conn, "abort", [id]);
       }
-      // One that's never been reported may only just have been sent. If it was
-      // sent long enough ago, it was lost, along with the connection.
+      // One that's never been reported may only just have been sent.
       for (const [id, seen] of [...session.running]) {
-        if (id in reported) continue;
-        if (seen || assignedBefore(state, id, state.now() - LIVENESS_TIMEOUT_MS)) {
-          complete(state, id, { type: "abandoned" });
-        }
+        if (seen && !(id in reported)) complete(state, id, { type: "abandoned" });
       }
       return;
     }
@@ -601,19 +596,6 @@ function askInput(state: State, session: Session, message: WorkerMessage): void 
     session.conn!,
     "error" in result ? [3, message.id!, result.error] : [2, message.id!, result.id],
   );
-}
-
-function assignedBefore(state: State, id: string, time: number): boolean {
-  const key = executionKey(state, id);
-  const row =
-    key &&
-    state.sql.get<{ assigned_at: number | null }>(
-      "SELECT assigned_at FROM executions WHERE run_id = ? AND step = ? AND attempt = ?",
-      key.runId,
-      key.step,
-      key.attempt,
-    );
-  return row?.assigned_at != null && row.assigned_at <= time;
 }
 
 function select(state: State, session: Session, message: WorkerMessage): void {

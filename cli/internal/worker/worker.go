@@ -62,16 +62,13 @@ type Worker struct {
 	workspaceID string // resolved external workspace ID
 	sessionID   string
 
-	// Whether the last heartbeat sent reported nothing running. Only touched
-	// by the heartbeat loop.
-	heartbeatIdle bool
-	pool          *pool.Pool
-	blobs         *blob.Manager
-	logs          logstore.Store
-	metrics       metric.Store
-	tracker       *metric.Tracker
-	throttle      *metric.Throttle
-	checkpoints   *checkpoint.Throttle
+	pool        *pool.Pool
+	blobs       *blob.Manager
+	logs        logstore.Store
+	metrics     metric.Store
+	tracker     *metric.Tracker
+	throttle    *metric.Throttle
+	checkpoints *checkpoint.Throttle
 
 	connMu sync.RWMutex
 	conn   *api.Connection
@@ -1070,17 +1067,24 @@ func (w *Worker) heartbeatLoop(ctx context.Context) {
 	ticker := time.NewTicker(w.heartbeatInterval)
 	defer ticker.Stop()
 
+	// Whether the last one sent on this connection reported nothing running.
+	// There's always one, even with nothing to report: it's how the engine
+	// finds out that something it gave the worker was lost with the last
+	// connection.
+	idle := false
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			w.sendHeartbeat(ctx)
+			idle = w.sendHeartbeat(idle)
 		}
 	}
 }
 
-func (w *Worker) sendHeartbeat(ctx context.Context) {
+// sendHeartbeat reports what's running, unless that's nothing and the engine
+// has been told so (wasIdle). It gives whether it now has.
+func (w *Worker) sendHeartbeat(wasIdle bool) bool {
 	w.mu.RLock()
 	statuses := make(map[string]int)
 	for id, state := range w.executions {
@@ -1111,19 +1115,20 @@ func (w *Worker) sendHeartbeat(ctx context.Context) {
 	// idle worker doesn't keep the engine awake. The connection's pings are
 	// what show it's alive.
 	idle := len(statuses) == 0
-	if idle && w.heartbeatIdle {
-		return
+	if idle && wasIdle {
+		return true
 	}
 
 	// Send heartbeat via WebSocket (like Python does with record_heartbeats)
 	conn := w.getConn()
 	if conn == nil {
-		return // Not connected, skip heartbeat
+		return wasIdle // Not connected, skip heartbeat
 	}
-	w.heartbeatIdle = idle
 	if err := conn.Notify("record_heartbeats", statuses); err != nil {
 		w.logger.Error("heartbeat failed", "error", err)
+		return false
 	}
+	return idle
 }
 
 // ExecutionHandler implementation

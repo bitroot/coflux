@@ -14,6 +14,7 @@ import {
   poolFailing,
   refreshPool,
   retireWorkers,
+  hasCheck,
   takeCheck,
   workersValue,
 } from "./fleet.ts";
@@ -729,7 +730,7 @@ export function checksNeeded(
   return (workspace, pools) => {
     for (const [name, pool] of pools) {
       const check = definitionCheck(state, workspace.id, name, pool, false);
-      if ("key" in check && !state.checks.has(check.key)) needs.push(check);
+      if ("key" in check && !hasCheck(state, check.key)) needs.push(check);
     }
     return { status: 0, error: "unsaved" };
   };

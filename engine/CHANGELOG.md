@@ -48,7 +48,7 @@ Changes:
 - Renames `stop_worker` and `resume_worker` to `drain_worker` and `undrain_worker`, which is what they do. The old names are still accepted. Either can name the worker's pool (`poolName`), which it then has to be in, and a worker that has already been asked to stop can't be undrained (`409 stopping`), nor one that's been replaced, restarted or had its pool deleted (`409 retired`).
 - Sets secrets for workspace patterns (`workspaces`, replacing `scope`), the nearest pattern winning. Setting one needs access to every pattern given.
 - Sets several secrets in one request (`set_secrets`, replacing `set_secret`), so that values that change together, such as a key's ID and its secret, are never seen half changed.
-- Names a pool's AWS credentials as a secret for each part (`credentialsSecrets`, with `accessKeyId` and `secretAccessKey`), replacing `credentialsSecret` and its JSON value.
+- Names a pool's AWS credentials as a secret for each part (`credentialsSecrets`, with `accessKeyId` and `secretAccessKey`), replacing `credentialsSecret` and its JSON value. A pool still saved with that isn't launched for (`launch_credentials_unsupported`).
 - Refuses a Kubernetes pool's `resources` that have anything but `cpu`, `memory`, `gpu` and `limits` (of `cpu` and `memory`), which were taken before and then left out of the pod: `requests`, for one.
 - Refuses a Kubernetes pool's `namespace` that isn't a namespace's name (lowercase letters, digits and hyphens, at most 63), which was put into the API's paths as it was.
 - Changes a pool's `labels`, `annotations`, `nodeSelector` and `resources` a key at a time in `update_pool`, as its `env` is: a key that's given is set, or unset with `null`, and the rest are left. A patch used to replace each whole.
@@ -59,7 +59,7 @@ Changes:
 - Refuses a worker whose session isn't valid before its connection is opened (`401 session_invalid`), rather than opening it and then closing it.
 - Refuses to start on a data directory that another engine is using (it holds a lock on `engine.lock`). One engine has to stop before another starts in its place.
 - Gives a workflow submitted from another its `timeout` and `recurrent`, which were dropped.
-- Abandons an execution, to be retried as its options say, that a worker still doesn't report 30 seconds after it was assigned: one lost along with the worker's connection, which used to keep its slot.
+- Abandons an execution, to be retried as its options say, that a worker doesn't report once it's reconnected: one lost along with its last connection, which used to keep its slot.
 - Restricts a project id to one label of a hostname.
 - Requires a run's topics, and `cancel_execution`, to name a workspace the run belongs to.
 - Refuses input schema patterns that can take exponential time to match.

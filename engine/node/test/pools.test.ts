@@ -2167,3 +2167,45 @@ test("a check warns of a disabled pool, and of remote workers told to connect to
   request("disable_pool", { poolName: "local" });
   assert.deepEqual(request("check_pool", { poolName: "local" }).body.warnings, [{ code: "pool_disabled" }]);
 });
+
+test("a check's result isn't used once it's old", () => {
+  const { harness, workspace, create } = pools();
+  const at = (directory: string) => ({ modules: ["test"], launcher: { ...PROCESS, directory } });
+  const save = (directory: string) => ({
+    method: "POST",
+    path: "/api/update_pool",
+    query: {},
+    headers: {},
+    body: JSON.stringify({ workspaceId: workspace, poolName: "p", pool: at(directory) }),
+  });
+  create("p", at("/one"));
+  // Two of the same save at once: the second has nothing to change by the time
+  // it's made, so its result is left.
+  const { engine } = harness;
+  const needs = [engine.prefetch(save("/two")), engine.prefetch(save("/two"))];
+  for (const [need] of needs) {
+    assert.ok(need?.type === "check");
+    engine.checked(need.key, { ok: true });
+    assert.equal(engine.http(save("/two")).status, 204);
+  }
+  assert.equal(harness.http(save("/three")).status, 204);
+  harness.now += 60_001;
+  harness.checker = () => ({ ok: false, error: "launch_process_failed" });
+  assert.equal(harness.http(save("/two")).status, 422);
+});
+
+test("a pool saved with its AWS credentials named as they used to be isn't launched for with the engine's own", () => {
+  const { harness, workspace, request, create } = pools(["ecs"]);
+  create("p", {
+    modules: ["test"],
+    launcher: { type: "ecs", cluster: "c", taskDefinition: "t", region: "eu-west-1" },
+  });
+  harness.sql.run(
+    "UPDATE pool_versions SET definition = json_set(definition, '$.launcher.credentialsSecret', 'aws')",
+  );
+  harness.restart();
+  harness.submit(workspace);
+  assert.deepEqual(calls(harness, "launch"), []);
+  assert.equal(poolWorkers(harness, workspace)[0].startError, "launch_credentials_unsupported");
+  assert.equal(request("check_pool", { poolName: "p" }).body.error, "launch_credentials_unsupported");
+});

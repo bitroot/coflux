@@ -27,6 +27,7 @@ import {
   activated,
   checked,
   fleetDeadline,
+  hasCheck,
   launched,
   loadFleet,
   poolCheck,
@@ -620,6 +621,9 @@ export class Engine {
     session.lastSeenAt = now;
     session.seenWrittenAt = now;
     if (session.running.size > 0) session.checkAt = now + LIVENESS_TIMEOUT_MS;
+    // Whatever it was sent was on an earlier connection, so it has it by now or
+    // it was lost with that: if it's not in the next heartbeat, it's not running.
+    for (const id of session.running.keys()) session.running.set(id, true);
     activated(state, session);
     state.workers.set(conn, session.id);
     state.touchSession(session);
@@ -1025,7 +1029,7 @@ function checkNeeds(state: State, request: HttpRequest, access: Access): Need[] 
   }
   const name = body["poolName"];
   const check = typeof name === "string" ? poolCheck(state, workspace.id, name) : undefined;
-  if (!check || !("key" in check) || state.checks.has(check.key)) return [];
+  if (!check || !("key" in check) || hasCheck(state, check.key)) return [];
   return [{ type: "check", key: check.key, ...check.request }];
 }
 

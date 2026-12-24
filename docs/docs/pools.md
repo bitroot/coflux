@@ -837,7 +837,7 @@ Pools can also declare what they _accept_. When a pool defines `accepts` tags, o
 ```bash
 coflux pools create gpu-pool --type docker \
   --set image=myorg/gpu-worker:latest \
-  --accepts gpu:A100,H100 \
+  --accepts gpu:A100,gpu:H100 \
   --modules myapp.workflows
 ```
 

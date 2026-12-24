@@ -38,8 +38,8 @@ Changes:
 - Leaves up to five minutes between attempts when the engine refuses a worker's connection.
 - Waits for a batch of logs or metrics that's being sent when a worker stops.
 - Orders what `coflux logs` prints by time.
-- Sends a bare tag (`--provides gpu`, `--requires gpu`) as any value (`true`) rather than the value `"true"`, and takes `gpu = true` in a pools file to mean the same. `--provides` in `coflux.toml` and on `coflux worker` takes comma-separated values (`gpu:A100,H100`), as the pool commands do.
-- Sends no heartbeats from a worker with nothing running, and aborts executions the engine no longer lists as the worker's after a reconnect.
+- Sends a bare tag (`--provides gpu`, `--requires gpu`) as any value (`true`) rather than the value `"true"`, and takes `gpu = true` in a pools file to mean the same. An entry of `provides` or `accepts` in `coflux.toml` can give several values, separated by commas (`"gpu:A100,H100"`). On the command line a comma separates tags, so the key is repeated (`--provides gpu:A100,gpu:H100`).
+- Sends no heartbeats from a worker with nothing running, beyond one on each connection, and aborts executions the engine no longer lists as the worker's after a reconnect.
 - Shows `coflux queue` once, rather than watching it, when its output isn't a terminal.
 - Prints the IDs `submit --no-wait -o json` does with `submit -o json`, and the run's `result`, as `runs result -o json` gives it, rather than the whole run (which `runs inspect -o json` gives).
 
