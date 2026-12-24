@@ -57,6 +57,7 @@ def test_worker_in_workspace_topics(worker):
         [(session_id, session)] = sessions().items()
         assert session == {
             "connected": True,
+            "activated": True,
             "executing": 0,
             "concurrency": 2,
             "poolName": None,

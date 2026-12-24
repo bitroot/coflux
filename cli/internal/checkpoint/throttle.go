@@ -25,9 +25,10 @@ import (
 // read it is never uploaded at all.
 const DefaultInterval = 500 * time.Millisecond
 
-// Sink delivers a coalesced delta to the engine.
+// Sink delivers a coalesced delta to the engine. If wait is set, and there's no
+// connection, it waits for one rather than failing.
 type Sink interface {
-	SetCheckpoints(ctx context.Context, executionID string, set map[string]*adapter.Value, reset []string) error
+	SetCheckpoints(ctx context.Context, executionID string, set map[string]*adapter.Value, reset []string, wait bool) error
 }
 
 // entry is the most recent operation buffered for a name. A name is either
@@ -108,19 +109,21 @@ func (t *Throttle) Record(ctx context.Context, executionID string, set map[strin
 	if !immediate && st.timer == nil {
 		remaining := t.interval - t.now().Sub(st.lastSent)
 		st.timer = t.afterFunc(remaining, func() {
-			_ = t.deliver(context.WithoutCancel(ctx), executionID, st)
+			_ = t.deliver(context.WithoutCancel(ctx), executionID, st, false)
 		})
 	}
 	t.mu.Unlock()
 
 	if immediate {
-		return t.deliver(ctx, executionID, st)
+		return t.deliver(ctx, executionID, st, false)
 	}
 	return nil
 }
 
 // Flush delivers anything buffered for the execution and returns once the
-// engine has acknowledged it. Safe to call when nothing is pending.
+// engine has acknowledged it. Safe to call when nothing is pending. Other
+// deliveries that fail for want of a connection leave the delta for a later
+// one, but there may be nothing after this, so it waits.
 func (t *Throttle) Flush(ctx context.Context, executionID string) error {
 	t.mu.Lock()
 	st, ok := t.execs[executionID]
@@ -129,7 +132,7 @@ func (t *Throttle) Flush(ctx context.Context, executionID string) error {
 	if !ok {
 		return nil
 	}
-	return t.deliver(ctx, executionID, st)
+	return t.deliver(ctx, executionID, st, true)
 }
 
 // Remove drops buffered state for a finished execution. Callers are expected
@@ -153,7 +156,7 @@ func (t *Throttle) Remove(executionID string) {
 // The send lock is taken *before* t.mu, and t.mu is never held while
 // acquiring it, so concurrent callers serialise into a consistent order:
 // whoever holds the send lock snapshots last and therefore sends last.
-func (t *Throttle) deliver(ctx context.Context, executionID string, st *state) error {
+func (t *Throttle) deliver(ctx context.Context, executionID string, st *state, wait bool) error {
 	st.sending.Lock()
 	defer st.sending.Unlock()
 
@@ -182,7 +185,7 @@ func (t *Throttle) deliver(ctx context.Context, executionID string, st *state) e
 	st.lastSent = t.now()
 	t.mu.Unlock()
 
-	err := t.sink.SetCheckpoints(ctx, executionID, set, reset)
+	err := t.sink.SetCheckpoints(ctx, executionID, set, reset, wait)
 	if err != nil {
 		// Put the delta back so a later write or an explicit flush retries
 		// it. Names written while this send was in flight are newer and win.

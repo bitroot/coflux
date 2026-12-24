@@ -1,10 +1,12 @@
-import { type HttpRequest, type HttpResponse, failure, json, operation } from "./api.ts";
+import { type HttpRequest, type HttpResponse, failure, json, operation, poolChecksNeeded } from "./api.ts";
 import {
+  type Access,
   type Principal,
   authenticate,
   coversAny,
   studioKeysFetched,
   studioKeysUrl,
+  tokenSession,
 } from "./auth.ts";
 import { exceeded } from "./caps.ts";
 import {
@@ -20,18 +22,30 @@ import {
   stored,
 } from "./cold.ts";
 import { isObject } from "./fields.ts";
-import { decodeBase64Url, sha256 } from "./hash.ts";
+import { decodeBase64Url } from "./hash.ts";
 import {
   activated,
+  checked,
   fleetDeadline,
+  hasCheck,
   launched,
   loadFleet,
+  poolCheck,
   polled,
   runFleet,
   stopped,
   workerExited,
 } from "./fleet.ts";
-import type { Attachment, ConnId, Host, LaunchResult, PollResult, StopResult } from "./host.ts";
+import type {
+  Attachment,
+  CheckRequest,
+  CheckResult,
+  ConnId,
+  Host,
+  LaunchResult,
+  PollResult,
+  StopResult,
+} from "./host.ts";
 import {
   abandon,
   admit,
@@ -66,14 +80,19 @@ import { loadStreams } from "./streams.ts";
 import { type Json, Topics } from "./topics.ts";
 import { type Usage, usage } from "./usage.ts";
 import { route } from "./views.ts";
-import { type WorkerMessage, namedRuns, workerMessage } from "./worker.ts";
+import { type WorkerMessage, cancelLosers, namedRuns, workerMessage } from "./worker.ts";
 import { liveWorkspace, loadWorkspaces, WORKSPACES, type WorkspaceRow } from "./workspaces.ts";
 
 export type { EngineConfig, Hold, HttpRequest, HttpResponse, Limits };
 
 // What the host has to fetch before making a request: a URL, given to
-// `fetched`, or an object from cold storage, given to `coldLoaded`.
-export type Need = { type: "url"; url: string } | { type: "cold"; key: string };
+// `fetched`; an object from cold storage, given to `coldLoaded`; or a check of
+// a pool's launcher, made with what a launch would be (less a session) and
+// given to `checked`.
+export type Need =
+  | { type: "url"; url: string }
+  | { type: "cold"; key: string }
+  | ({ type: "check"; key: string } & CheckRequest);
 
 export type Upgrade =
   | { ok: true; protocol: string | null; attachment: Attachment }
@@ -160,10 +179,12 @@ export class Engine {
       created_at: number;
       created_by: string | null;
     }>(
-      `SELECT id, external_id, secret_hash, workspace_id, provides, accepts, targets, concurrency,
-         activation_timeout_ms, reconnection_timeout_ms, activated_at,
-         disconnected_at, seen_at, executions, idle_at, draining_at, created_at, created_by
-       FROM sessions WHERE expired_at IS NULL`,
+      `SELECT s.id, s.external_id, s.secret_hash, s.workspace_id, s.provides, s.accepts,
+         t.targets, s.concurrency, s.activation_timeout_ms, s.reconnection_timeout_ms,
+         s.activated_at, s.disconnected_at, s.seen_at, s.executions, s.idle_at, s.draining_at,
+         s.created_at, s.created_by
+       FROM sessions s LEFT JOIN target_sets t ON t.id = s.target_set_id
+       WHERE s.expired_at IS NULL`,
     )) {
       state.addSession({
         id: row.id,
@@ -308,6 +329,7 @@ export class Engine {
       handles: string;
       expires_at: number | null;
       suspend: number;
+      cancel_remaining: number;
     }>("SELECT * FROM parked_calls")) {
       // Without its connection the call has failed, and the worker will send it
       // again when it's back.
@@ -326,6 +348,7 @@ export class Engine {
         handles: JSON.parse(row.handles) as string[],
         expiresAt: row.expires_at,
         suspend: row.suspend === 1,
+        cancelRemaining: row.cancel_remaining === 1,
       });
     }
 
@@ -346,6 +369,8 @@ export class Engine {
         const value = fn();
         assign(state);
         if (runFleet(state)) assign(state);
+        // Cancelling can finish something that another call was waiting on.
+        while (cancelLosers(state)) assign(state);
         return value;
       });
       if (grows) noticeSize(state);
@@ -355,6 +380,7 @@ export class Engine {
       return result;
     } catch (error) {
       state.effects.length = before;
+      state.losers = [];
       this.load();
       if (this.waking) {
         this.wakeFailures++;
@@ -419,7 +445,11 @@ export class Engine {
       for (const session of [...state.sessions.values()]) {
         this.checkLiveness(session, now);
         if (session.expiresAt !== null && session.expiresAt <= now) {
-          state.sql.run("UPDATE sessions SET expired_at = ? WHERE id = ?", now, session.id);
+          state.sql.run(
+            "UPDATE sessions SET expired_at = ?, secret_hash = '' WHERE id = ?",
+            now,
+            session.id,
+          );
           abandon(state, session);
           state.removeSession(session);
         }
@@ -498,6 +528,10 @@ export class Engine {
       socketToken(request.headers["sec-websocket-protocol"], prefix);
 
     if (request.path === "/worker") {
+      // Checked before there's a socket, so that only a worker gets one. The
+      // rest of what could refuse it is looked at once it's connected.
+      const session = tokenSession(this.state, token("session."));
+      if (!session) return { ok: false, response: failure(401, "session_invalid") };
       return {
         ok: true,
         protocol: "v1",
@@ -547,10 +581,8 @@ export class Engine {
 
   private resume(conn: ConnId, token: string | null, workspace: string | null): void {
     const { state } = this;
-    const [externalId, secret] = (token ?? "").split(".");
-    const id = state.sessionIds.get(externalId ?? "");
-    const session = id === undefined ? undefined : state.sessions.get(id);
-    if (!session || !secret || sha256(secret) !== session.secretHash) {
+    const session = tokenSession(state, token);
+    if (!session) {
       state.close(conn, "session_invalid");
       return;
     }
@@ -574,6 +606,7 @@ export class Engine {
     if (session.conn !== null) {
       state.workers.delete(session.conn);
       state.close(session.conn, "replaced");
+      this.releaseCalls(session);
     }
     const now = state.now();
     state.sql.run(
@@ -588,6 +621,9 @@ export class Engine {
     session.lastSeenAt = now;
     session.seenWrittenAt = now;
     if (session.running.size > 0) session.checkAt = now + LIVENESS_TIMEOUT_MS;
+    // Whatever it was sent was on an earlier connection, so it has it by now or
+    // it was lost with that: if it's not in the next heartbeat, it's not running.
+    for (const id of session.running.keys()) session.running.set(id, true);
     activated(state, session);
     state.workers.set(conn, session.id);
     state.touchSession(session);
@@ -729,6 +765,16 @@ export class Engine {
     });
   }
 
+  // Drops the calls a session's worker was waiting on, as its connection has
+  // gone. It makes them again on its next one, where the numbers it gives its
+  // requests start from the beginning.
+  private releaseCalls(session: Session): void {
+    const { state } = this;
+    for (const [from, calls] of [...state.callers]) {
+      if (session.running.has(from)) for (const waiter of [...calls]) release(state, waiter);
+    }
+  }
+
   private disconnect(conn: ConnId): void {
     const { state } = this;
     const id = state.workers.get(conn);
@@ -736,9 +782,7 @@ export class Engine {
     state.workers.delete(conn);
     const session = state.sessions.get(id);
     if (!session) return;
-    for (const [from, calls] of [...state.callers]) {
-      if (session.running.has(from)) for (const waiter of [...calls]) release(state, waiter);
-    }
+    this.releaseCalls(session);
     const now = state.now();
     session.conn = null;
     session.checkAt = null;
@@ -826,19 +870,28 @@ export class Engine {
   }
 
   // What the engine needs fetched before it can answer this request, since it
-  // can't wait for anything: Studio's keys, or archived runs the request names.
-  // The host fetches each, gives the results to `fetched` and `coldLoaded`, and
-  // asks again, until nothing's needed. Then it makes the request as usual. A
-  // request is only let have what it needs from cold storage once the keys it
-  // might need to be authenticated are in.
+  // can't wait for anything: Studio's keys, archived runs the request names, or
+  // a check of the pool it asks about. The host fetches each, gives the results
+  // to `fetched`, `coldLoaded` and `checked`, and asks again, until nothing's
+  // needed. Then it makes the request as usual. A request is only let have
+  // anything once the keys it might need to be authenticated are in.
   prefetch(request: HttpRequest): Need[] {
     const { state } = this;
     const bearer =
       bearerToken(request) ?? socketToken(request.headers["sec-websocket-protocol"]);
     const url = studioKeysUrl(state, bearer);
     if (url !== null) return [{ type: "url", url }];
-    if (!authenticate(state, bearer, request.headers["host"])) return [];
-    return coldNeeds(state, requestRuns(request)).unloaded.map((key) => ({ type: "cold", key }));
+    const access = authenticate(state, bearer, request.headers["host"]);
+    if (!access) return [];
+    const cold: Need[] = coldNeeds(state, requestRuns(request)).unloaded.map((key) => ({
+      type: "cold",
+      key,
+    }));
+    return [...cold, ...checkNeeds(state, request, access)];
+  }
+
+  checked(key: string, result: CheckResult): void {
+    checked(this.state, key, result);
   }
 
   // Whether an archived run the request names isn't loaded. If one isn't, it's
@@ -904,6 +957,13 @@ export class Engine {
         api_version: state.config.apiVersion,
         access: { workspaces: access.workspaces },
         hold: state.hold,
+        // What a pool can be made with here, which is a matter of where the
+        // engine runs (Cloud only reaches launchers over HTTP).
+        launcherTypes: state.config.launcherTypes ?? [],
+        launcherEndpoints: state.config.launcherEndpoints !== false,
+        // And what a pool's role can be set up to trust, if the host signs
+        // tokens for its launches.
+        identityIssuer: state.config.identityIssuer ?? null,
       });
     }
     if (name === "search" && request.method === "GET") {
@@ -939,7 +999,39 @@ export class Engine {
 const WAKE_RETRY_MIN_MS = 1000;
 const WAKE_RETRY_MAX_MS = 60_000;
 
-const READ_ONLY = new Set(["get_input", "get_catalog", "get_catalog_versions", "get_pools"]);
+const READ_ONLY = new Set([
+  "get_input",
+  "get_catalog",
+  "get_catalog_versions",
+  "get_pools",
+  "check_pool",
+  "get_pool_versions",
+]);
+
+// A pool check is answered from what its launcher said, which only the host
+// can ask, so it's asked for here, for a pool the caller may see that has no
+// result waiting. One that can't get as far as asking is answered without. So
+// are the checks of what a save would leave pools as, before it's made.
+function checkNeeds(state: State, request: HttpRequest, access: Access): Need[] {
+  if (request.method !== "POST" || !request.path.startsWith("/api/")) return [];
+  if (access.type === "session") return [];
+  const body = parseBody(request.body);
+  const workspace = body && liveWorkspace(state, body["workspaceId"]);
+  if (!workspace || !coversAny(access.workspaces, workspace.name)) return [];
+  if (request.path !== "/api/check_pool") {
+    const ifMatch = request.headers["if-match"]?.trim().replace(/^"|"$/g, "") ?? null;
+    const operation = request.path.slice("/api/".length);
+    return poolChecksNeeded(state, operation, body, ifMatch).map((check) => ({
+      type: "check",
+      key: check.key,
+      ...check.request,
+    }));
+  }
+  const name = body["poolName"];
+  const check = typeof name === "string" ? poolCheck(state, workspace.id, name) : undefined;
+  if (!check || !("key" in check) || hasCheck(state, check.key)) return [];
+  return [{ type: "check", key: check.key, ...check.request }];
+}
 
 // A request's body is a JSON object, or it's malformed.
 function parseBody(text: string): Record<string, never> | null {

@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sync"
 )
 
 // Store is the interface for blob storage backends
@@ -60,6 +61,16 @@ type Manager struct {
 	stores    []Store
 	cacheDir  string
 	threshold int // bytes; values larger than this are stored as blobs
+
+	mu          sync.Mutex
+	downloading map[string]*download // by key
+}
+
+// download is one that's under way, for anything else that wants the same blob
+// to wait for.
+type download struct {
+	done chan struct{}
+	err  error
 }
 
 // NewManager creates a new blob manager
@@ -68,6 +79,8 @@ func NewManager(stores []Store, cacheDir string, threshold int) *Manager {
 		stores:    stores,
 		cacheDir:  cacheDir,
 		threshold: threshold,
+
+		downloading: make(map[string]*download),
 	}
 }
 
@@ -127,26 +140,58 @@ func (m *Manager) UploadData(data []byte) (string, error) {
 	return m.stores[0].Put(bytes.NewReader(data))
 }
 
-// Download downloads a blob to the cache directory
+// Download downloads a blob to the cache directory. One that's wanted several
+// times at once (an argument that many executions share, say) is downloaded
+// once.
 func (m *Manager) Download(key string) (string, error) {
-	// Check if already cached
 	cachePath := m.CachePath(key)
-	if _, err := os.Stat(cachePath); err == nil {
+
+	m.mu.Lock()
+	if current, ok := m.downloading[key]; ok {
+		m.mu.Unlock()
+		<-current.done
+		if current.err != nil {
+			return "", current.err
+		}
 		return cachePath, nil
 	}
-
-	// Try each store
-	for _, store := range m.stores {
-		ok, err := store.Download(key, cachePath)
-		if err != nil {
-			return "", err
-		}
-		if ok {
-			return cachePath, nil
-		}
+	if _, err := os.Stat(cachePath); err == nil {
+		m.mu.Unlock()
+		return cachePath, nil
 	}
+	current := &download{done: make(chan struct{})}
+	m.downloading[key] = current
+	m.mu.Unlock()
 
-	return "", fmt.Errorf("blob not found: %s", key)
+	current.err = m.downloadToCache(key, cachePath)
+	m.mu.Lock()
+	delete(m.downloading, key)
+	m.mu.Unlock()
+	close(current.done)
+
+	if current.err != nil {
+		return "", current.err
+	}
+	return cachePath, nil
+}
+
+// downloadToCache downloads a blob beside where it's cached, and moves it there
+// once it's whole, as a file being there is what says that it's cached.
+func (m *Manager) downloadToCache(key, cachePath string) error {
+	if err := os.MkdirAll(filepath.Dir(cachePath), 0755); err != nil {
+		return err
+	}
+	temporary, err := os.CreateTemp(filepath.Dir(cachePath), "download-*")
+	if err != nil {
+		return err
+	}
+	_ = temporary.Close()
+	defer func() { _ = os.Remove(temporary.Name()) }()
+
+	if err := m.DownloadTo(key, temporary.Name()); err != nil {
+		return err
+	}
+	return os.Rename(temporary.Name(), cachePath)
 }
 
 // DownloadTo downloads a blob to a specific path

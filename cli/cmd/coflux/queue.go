@@ -3,11 +3,14 @@ package main
 import (
 	"context"
 	"fmt"
+	"os"
 	"sort"
 	"strings"
 	"time"
 
+	"github.com/bitroot/coflux/cli/internal/tags"
 	"github.com/spf13/cobra"
+	"golang.org/x/term"
 )
 
 var queueNoWatch bool
@@ -15,11 +18,16 @@ var queueNoWatch bool
 var queueCmd = &cobra.Command{
 	Use:   "queue",
 	Short: "Show the execution queue",
-	RunE:  runQueue,
+	Args:  noArgs,
+	Long: `Show the execution queue.
+
+In a terminal, the queue is watched as it changes. Otherwise (piped, or in a
+script) it's shown once.`,
+	RunE: runQueue,
 }
 
 func init() {
-	queueCmd.Flags().BoolVar(&queueNoWatch, "no-watch", false, "Show queue snapshot and exit")
+	queueCmd.Flags().BoolVar(&queueNoWatch, "no-watch", false, "Show queue snapshot and exit, even in a terminal")
 }
 
 type queueEntry struct {
@@ -29,7 +37,10 @@ type queueEntry struct {
 	executeAfter float64
 	assignedAt   float64
 	dependencies []string
-	requires     map[string][]string
+	requires     tags.Set
+	// Why no worker has taken it, where that's all it's waiting for (the
+	// reason of its "workers" gate).
+	workers string
 }
 
 func parseQueueEntries(data map[string]any) []queueEntry {
@@ -53,20 +64,12 @@ func parseQueueEntries(data map[string]any) []queueEntry {
 				if label, ok := parseQueueDependency(d); ok {
 					entry.dependencies = append(entry.dependencies, label)
 				}
-			}
-		}
-		if req, ok := e["requires"].(map[string]any); ok {
-			entry.requires = make(map[string][]string)
-			for k, v := range req {
-				if arr, ok := v.([]any); ok {
-					for _, val := range arr {
-						if sv, ok := val.(string); ok {
-							entry.requires[k] = append(entry.requires[k], sv)
-						}
-					}
+				if gate, ok := d.(map[string]any); ok && gate["type"] == "workers" {
+					entry.workers, _ = gate["reason"].(string)
 				}
 			}
 		}
+		entry.requires = tags.FromJSON(e["requires"])
 		entries = append(entries, entry)
 	}
 	sort.Slice(entries, func(i, j int) bool {
@@ -127,6 +130,8 @@ func parseQueueDependency(raw any) (string, bool) {
 			return fmt.Sprintf("concurrency limit %d (held by %s)", int(limit), strings.Join(holders, ", ")), true
 		}
 		return fmt.Sprintf("concurrency limit %d", int(limit)), true
+	case "workers":
+		return describeWorkersGate(d), true
 	case "hold":
 		// The whole project's, rather than anything about this execution.
 		if reason, ok := d["reason"].(string); ok {
@@ -137,6 +142,73 @@ func parseQueueDependency(raw any) (string, bool) {
 	return kind, kind != ""
 }
 
+// describeWorkersGate says why no worker has taken an execution that's ready,
+// as the engine reasons it: the pools that would take it, and what's keeping
+// them from it.
+func describeWorkersGate(d map[string]any) string {
+	var names []string
+	if raw, ok := d["pools"].([]any); ok {
+		for _, name := range raw {
+			if s, ok := name.(string); ok {
+				names = append(names, s)
+			}
+		}
+	}
+	pools := "pool " + strings.Join(names, ", ")
+	if len(names) > 1 {
+		pools = "pools " + strings.Join(names, ", ")
+	}
+	// When it's next tried, where the engine is holding off.
+	in := ""
+	if retryAt, ok := d["retryAt"].(float64); ok {
+		if wait := int64(retryAt) - time.Now().UnixMilli(); wait > 0 {
+			in = " in " + formatDurationMs((wait+999)/1000*1000)
+		}
+	}
+	reason, _ := d["reason"].(string)
+	switch reason {
+	case "starting":
+		if in != "" {
+			return fmt.Sprintf("a worker, launching%s (%s)", in, pools)
+		}
+		return fmt.Sprintf("a worker starting (%s)", pools)
+	case "failing":
+		text := pools + " failing"
+		if failure, ok := d["error"].(string); ok && failure != "" {
+			text += ": " + failure
+		}
+		if in != "" {
+			text += ", retrying" + in
+		}
+		return text
+	case "undeclared":
+		text := "workers of " + pools + " don't run it"
+		if in != "" {
+			text += ", retrying" + in
+		}
+		return text
+	case "full":
+		return pools + " at its worker limit"
+	case "busy":
+		return "a worker with room"
+	case "disabled":
+		return pools + " disabled"
+	case "too_long":
+		return "timeout longer than " + pools + " takes"
+	case "requires":
+		return "no pool provides what it requires"
+	case "none":
+		return "no pool or worker hosts it"
+	}
+	return "a worker (" + reason + ")"
+}
+
+// stuckWithoutWorkers is the reasons that won't pass by themselves: someone
+// has to change something.
+var stuckWithoutWorkers = map[string]bool{
+	"failing": true, "undeclared": true, "disabled": true, "too_long": true, "requires": true, "none": true,
+}
+
 type queueStatus string
 
 const (
@@ -144,6 +216,7 @@ const (
 	queueStatusPaused       queueStatus = "paused"
 	queueStatusDependencies queueStatus = "dependencies"
 	queueStatusNoSession    queueStatus = "no-session"
+	queueStatusNoWorker     queueStatus = "no-worker"
 	queueStatusUnknown      queueStatus = "unknown"
 	queueStatusAssigned     queueStatus = "assigned"
 )
@@ -159,6 +232,9 @@ func getQueueEntryStatus(e queueEntry, sessions []sessionEntry, workspaceState s
 	// execution that's still waiting on something, so the gate is the more
 	// useful answer to "why isn't this running?".
 	if len(e.dependencies) > 0 {
+		if stuckWithoutWorkers[e.workers] {
+			return queueStatusNoWorker
+		}
 		return queueStatusDependencies
 	}
 	if workspaceState == "paused" {
@@ -208,29 +284,8 @@ func sessionHasTarget(s sessionEntry, module, target string) bool {
 	return false
 }
 
-func sessionSatisfiesRequires(s sessionEntry, requires map[string][]string) bool {
-	for k, values := range requires {
-		provided, ok := s.provides[k]
-		if !ok {
-			return false
-		}
-		found := false
-		for _, v := range values {
-			for _, p := range provided {
-				if v == p {
-					found = true
-					break
-				}
-			}
-			if found {
-				break
-			}
-		}
-		if !found {
-			return false
-		}
-	}
-	return true
+func sessionSatisfiesRequires(s sessionEntry, requires tags.Set) bool {
+	return tags.CanMeet(s.provides, s.accepts, requires)
 }
 
 func queueStatusIndicator(status queueStatus) string {
@@ -243,7 +298,7 @@ func queueStatusIndicator(status queueStatus) string {
 		return colorYellow + "●" + colorReset
 	case queueStatusDependencies:
 		return "\033[38;5;208m●" + colorReset // orange
-	case queueStatusNoSession:
+	case queueStatusNoSession, queueStatusNoWorker:
 		return colorRed + "●" + colorReset
 	case queueStatusUnknown:
 		return "\033[38;5;217m●" + colorReset // light red
@@ -262,6 +317,8 @@ func queueStatusLabel(status queueStatus) string {
 		return "paused"
 	case queueStatusDependencies:
 		return "waiting"
+	case queueStatusNoWorker:
+		return "no worker"
 	case queueStatusNoSession:
 		return "no session"
 	case queueStatusUnknown:
@@ -300,7 +357,9 @@ func runQueue(cmd *cobra.Command, args []string) error {
 		return outputJSON(data)
 	}
 
-	if queueNoWatch {
+	// Watching redraws in place, which only makes sense on a terminal, and
+	// never ends, which a script waiting on it can't do anything about.
+	if queueNoWatch || !term.IsTerminal(int(os.Stdout.Fd())) {
 		data, err := client.CaptureTopic(cmd.Context(), "workspaces/"+workspaceID+"/queue")
 		if err != nil {
 			return err
@@ -383,7 +442,7 @@ func parseSessionEntriesWithTargets(data map[string]any) []sessionEntry {
 }
 
 func renderQueueTable(entries []queueEntry, sessions []sessionEntry, workspaceState string) []string {
-	headers := []string{"Execution", "Target", "Requires", "Dependencies", "Status"}
+	headers := []string{"Execution", "Target", "Requires", "Waiting on", "Status"}
 	var rows [][]string
 	for _, e := range entries {
 		status := getQueueEntryStatus(e, sessions, workspaceState)

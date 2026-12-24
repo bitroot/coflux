@@ -32,7 +32,7 @@ winner, _ = cf.select([fast.submit(), slow.submit()], cancel_remaining=True)
 return winner.result()
 ```
 
-`Input` handles in the list are left pending, and a catalog handle has nothing to cancel — only `Execution` handles are cancelled.
+`Input` handles in the list are left pending, and a catalog handle has nothing to cancel — only `Execution` handles are cancelled. An input is [memoised](./inputs.md#memoisation) within its run, so if the step ran again (a retry, say) it would get the cancelled input back rather than asking afresh. If the prompt is no longer wanted, cancel it explicitly with `Input.cancel()`.
 
 ## Mixing executions and inputs
 

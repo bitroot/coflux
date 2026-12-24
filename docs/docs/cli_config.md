@@ -60,7 +60,7 @@ provides = ["gpu:A100", "region:eu"]
 | `worker.modules` | _(all)_ | Modules to load targets from; a package is scanned recursively. Unset, every module in the working directory. Overridden by modules passed on the command line, or by `--all-modules` |
 | `worker.concurrency` | _(CPU count + 4, max 32)_ | Maximum concurrent executions |
 | `worker.adapter` | `[]` | Adapter command for executing Python code |
-| `worker.provides` | `[]` | Features this worker provides (for pool matching) |
+| `worker.provides` | `[]` | Features this worker provides (for pool matching), as `key:value`, or `key` for [any value](./pools.md#tags-with-any-value) |
 | `worker.accepts` | `[]` | Tags an execution must carry for this worker to accept it |
 
 ### Blob storage

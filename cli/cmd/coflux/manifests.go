@@ -90,6 +90,7 @@ Example:
 var manifestsInspectCmd = &cobra.Command{
 	Use:   "inspect",
 	Short: "List registered modules and targets",
+	Args:  noArgs,
 	Long: `List the currently registered modules and their targets for the workspace.
 
 Example:

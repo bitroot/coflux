@@ -10,6 +10,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/bitroot/coflux/cli/internal/tags"
 	"github.com/bitroot/coflux/cli/internal/version"
 )
 
@@ -57,7 +58,7 @@ func TestErrorDetailsArePrintedByField(t *testing.T) {
 		"message": "invalid pool",
 		"details": {"pools": {"p": {"launcher": {"region": "required", "image": "too_long"}}}, "name": "something_new", "count": 3}
 	}`)
-	err := clientFor(server, "t").CreatePool(context.Background(), "W1", "p", map[string]any{})
+	_, err := clientFor(server, "t").CreatePool(context.Background(), "W1", "p", map[string]any{}, true)
 	want := "bad_request: invalid pool\n" +
 		"  count: 3\n" +
 		"  name: something_new\n" +
@@ -120,7 +121,7 @@ func TestRequestHeaders(t *testing.T) {
 
 func TestCreateSessionSendsWhatTheWorkerProvides(t *testing.T) {
 	server, last := answering(t, http.StatusOK, `{"sessionId":"S9"}`)
-	id, err := clientFor(server, "").CreateSession(context.Background(), "W1", map[string][]string{"gpu": {"A100"}}, nil)
+	id, err := clientFor(server, "").CreateSession(context.Background(), "W1", tags.Set{"gpu": {List: []string{"A100"}}}, nil)
 	if err != nil || id != "S9" {
 		t.Fatalf("got %q, %v", id, err)
 	}

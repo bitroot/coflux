@@ -30,6 +30,7 @@ var (
 var inputsListCmd = &cobra.Command{
 	Use:   "list",
 	Short: "List pending inputs",
+	Args:  noArgs,
 	Long: `List inputs with active dependencies (executions waiting for a response).
 
 With --all, the workspace's most recent other inputs are listed too: those that

@@ -47,23 +47,24 @@ cloudflared tunnel --url http://localhost:7777
 # ... prints https://<something>.trycloudflare.com
 ```
 
-The engine calls Lambda with its own credentials. It doesn't read AWS
-profiles, so export the profile's credentials into a secret (these are
-temporary - repeat this when they expire):
+The engine calls Lambda with the credentials in its environment. It
+doesn't read AWS profiles, so start it with the profile's credentials
+exported (these are temporary - start it again with new ones when they
+expire):
 
 ```bash
-aws configure export-credentials | coflux secrets set aws-sandbox --workspaces development/joe
+eval "$(aws configure export-credentials --format env)"
+coflux engine --launcher lambda   # and whatever else it's started with
 ```
 
 Then deploy, pointing the workers at the tunnel:
 
 ```bash
 ../../scripts/deploy-pool.py \
-  --set engineHost=<something>.trycloudflare.com --set engineSecure=true \
-  --set credentialsSecret=aws-sandbox
+  --set engineHost=<something>.trycloudflare.com --set engineSecure=true
 
 coflux submit lambda_demo/fan_out 10
-coflux pools launches lambda --watch
+coflux pools workers lambda --watch
 ```
 
 `nap` shows what happens to work that would outlast the function: with a

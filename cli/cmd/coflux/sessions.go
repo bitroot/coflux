@@ -7,6 +7,7 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/bitroot/coflux/cli/internal/tags"
 	"github.com/spf13/cobra"
 )
 
@@ -20,6 +21,7 @@ var sessionsListWatch bool
 var sessionsListCmd = &cobra.Command{
 	Use:   "list",
 	Short: "List active sessions",
+	Args:  noArgs,
 	RunE:  runSessionsList,
 }
 
@@ -37,7 +39,8 @@ type sessionEntry struct {
 	executions  int
 	concurrency int
 	targets     int
-	provides    map[string][]string
+	provides    tags.Set
+	accepts     tags.Set
 	targetMap   map[string][]string // module -> []target, populated when needed for matching
 }
 
@@ -76,18 +79,8 @@ func parseSessionEntries(data map[string]any) []sessionEntry {
 				}
 			}
 		}
-		if provides, ok := s["provides"].(map[string]any); ok {
-			entry.provides = make(map[string][]string)
-			for k, v := range provides {
-				if arr, ok := v.([]any); ok {
-					for _, val := range arr {
-						if sv, ok := val.(string); ok {
-							entry.provides[k] = append(entry.provides[k], sv)
-						}
-					}
-				}
-			}
-		}
+		entry.provides = tags.FromJSON(s["provides"])
+		entry.accepts = tags.FromJSON(s["accepts"])
 		entries = append(entries, entry)
 	}
 	sort.Slice(entries, func(i, j int) bool {
@@ -113,7 +106,7 @@ func formatLoad(executions, concurrency int) string {
 	return fmt.Sprintf("%d", executions)
 }
 
-func formatProvides(provides map[string][]string) string {
+func formatProvides(provides tags.Set) string {
 	if len(provides) == 0 {
 		return ""
 	}
@@ -124,7 +117,11 @@ func formatProvides(provides map[string][]string) string {
 	}
 	sort.Strings(keys)
 	for _, k := range keys {
-		parts = append(parts, k+"="+strings.Join(provides[k], ","))
+		if provides[k].Any {
+			parts = append(parts, k)
+		} else {
+			parts = append(parts, k+"="+strings.Join(provides[k].List, ","))
+		}
 	}
 	return strings.Join(parts, "; ")
 }

@@ -5,6 +5,7 @@ import (
 	"os"
 	"time"
 
+	"github.com/bitroot/coflux/cli/internal/tags"
 	"github.com/spf13/cobra"
 	"golang.org/x/term"
 )
@@ -29,7 +30,8 @@ Arguments are passed as JSON strings.
 
 By default, the command waits for the workflow to complete:
   - In a TTY: shows a live-updating tree of step statuses.
-  - With -o json: waits for the root step, then prints the result as JSON.
+  - With -o json: waits for the root step, then prints the run's, step's and
+    execution's IDs, and the result (as 'runs result -o json' gives it), as JSON.
   - In a non-TTY: prints the run ID and waits silently (exit code reflects result).
 
 Use --no-wait to submit and exit immediately without waiting.
@@ -169,7 +171,7 @@ func runSubmit(cmd *cobra.Command, args []string) error {
 	if cmd.Flags().Changed("requires") {
 		options["requires"] = parseProvides(submitRequires)
 	} else if submitNoRequires {
-		options["requires"] = map[string][]string{}
+		options["requires"] = tags.Set{}
 	}
 	if submitMemo {
 		options["memo"] = true
@@ -217,14 +219,30 @@ func runSubmit(cmd *cobra.Command, args []string) error {
 		return fmt.Errorf("failed to resolve token: %w", err)
 	}
 
-	// -o json: wait for root step, print full run snapshot as JSON
+	// -o json: wait for the root step, and print what --no-wait would, with
+	// its result as `runs result -o json` gives it. The execution is the one
+	// the result is from, which is a later one if the step was retried. (The
+	// whole run is `runs inspect -o json`.)
 	if isOutput("json") {
 		runData, exitCode, err := waitForRootResult(cmd.Context(), getHost(), isSecure(), token, result.RunID, workspaceID)
 		if err != nil {
 			return err
 		}
-		if runData != nil {
-			outputJSON(runData)
+		output := map[string]any{
+			"runId":       result.RunID,
+			"stepId":      result.StepID,
+			"executionId": result.ExecutionID,
+		}
+		if _, exec := findRootStep(runData); exec != nil {
+			if id, ok := exec["executionId"].(string); ok {
+				output["executionId"] = id
+			}
+			if res, ok := exec["result"].(map[string]any); ok {
+				output["result"] = res
+			}
+		}
+		if err := outputJSON(output); err != nil {
+			return err
 		}
 		if exitCode != 0 {
 			os.Exit(exitCode)

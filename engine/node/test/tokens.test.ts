@@ -202,7 +202,7 @@ test("setting or deleting a secret takes a grant that contains every scope it na
   const { token: development } = post("create_token", { workspaces: ["development/*"] });
   const { token: staging } = post("create_token", { workspaces: ["staging"] });
   const set = (token: string, ...workspaces: string[]) =>
-    as(harness, token, "POST", "/api/set_secret", { name: "key", workspaces, value: "v" }).status;
+    as(harness, token, "POST", "/api/set_secrets", { workspaces, values: { "key": "v" } }).status;
   const remove = (token: string, ...workspaces: string[]) =>
     as(harness, token, "POST", "/api/delete_secret", { name: "key", workspaces }).status;
 
@@ -218,7 +218,7 @@ test("setting or deleting a secret takes a grant that contains every scope it na
   assert.equal(set(staging, "staging/feature-1"), 403);
 
   // None is set unless all of them may be.
-  post("set_secret", { name: "key", workspaces: ["production"], value: "p" });
+  post("set_secrets", { workspaces: ["production"], values: { "key": "p" } });
   assert.equal(set(development, "development/joe", "production"), 403);
   const versions = () =>
     Object.fromEntries(
@@ -268,7 +268,7 @@ test("without the engine's secret, no token or secret can be made", () => {
   const harness = new Harness(true, { project: "p1" });
   const post = (name: string, body: unknown) => as(harness, "super-token", "POST", `/api/${name}`, body);
   assert.equal(post("create_token", { name: "ci" }).status, 501);
-  assert.equal(post("set_secret", { name: "key", workspaces: ["*"], value: "v" }).status, 400);
+  assert.equal(post("set_secrets", { workspaces: ["*"], values: { "key": "v" } }).status, 400);
   // With it, a name has to be text, if it's given.
   const secured = new Harness(true, SECURE);
   const refused = as(secured, "super-token", "POST", "/api/create_token", { name: 1 });

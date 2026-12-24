@@ -3,6 +3,8 @@
 
 import { request } from "node:http";
 import type {
+  CheckRequest,
+  CheckResult,
   LaunchData,
   LaunchRequest,
   LaunchResult,
@@ -11,10 +13,11 @@ import type {
   StopResult,
   WorkerLauncher,
 } from "@coflux/launchers";
-import { formatLogs } from "@coflux/launchers";
+import { formatLogs, truncateBytes } from "@coflux/launchers";
 
 const API_VERSION = "v1.47";
 const LOG_TAIL_LINES = 20;
+const DETAIL_MAX_BYTES = 1024;
 const REQUEST_TIMEOUT_MS = 30_000;
 
 // Host networking is the one mode in which a worker can reach an engine on the
@@ -115,16 +118,28 @@ const CREATE_ERRORS: { [status: number]: string } = {
   409: "launch_conflict",
 };
 
+// (A container that can't run its command is refused as it's started: an
+// image with no entrypoint to take a worker's arguments, say.)
 const START_ERRORS: { [status: number]: string } = {
   304: "launch_container_exists",
+  400: "launch_bad_parameter",
   404: "launch_container_not_found",
 };
+
+// A request the daemon refused, as a failed launch, with what it said about
+// it: the status alone doesn't tell a bad command from a bad network mode.
+function refused(errors: { [status: number]: string }, reply: Reply): LaunchResult {
+  const error = errors[reply.status] ?? `launch_status:${reply.status}`;
+  const message = json(reply)["message"];
+  const detail = typeof message === "string" ? truncateBytes(message, DETAIL_MAX_BYTES) : null;
+  return detail ? { ok: false, error, detail } : { ok: false, error };
+}
 
 export class DockerLauncher implements WorkerLauncher {
   async launch({ launcher, env, args }: LaunchRequest): Promise<LaunchResult> {
     const dockerHost = typeof launcher["dockerHost"] === "string" ? launcher["dockerHost"] : null;
     const target = parseDockerHost(dockerHost);
-    if (!target) return { ok: false, error: "launch_bad_parameter", detail: `invalid dockerHost: ${dockerHost}` };
+    if (!target) return { ok: false, error: "launch_bad_parameter", detail: `Invalid dockerHost: ${dockerHost}` };
     let container: string | null = null;
     try {
       const created = await docker(target, "POST", "/containers/create", {
@@ -133,14 +148,12 @@ export class DockerLauncher implements WorkerLauncher {
         Cmd: args,
         Env: Object.entries(env).map(([name, value]) => `${name}=${value}`),
       });
-      if (created.status !== 201) {
-        return { ok: false, error: CREATE_ERRORS[created.status] ?? `launch_status:${created.status}` };
-      }
+      if (created.status !== 201) return refused(CREATE_ERRORS, created);
       container = json(created)["Id"] as string;
       const started = await docker(target, "POST", `/containers/${container}/start`);
       if (started.status !== 204) {
         await remove(target, container);
-        return { ok: false, error: START_ERRORS[started.status] ?? `launch_status:${started.status}` };
+        return refused(START_ERRORS, started);
       }
       const data: ContainerData = { container, dockerHost };
       return { ok: true, data };
@@ -149,6 +162,39 @@ export class DockerLauncher implements WorkerLauncher {
       if (container !== null) await remove(target, container);
       return { ok: false, error: "launch_request_failed" };
     }
+  }
+
+  // The daemon, and the image, which a launch doesn't pull. A worker is given
+  // its arguments as the container's command, so an image without an
+  // entrypoint (to run `coflux worker`) would run them as a program.
+  async check({ launcher, args }: CheckRequest): Promise<CheckResult> {
+    const dockerHost = typeof launcher["dockerHost"] === "string" ? launcher["dockerHost"] : null;
+    const target = parseDockerHost(dockerHost);
+    if (!target) return { ok: false, error: "launch_bad_parameter", detail: `Invalid dockerHost: ${dockerHost}` };
+    const image = launcher["image"] as string;
+    let inspected: Reply;
+    try {
+      inspected = await docker(target, "GET", `/images/${image}/json`);
+    } catch {
+      return { ok: false, error: "launch_request_failed", detail: "The Docker daemon couldn't be reached" };
+    }
+    if (inspected.status === 404) {
+      return { ok: false, error: "launch_image_not_found", detail: `The Docker host has no image ${image}` };
+    }
+    if (inspected.status !== 200) return { ok: false, error: `launch_status:${inspected.status}` };
+    const found = json(inspected);
+    const config = (found["Config"] ?? {}) as { [key: string]: unknown };
+    const entrypoint = config["Entrypoint"];
+    if (!Array.isArray(entrypoint) || entrypoint.length === 0) {
+      return {
+        ok: false,
+        error: "image_no_entrypoint",
+        detail: `The image has no entrypoint, so it would run \`${args.join(" ")}\` as its command`,
+      };
+    }
+    const id = typeof found["Id"] === "string" ? ` (${found["Id"].replace(/^sha256:/, "").slice(0, 12)})` : "";
+    const network = launcher["networkMode"] ?? DEFAULT_NETWORK_MODE;
+    return { ok: true, detail: `Image ${image}${id}, running ${entrypoint.join(" ")}, network ${network}` };
   }
 
   async poll(data: LaunchData): Promise<PollResult> {

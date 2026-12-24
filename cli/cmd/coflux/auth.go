@@ -13,6 +13,7 @@ import (
 var loginCmd = &cobra.Command{
 	Use:   "login",
 	Short: "Authenticate with Coflux Studio",
+	Args:  noArgs,
 	Long: `Authenticate with Coflux Studio using the device authorization flow.
 
 This opens a browser to complete authentication, and stores the device token
@@ -28,6 +29,7 @@ leaves this one as it is.`,
 var logoutCmd = &cobra.Command{
 	Use:   "logout",
 	Short: "Remove stored authentication credentials",
+	Args:  noArgs,
 	Long: `Remove the stored login to Coflux Studio, and the project tokens it got,
 and have Studio revoke the device token, so that it's no use to anyone else.
 

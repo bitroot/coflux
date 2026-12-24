@@ -12,7 +12,7 @@ import {
 } from "./catalog.ts";
 import { updateCheckpoints } from "./checkpoints.ts";
 import { declared as targetsDeclared } from "./fleet.ts";
-import { closeInput, openInput, recordInputDependency, submitInput } from "./inputs.ts";
+import { closeInput, isInputId, openInput, recordInputDependency, submitInput } from "./inputs.ts";
 import {
   abort,
   cancel,
@@ -40,6 +40,7 @@ import {
 } from "./steps.ts";
 import type { Params } from "./steps.ts";
 import {
+  isStreamWait,
   ack,
   append,
   closeFromWorker,
@@ -124,6 +125,18 @@ export function namedRuns(message: WorkerMessage): { reads: string[]; writes: st
   }
 }
 
+// The list of these targets, which is kept once however many sessions say it
+// (see `target_sets`): the one there is, or a new one.
+function targetSet(state: State, targets: Set<string>): number {
+  const list = JSON.stringify([...targets]);
+  const found = state.sql.get<{ id: number }>("SELECT id FROM target_sets WHERE targets = ?", list);
+  if (found) return found.id;
+  return state.sql.get<{ id: number }>(
+    "INSERT INTO target_sets (targets) VALUES (?) RETURNING id",
+    list,
+  )!.id;
+}
+
 export function workerMessage(state: State, session: Session, message: WorkerMessage): void {
   const { params } = message;
   const conn = session.conn!;
@@ -134,18 +147,22 @@ export function workerMessage(state: State, session: Session, message: WorkerMes
   switch (message.request) {
     case "declare_targets": {
       const declared = params[0] as Record<string, Record<string, string[]>>;
+      // In order, so that the same targets are the same list however a worker
+      // came to say them.
       session.targets = new Set(
-        Object.entries(declared).flatMap(([module, byType]) =>
-          Object.values(byType).flatMap((names) =>
-            names.map((name) => targetKey(session.workspaceId, module, name)),
-          ),
-        ),
+        Object.entries(declared)
+          .flatMap(([module, byType]) =>
+            Object.values(byType).flatMap((names) =>
+              names.map((name) => targetKey(session.workspaceId, module, name)),
+            ),
+          )
+          .sort(),
       );
       session.concurrency = (params[1] as number) ?? 0;
       targetsDeclared(state, session);
       state.sql.run(
-        "UPDATE sessions SET targets = ?, concurrency = ?, idle_at = ? WHERE id = ?",
-        JSON.stringify([...session.targets]),
+        "UPDATE sessions SET target_set_id = ?, concurrency = ?, idle_at = ? WHERE id = ?",
+        targetSet(state, session.targets),
         session.concurrency,
         session.idleAt,
         session.id,
@@ -160,12 +177,19 @@ export function workerMessage(state: State, session: Session, message: WorkerMes
       return;
     case "started":
       return;
+    // Says that everything the worker sent before this has been handled, so
+    // that it needn't keep it to send again. (A pong wouldn't: a host can have
+    // it sent before the engine has seen what came first.)
+    case "sync":
+      if (message.id !== undefined) state.send(conn, [2, message.id, null]);
+      return;
     case "record_heartbeats": {
       const reported = params[0] as Record<string, number>;
       for (const id of Object.keys(reported)) {
         if (session.running.has(id)) session.running.set(id, true);
         else if (finishedOn(state, session, id)) state.command(conn, "abort", [id]);
       }
+      // One that's never been reported may only just have been sent.
       for (const [id, seen] of [...session.running]) {
         if (seen && !(id in reported)) complete(state, id, { type: "abandoned" });
       }
@@ -347,19 +371,26 @@ function refuseCatalogWait(state: State, id: string, path: Json): void {
 }
 
 function catalogPublish(state: State, session: Session, message: WorkerMessage): void {
-  const [id, path, value] = message.params as [string, Json, Json[]];
+  const [id, path, value, key] = message.params as [string, Json, Json[], Json | undefined];
   const fail = (error: string) => state.send(session.conn!, [3, message.id!, error]);
   if (!validPath(path)) return fail("invalid_path");
   const stored = formatValue(value, state);
   if (missingAsset(stored)) return fail("asset_not_found");
-  const key = executionKey(state, id)!;
+  const publisher = executionKey(state, id)!;
   const { workspace_id } = state.sql.get<{ workspace_id: number }>(
     "SELECT workspace_id FROM executions WHERE run_id = ? AND step = ? AND attempt = ?",
-    key.runId,
-    key.step,
-    key.attempt,
+    publisher.runId,
+    publisher.step,
+    publisher.attempt,
   )!;
-  const { number } = publishCatalog(state, path, workspace_id, stored, key);
+  const { number } = publishCatalog(
+    state,
+    path,
+    workspace_id,
+    stored,
+    publisher,
+    requestKey(key),
+  );
   state.send(session.conn!, [2, message.id!, number]);
 }
 
@@ -404,6 +435,11 @@ function ownedByRow(state: State, session: Session, id: string): boolean {
   return row?.session_id === session.id;
 }
 
+// What a worker calls a request that makes something, for it to be known if it's
+// sent again. Without one, it's taken as new.
+const requestKey = (value: Json | undefined): number | null =>
+  Number.isSafeInteger(value) ? (value as number) : null;
+
 function submit(state: State, session: Session, message: WorkerMessage): void {
   const [
     module,
@@ -423,6 +459,7 @@ function submit(state: State, session: Session, message: WorkerMessage): void {
     timeoutMs,
     streams,
     concurrency,
+    key,
   ] = message.params as [
     string,
     string,
@@ -441,6 +478,7 @@ function submit(state: State, session: Session, message: WorkerMessage): void {
     number | null | undefined,
     Json,
     Json,
+    Json | undefined,
   ];
   if (!session.running.has(parent)) return state.close(session.conn!, "execution_invalid");
   const id = createChild(
@@ -465,6 +503,7 @@ function submit(state: State, session: Session, message: WorkerMessage): void {
       concurrency: parseConcurrency(concurrency),
     },
     group,
+    requestKey(key),
   );
   if (typeof id !== "string") {
     return state.send(session.conn!, [3, message.id!, "limit_exceeded", id]);
@@ -581,11 +620,12 @@ function askInput(state: State, session: Session, message: WorkerMessage): void 
 }
 
 function select(state: State, session: Session, message: WorkerMessage): void {
-  const [handles, from, timeoutMs, suspends] = message.params as [
+  const [handles, from, timeoutMs, suspends, cancelRemaining = false] = message.params as [
     Stored[],
     string,
     number | null,
     boolean,
+    boolean?,
   ];
   const conn = session.conn!;
   const reply = (value: Json) => state.send(conn, [2, message.id!, value]);
@@ -640,6 +680,7 @@ function select(state: State, session: Session, message: WorkerMessage): void {
     const result = outcome(state, id);
     if (!result) continue;
     if (isCatalogWait(id)) recordWon(state, reader, id);
+    if (cancelRemaining) state.losers.push(...ids);
     return reply({ winner: index, ...result });
   }
   if (timeoutMs === 0) {
@@ -654,5 +695,21 @@ function select(state: State, session: Session, message: WorkerMessage): void {
     handles: ids,
     expiresAt: timeoutMs === null ? null : state.now() + timeoutMs,
     suspend: suspends,
+    cancelRemaining,
   });
+}
+
+// Cancels the executions that lost to something else a call was waiting on,
+// unless they've finished since. An input is left: it's the same one whenever
+// the run asks it again, so a step that's run again would find it cancelled.
+// Streams and catalog paths have nothing to cancel. Gives whether there was
+// anything.
+export function cancelLosers(state: State): boolean {
+  const losers = state.losers;
+  state.losers = [];
+  for (const id of losers) {
+    if (isStreamWait(id) || isCatalogWait(id) || isInputId(id) || outcome(state, id)) continue;
+    cancel(state, id);
+  }
+  return losers.length > 0;
 }

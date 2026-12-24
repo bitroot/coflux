@@ -46,9 +46,11 @@ What deploying does depends on the launcher:
 
 Then the pools are imported (`coflux pools import --only ...`), so other
 pools in the workspace are left alone, and, with a `[manifests]` table,
-the pools' modules are registered.
+the pools' modules are registered. Last, the workers of a lambda or ecs
+pool are replaced (`coflux pools restart`): those run what the function or
+the task definition says, which the pool may not have changed for.
 
-Connection options (--host, --token, --workspace, --project) are passed
+Connection options (--host, --token, --workspace) are passed
 through to `coflux`; otherwise it reads its usual configuration. The CLI
 used is `coflux` on the PATH, or $COFLUX_BIN.
 """
@@ -574,7 +576,6 @@ def main():
     )
     parser.add_argument("--host")
     parser.add_argument("--token")
-    parser.add_argument("--project")
     parser.add_argument("-w", "--workspace")
     options = parser.parse_args()
     dry_run = options.dry_run
@@ -596,7 +597,7 @@ def main():
         fail(f"{path.name} defines no pools")
 
     coflux_args = []
-    for option in ("host", "token", "project", "workspace"):
+    for option in ("host", "token", "workspace"):
         if value := getattr(options, option):
             coflux_args += [f"--{option}", value]
 
@@ -616,7 +617,8 @@ def main():
     needs_image = any(
         pool["launcher"].get("type") in LAUNCHERS for pool in pools.values()
     )
-    if needs_image and not options.skip_build:
+    built = needs_image and not options.skip_build
+    if built:
         if not image:
             fail(f"{path.name} has no [image] to build")
         stem = image.get("ecr") or image.get("repository") or base.name
@@ -660,6 +662,14 @@ def main():
         register += modules or ["--all-modules"]
         log("Registering manifests")
         coflux(register, coflux_args, cwd=base / manifests.get("directory", "."))
+
+    # A pool whose image is its own setting has replaced its workers already,
+    # in being changed. These run what's been changed elsewhere.
+    if built:
+        for name in names:
+            if pools[name]["launcher"].get("type") in ("lambda", "ecs"):
+                log(f"Replacing the workers of {name}")
+                coflux(["pools", "restart", name], coflux_args)
 
 
 if __name__ == "__main__":

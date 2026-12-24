@@ -27,16 +27,16 @@ func TestWatchingRedrawsAsTopicsChange(t *testing.T) {
 	}
 }
 
-func TestWatchingSessionsAndLaunches(t *testing.T) {
-	engine := launchesEngine(t)
+func TestWatchingSessionsAndWorkers(t *testing.T) {
+	engine := workersEngine(t)
 	engine.Topic("workspaces/"+capturedWorkspace+"/sessions", fixture(t, "sessions"))
 
 	run := runCLIWith(t, engine, watching, "sessions", "list", "--watch")
 	if run.err != nil || !strings.Contains(plainText(run.stdout), "● DXYwVryslzJ5  (none)") {
 		t.Errorf("run = %+v", run)
 	}
-	run = runCLIWith(t, engine, watching, "pools", "launches", "gpu", "--watch")
-	if run.err != nil || !strings.Contains(plainText(run.stdout), "Wrun  ◆ Running") {
+	run = runCLIWith(t, engine, watching, "pools", "workers", "gpu", "--watch")
+	if run.err != nil || !strings.Contains(plainText(run.stdout), "Wrun  v3  ◆ Running") {
 		t.Errorf("run = %+v", run)
 	}
 }

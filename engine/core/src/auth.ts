@@ -11,7 +11,7 @@
 
 import { ed25519Verify, equalBytes, hmacSha256 } from "./crypto.ts";
 import { base64UrlBytes, decodeBase64Url, sha256, toHex, utf8 } from "./hash.ts";
-import type { State } from "./state.ts";
+import type { EngineConfig, Session, State } from "./state.ts";
 import { workspaceName } from "./workspaces.ts";
 import type { Json } from "./topics.ts";
 
@@ -95,19 +95,25 @@ export const parsePrincipal = (text: string | null | undefined): Json =>
 // elsewhere is turned away before it's looked up.
 const SERVICE_TOKEN = /^cflx_([0-9a-f]{32})([0-9a-f]{8})$/;
 
-function projectKey(state: State): Uint8Array {
-  return hmacSha256(state.config.secret!, state.config.project ?? "");
-}
+const projectKey = (config: EngineConfig) => hmacSha256(config.secret!, config.project ?? "");
 
-export function signToken(state: State, random: string): string {
-  return toHex(hmacSha256(projectKey(state), random).slice(0, 4));
+const signature = (config: EngineConfig, random: string) =>
+  toHex(hmacSha256(projectKey(config), random).slice(0, 4));
+
+export const signToken = (state: State, random: string) => signature(state.config, random);
+
+// The random part of a service token that's signed for this project, which is
+// all that can be said of one without looking it up.
+function signedService(config: EngineConfig, token: string): string | null {
+  const match = SERVICE_TOKEN.exec(token);
+  if (!match || !config.secret) return null;
+  const [, random, given] = match as unknown as [string, string, string];
+  return equalBytes(utf8(signature(config, random)), utf8(given)) ? random : null;
 }
 
 function serviceAccess(state: State, token: string): Access | null {
-  const match = SERVICE_TOKEN.exec(token);
-  if (!match || !state.config.secret) return null;
-  const [, random, signature] = match as unknown as [string, string, string];
-  if (!equalBytes(utf8(signToken(state, random)), utf8(signature))) return null;
+  const random = signedService(state.config, token);
+  if (random === null) return null;
   const row = state.sql.get<{
     external_id: string;
     workspaces: string | null;
@@ -127,11 +133,47 @@ function serviceAccess(state: State, token: string): Access | null {
   };
 }
 
+// A session's token is `<id>.<secret>`. Where the engine has a secret of its
+// own, the secret is followed by a signature: the first 8 bytes of an HMAC over
+// the two with a key for this project, as hex. So one that's made up can be
+// told to be without the session being looked for, which is as far as a host
+// can go (see `plausibleToken`). An engine with no secret has nothing to sign
+// with, and its tokens are as they are.
+const SESSION_SIGNATURE_LENGTH = 16;
+
+const sessionSignature = (config: EngineConfig, externalId: string, secret: string) =>
+  toHex(hmacSha256(projectKey(config), `session\0${externalId}.${secret}`).slice(0, 8));
+
+export const sessionToken = (config: EngineConfig, externalId: string, secret: string) =>
+  `${externalId}.${secret}${config.secret ? sessionSignature(config, externalId, secret) : ""}`;
+
+// The session a token is for, and its secret, if it's signed as this engine's
+// are. Whether there's such a session, with that secret, is still to be seen.
+export function readSessionToken(
+  config: EngineConfig,
+  token: string | null,
+): { externalId: string; secret: string } | null {
+  const [externalId, rest, ...more] = (token ?? "").split(".");
+  if (!externalId || !rest || more.length > 0) return null;
+  if (!config.secret) return { externalId, secret: rest };
+  const secret = rest.slice(0, -SESSION_SIGNATURE_LENGTH);
+  const given = rest.slice(-SESSION_SIGNATURE_LENGTH);
+  if (!secret) return null;
+  const expected = sessionSignature(config, externalId, secret);
+  return equalBytes(utf8(expected), utf8(given)) ? { externalId, secret } : null;
+}
+
+// The live session a token is for, if it's one's.
+export function tokenSession(state: State, token: string | null): Session | null {
+  const read = readSessionToken(state.config, token);
+  const id = read && state.sessionIds.get(read.externalId);
+  const session = id == null ? undefined : state.sessions.get(id);
+  return session && sha256(read!.secret) === session.secretHash ? session : null;
+}
+
 function sessionAccess(state: State, token: string): Access | null {
-  const [externalId, secret] = token.split(".");
-  const id = state.sessionIds.get(externalId ?? "");
-  const session = id === undefined ? undefined : state.sessions.get(id);
-  if (!session || !secret || sha256(secret) !== session.secretHash) return null;
+  const session = tokenSession(state, token);
+  if (!session) return null;
   const name = workspaceName(state, session.workspaceId);
   return name === undefined ? null : { type: "session", workspaces: [name], principal: null };
 }
@@ -190,11 +232,11 @@ function parseJwt(token: string): Jwt | null {
 export const isJwt = (token: string) => token.split(".").length === 3;
 
 // Whether Studio's JWTs are accepted at all.
-const takesStudio = ({ config }: State) => Boolean(config.studioTeams || config.studioHost);
+const takesStudio = (config: EngineConfig) => Boolean(config.studioTeams || config.studioHost);
 
 export function studioKeysUrl(state: State, token: string | null): string | null {
   const { studioUrl } = state.config;
-  if (!takesStudio(state) || !token || !isJwt(token)) return null;
+  if (!takesStudio(state.config) || !token || !isJwt(token)) return null;
   const jwt = parseJwt(token);
   if (!jwt) return null;
   const now = state.now();
@@ -241,17 +283,21 @@ export function studioKeysFetched(state: State, status: number, body: string): v
 function verified(state: State, jwt: Jwt, key: string): boolean {
   const cacheKey = `${key}\0${jwt.signed}.${toHex(jwt.signature)}`;
   if (state.verifiedTokens.has(cacheKey)) return true;
-  const publicKey = base64UrlBytes(key);
-  if (!publicKey || !ed25519Verify(publicKey, utf8(jwt.signed), jwt.signature)) return false;
+  if (!signedBy(jwt, key)) return false;
   if (state.verifiedTokens.size >= VERIFIED_LIMIT) state.verifiedTokens.clear();
   state.verifiedTokens.add(cacheKey);
   return true;
 }
 
+function signedBy(jwt: Jwt, key: string): boolean {
+  const publicKey = base64UrlBytes(key);
+  return publicKey !== null && ed25519Verify(publicKey, utf8(jwt.signed), jwt.signature);
+}
+
 // Whether a token is for this engine: for its host, and either for a team it
 // accepts (`<team>:<host>`), or for the host alone, if it takes those.
-function intended(state: State, audience: string, host: string | undefined): boolean {
-  const { studioTeams, studioHost } = state.config;
+function intended(config: EngineConfig, audience: string, host: string | undefined): boolean {
+  const { studioTeams, studioHost } = config;
   if (!host) return false;
   if (studioHost && audience === host) return true;
   const separator = audience.indexOf(":");
@@ -259,27 +305,51 @@ function intended(state: State, audience: string, host: string | undefined): boo
   return (studioTeams ?? []).includes(audience.slice(0, separator));
 }
 
+// What a Studio token says, if it's one for this engine to take, and in date,
+// whoever signed it. `now` is in milliseconds.
+function studioClaims(
+  config: EngineConfig,
+  jwt: Jwt,
+  host: string | undefined,
+  now: number,
+): Jwt["claims"] | null {
+  if (!takesStudio(config) || jwt.alg !== "EdDSA") return null;
+  const { claims } = jwt;
+  if (claims["iss"] !== config.studioUrl) return null;
+  if (typeof claims["exp"] === "number" && claims["exp"] < now / 1000) return null;
+  if (typeof claims["nbf"] === "number" && claims["nbf"] > now / 1000) return null;
+  const audience = claims["aud"];
+  if (typeof audience !== "string" || !intended(config, audience, host)) return null;
+  if (typeof claims["sub"] !== "string") return null;
+  return claims;
+}
+
 function studioAccess(state: State, token: string, host: string | undefined): Access | null {
-  const { studioUrl } = state.config;
   const jwt = parseJwt(token);
-  if (!takesStudio(state) || !jwt || jwt.alg !== "EdDSA") return null;
+  const claims = jwt && studioClaims(state.config, jwt, host, state.now());
+  if (!jwt || !claims) return null;
   const key = studioKeys(state)?.keys[jwt.kid];
   if (!key || !verified(state, jwt, key)) return null;
-  const { claims } = jwt;
-  const now = state.now() / 1000;
-  if (claims["iss"] !== studioUrl) return null;
-  if (typeof claims["exp"] === "number" && claims["exp"] < now) return null;
-  if (typeof claims["nbf"] === "number" && claims["nbf"] > now) return null;
-  const audience = claims["aud"];
-  if (typeof audience !== "string" || !intended(state, audience, host)) return null;
-  if (typeof claims["sub"] !== "string") return null;
   return {
     type: "studio",
     workspaces: normalise(claims["workspaces"]),
-    principal: { type: "user", externalId: claims["sub"] },
+    principal: { type: "user", externalId: claims["sub"] as string },
     expiresAt: typeof claims["exp"] === "number" ? claims["exp"] * 1000 : null,
   };
 }
+
+// Which kind of token one is, going by its form alone, which is all that
+// decides how it's judged.
+function tokenKind(token: string): "studio" | "service" | "session" | "super" {
+  if (isJwt(token)) return "studio";
+  if (token.startsWith("cflx_")) return "service";
+  const [id, secret] = token.split(".");
+  if (id && secret && token.split(".").length === 2) return "session";
+  return "super";
+}
+
+const isSuper = (config: EngineConfig, token: string) =>
+  Boolean(config.superTokenHash) && sha256(token) === config.superTokenHash;
 
 // Null for a request that isn't allowed in.
 export function authenticate(
@@ -289,12 +359,49 @@ export function authenticate(
 ): Access | null {
   const { config } = state;
   if (!token) return config.requireAuth ? null : FULL_ACCESS;
-  if (isJwt(token)) return studioAccess(state, token, host);
-  if (token.startsWith("cflx_")) return serviceAccess(state, token);
-  const [id, secret] = token.split(".");
-  if (id && secret && token.split(".").length === 2) return sessionAccess(state, token);
-  if (config.superTokenHash && sha256(token) === config.superTokenHash) {
-    return { type: "super", workspaces: ["*"], principal: null };
+  switch (tokenKind(token)) {
+    case "studio":
+      return studioAccess(state, token, host);
+    case "service":
+      return serviceAccess(state, token);
+    case "session":
+      return sessionAccess(state, token);
+    case "super":
+      return isSuper(config, token) ? { type: "super", workspaces: ["*"], principal: null } : null;
   }
-  return null;
+}
+
+// Screening, for a host that would rather not wake a project for a request it
+// would only turn away: what can be told of a token from the engine's config
+// alone, without anything the project holds. False only for one that
+// `authenticate` wouldn't let in whatever that is, so a token that passes may
+// still be refused (a service token that's been revoked, a session's that's
+// made up), and the engine is still what decides. A Studio token is judged
+// against the key it names, which is the host's to have fetched (see
+// `studioKeyId`): null for one Studio doesn't have.
+export function plausibleToken(
+  config: EngineConfig,
+  token: string | null,
+  at: { host: string | undefined; now: number; studioKey: string | null },
+): boolean {
+  if (!token) return !config.requireAuth;
+  switch (tokenKind(token)) {
+    case "studio": {
+      const jwt = parseJwt(token);
+      if (!jwt || !studioClaims(config, jwt, at.host, at.now)) return false;
+      return at.studioKey !== null && signedBy(jwt, at.studioKey);
+    }
+    case "service":
+      return signedService(config, token) !== null;
+    case "session":
+      return readSessionToken(config, token) !== null;
+    case "super":
+      return isSuper(config, token);
+  }
+}
+
+// The id of the key a Studio token says it's signed with, for a token that's
+// Studio's kind.
+export function studioKeyId(token: string): string | null {
+  return tokenKind(token) === "studio" ? (parseJwt(token)?.kid ?? null) : null;
 }

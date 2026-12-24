@@ -295,16 +295,26 @@ test("main's shape: a pool, its workers and a secret", () => {
 
   const [pool] = query<{ name: string; definition: string }>(engine, "SELECT name, definition FROM pool_versions");
   assert.equal(pool!.name, "lambda-pool");
-  const { launcher } = JSON.parse(pool!.definition);
+  const definition = JSON.parse(pool!.definition);
+  const { launcher } = definition;
   assert.equal(launcher.type, "lambda");
-  assert.equal(launcher.serverSecure, false);
+  // Kept as saving it would keep it: by its current name, and in order, so that
+  // saving it again as it is isn't a change.
+  assert.equal(launcher.engineSecure, false);
+  assert.ok(!("serverSecure" in launcher));
+  for (const value of [definition, launcher]) {
+    assert.deepEqual(Object.keys(value), Object.keys(value).sort());
+  }
 
-  const workers = query<{ deactivated_at: number | null; error: string | null }>(
+  const workers = query<{ deactivated_at: number | null; error: string | null; pool_version: number | null }>(
     engine,
-    "SELECT deactivated_at, error FROM workers ORDER BY id",
+    "SELECT deactivated_at, error, pool_version FROM workers ORDER BY id",
   );
   assert.ok(workers.every((w) => w.deactivated_at !== null));
   assert.deepEqual(workers.map((w) => w.error).sort(), ["launch_throttled", "launch_throttled", null].sort());
+  // Each is from the pool as it was when it was launched, which is the only
+  // way it's been.
+  assert.deepEqual(workers.map((w) => w.pool_version), [1, 1, 1]);
 
   // Encrypted the same way, and bound to the same project, scope, name and
   // version, so it decrypts as it is.
@@ -371,15 +381,20 @@ test("main's shape: configuration's history, from each epoch, each change once",
       { version: 3, registered: 1, created_at: T + 500 },
     ],
   );
+  // Being disabled isn't a version. It outlasted the pool's deletion, so the
+  // pool that was made again is disabled with it.
   assert.deepEqual(
-    query(engine, "SELECT version, definition IS NOT NULL AS defined, disabled, created_at FROM pool_versions"),
+    query(engine, "SELECT version, definition IS NOT NULL AS defined, created_at FROM pool_versions"),
     [
-      { version: 1, defined: 1, disabled: 0, created_at: T + 2 },
-      { version: 2, defined: 1, disabled: 1, created_at: T + 700 },
-      { version: 3, defined: 0, disabled: 1, created_at: T + 800 },
-      { version: 4, defined: 1, disabled: 1, created_at: T + 900 },
+      { version: 1, defined: 1, created_at: T + 2 },
+      { version: 2, defined: 0, created_at: T + 800 },
+      { version: 3, defined: 1, created_at: T + 900 },
     ],
   );
+  assert.deepEqual(query(engine, "SELECT pool_version, state, created_at, created_by FROM pool_states"), [
+    { pool_version: 1, state: 1, created_at: T + 700, created_by: U1 },
+    { pool_version: 3, state: 1, created_at: T + 900, created_by: U1 },
+  ]);
   assert.deepEqual(query(engine, "SELECT version, state, reason FROM worker_states"), [
     { version: 1, state: 2, reason: null },
   ]);
@@ -401,18 +416,19 @@ test("a pool ends as 0.12's rotation left it running, whatever older epochs say"
   const report = migrateProject(dir, OPTIONS);
   assert.deepEqual(report.failed, []);
   assert.deepEqual(report.pools, ["WF2j/lambda-pool"]);
+  const engine = join(dir, "engine.sqlite");
+  // Running, and enabled as it's made again.
   assert.deepEqual(
-    query(
-      join(dir, "engine.sqlite"),
-      "SELECT version, definition IS NOT NULL AS defined, disabled, created_at, created_by FROM pool_versions",
-    ),
+    query(engine, "SELECT version, definition IS NOT NULL AS defined, created_at, created_by FROM pool_versions"),
     [
-      { version: 1, defined: 1, disabled: 0, created_at: T + 2, created_by: null },
-      { version: 2, defined: 1, disabled: 1, created_at: T + 700, created_by: null },
-      { version: 3, defined: 0, disabled: 1, created_at: T + 800, created_by: null },
-      { version: 4, defined: 1, disabled: 0, created_at: T + 800, created_by: null },
+      { version: 1, defined: 1, created_at: T + 2, created_by: null },
+      { version: 2, defined: 0, created_at: T + 800, created_by: null },
+      { version: 3, defined: 1, created_at: T + 800, created_by: null },
     ],
   );
+  assert.deepEqual(query(engine, "SELECT pool_version, state, created_at FROM pool_states"), [
+    { pool_version: 1, state: 1, created_at: T + 700 },
+  ]);
 });
 
 test("main's shape: the catalog, and an execution suspended on a path", () => {

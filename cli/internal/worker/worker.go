@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/bitroot/coflux/cli/internal/adapter"
@@ -62,16 +63,13 @@ type Worker struct {
 	workspaceID string // resolved external workspace ID
 	sessionID   string
 
-	// Whether the last heartbeat sent reported nothing running. Only touched
-	// by the heartbeat loop.
-	heartbeatIdle bool
-	pool          *pool.Pool
-	blobs         *blob.Manager
-	logs          logstore.Store
-	metrics       metric.Store
-	tracker       *metric.Tracker
-	throttle      *metric.Throttle
-	checkpoints   *checkpoint.Throttle
+	pool        *pool.Pool
+	blobs       *blob.Manager
+	logs        logstore.Store
+	metrics     metric.Store
+	tracker     *metric.Tracker
+	throttle    *metric.Throttle
+	checkpoints *checkpoint.Throttle
 
 	connMu sync.RWMutex
 	conn   *api.Connection
@@ -81,10 +79,27 @@ type Worker struct {
 	// treats SIGTERM: drain, then exit.
 	stopCh   chan struct{}
 	stopOnce sync.Once
-	connCh   chan struct{} // closed when a new connection is established
+	// The connection, once it can be asked things on (see request), and closed
+	// and replaced when there is one.
+	ready   *api.Connection
+	readyCh chan struct{}
+	// Closed when the worker won't connect again.
+	stopped        chan struct{}
+	lastRequestKey atomic.Int64
 
 	mu         sync.RWMutex
 	executions map[string]*executionState
+	// Closed, and replaced, when the engine has had more of the stream
+	// messages it was sent. Guarded by mu.
+	synced chan struct{}
+
+	// Held to send what the engine has to have in order (see outbox.go), and
+	// guards the rest of these. Taken before mu.
+	sendMu sync.Mutex
+	// The connection, once what was kept from before it has been sent on it.
+	caughtUp          *api.Connection
+	lastStreamMessage uint64
+	syncing           bool
 
 	// Active stream subscriptions, tracked so they can be re-established
 	// after a reconnect: the engine holds subscriptions in memory only,
@@ -92,6 +107,13 @@ type Worker struct {
 	// consumers blocked mid-iteration would wait forever.
 	streamSubsMu sync.Mutex
 	streamSubs   map[streamSubKey]*streamSubscription
+
+	// What's to be passed on to each subscription's consumer, in order. One
+	// with an entry has a goroutine working through it.
+	deliveriesMu sync.Mutex
+	deliveries   map[streamSubKey][]func() error
+	// Those that something couldn't be passed on to, which get no more.
+	failedDeliveries map[streamSubKey]struct{}
 
 	// How often heartbeats are sent, and how the wait before reconnecting
 	// is timed (time.After). Fields so tests needn't wait in real time.
@@ -139,6 +161,23 @@ type executionState struct {
 	// Buffered result (set when execution finishes, cleared after successful send)
 	pendingNotify string // "put_result" or "put_error", empty if nothing pending
 	pendingValue  any    // engine-format value or error tuple
+	// Set if it ran out of time. It may have had a result by then, and only been
+	// finishing its streams, or waiting to reconnect. The engine is told both,
+	// and the first stands.
+	timedOut bool
+
+	// The params of the suspend that was asked for, if one was. Kept, as a
+	// result is, to be sent again on reconnecting: the process waits to be
+	// stopped, which it never would be if this was lost.
+	pendingSuspend []any
+
+	// The params of each register_group. They're sent again on reconnecting, as
+	// a group's limit only applies to a child if the engine has the group first.
+	groups [][]any
+
+	// What's been said about streams it's producing that the engine might not
+	// have had, in order.
+	unsynced []streamMessage
 
 	// Set when the executor process has exited but notify_terminated hasn't been delivered yet
 	pendingTerminated bool
@@ -153,14 +192,18 @@ func New(cfg *config.Config, adp adapter.Adapter, session string, logger *slog.L
 		logger = slog.Default()
 	}
 	return &Worker{
-		cfg:        cfg,
-		adapter:    adp,
-		session:    session,
-		logger:     logger,
-		connCh:     make(chan struct{}),
-		stopCh:     make(chan struct{}),
-		executions: make(map[string]*executionState),
-		streamSubs: make(map[streamSubKey]*streamSubscription),
+		cfg:              cfg,
+		adapter:          adp,
+		session:          session,
+		logger:           logger,
+		readyCh:          make(chan struct{}),
+		stopped:          make(chan struct{}),
+		stopCh:           make(chan struct{}),
+		executions:       make(map[string]*executionState),
+		streamSubs:       make(map[streamSubKey]*streamSubscription),
+		deliveries:       make(map[streamSubKey][]func() error),
+		failedDeliveries: make(map[streamSubKey]struct{}),
+		synced:           make(chan struct{}),
 
 		heartbeatInterval: heartbeatInterval,
 		after:             time.After,
@@ -183,48 +226,17 @@ func (w *Worker) getConn() *api.Connection {
 }
 
 // setConn sets the current connection (thread-safe).
-// When a non-nil connection is set, any goroutines waiting in waitForConn are unblocked.
 func (w *Worker) setConn(conn *api.Connection) {
 	w.connMu.Lock()
 	defer w.connMu.Unlock()
 	w.conn = conn
-	if conn != nil {
-		close(w.connCh)
-		w.connCh = make(chan struct{})
+	if conn == nil {
+		w.ready = nil
 	}
 }
 
 // ErrNotConnected is returned when an operation requires an active connection
 var ErrNotConnected = fmt.Errorf("not connected to the engine")
-
-// isConnectionError returns true if the error is due to a lost/closed connection.
-func isConnectionError(err error) bool {
-	if err == nil {
-		return false
-	}
-	if errors.Is(err, ErrNotConnected) {
-		return true
-	}
-	return errors.Is(err, api.ErrConnectionLost)
-}
-
-// waitForConn blocks until a connection is available or the context is cancelled.
-func (w *Worker) waitForConn(ctx context.Context) (*api.Connection, error) {
-	for {
-		w.connMu.RLock()
-		conn := w.conn
-		ch := w.connCh
-		w.connMu.RUnlock()
-		if conn != nil {
-			return conn, nil
-		}
-		select {
-		case <-ch:
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		}
-	}
-}
 
 // requireConn returns the current connection or an error if not connected
 func (w *Worker) requireConn() (*api.Connection, error) {
@@ -328,7 +340,14 @@ func (w *Worker) Run(ctx context.Context, modules []string, register bool) error
 	targets := w.buildTargetMap(manifest)
 
 	// Setup blob manager
-	cacheDir := filepath.Join(os.TempDir(), fmt.Sprintf("coflux-%s", sessionID), "cache", "blobs")
+	// (In a directory that only this user can read, as blobs are what's being
+	// worked on.)
+	tempDir, err := os.MkdirTemp("", "coflux-worker-*")
+	if err != nil {
+		return fmt.Errorf("failed to create temporary directory: %w", err)
+	}
+	defer func() { _ = os.RemoveAll(tempDir) }()
+	cacheDir := filepath.Join(tempDir, "blobs")
 	stores := w.createBlobStores(ctx, w.sessionID)
 	w.blobs = blob.NewManager(stores, cacheDir, w.cfg.Blobs.Threshold)
 	w.logger.Debug("blob manager configured", "threshold", w.cfg.Blobs.Threshold, "cache_dir", cacheDir)
@@ -386,6 +405,9 @@ func (w *Worker) Run(ctx context.Context, modules []string, register bool) error
 		return fmt.Errorf("failed to start executor pool: %w", err)
 	}
 	defer w.pool.Stop()
+
+	// Before the pool stops, which waits for anything that's waiting for this.
+	defer close(w.stopped)
 
 	// Run with reconnection loop
 	return w.runWithReconnect(ctx, targets)
@@ -480,6 +502,7 @@ func (w *Worker) runConnection(ctx context.Context, targets map[string]map[strin
 	defer func() {
 		w.setConn(nil)
 		_ = conn.Close()
+		w.disconnected(conn)
 	}()
 
 	// Make connection available to other goroutines
@@ -667,18 +690,9 @@ func (w *Worker) handleExecute(params []any) error {
 	// state, resolved server-side and delivered eagerly so the adapter can
 	// answer reads without a round-trip. Values are in the same wire form as
 	// arguments.
-	var checkpoints map[string]*adapter.Value
+	var checkpoints map[string]any
 	if len(params) > 8 && params[8] != nil {
-		if m, ok := params[8].(map[string]any); ok && len(m) > 0 {
-			checkpoints = make(map[string]*adapter.Value, len(m))
-			for name, raw := range m {
-				value, err := w.convertValueFromEngine(raw)
-				if err != nil {
-					return fmt.Errorf("checkpoint %q: %w", name, err)
-				}
-				checkpoints[name] = value
-			}
-		}
+		checkpoints, _ = params[8].(map[string]any)
 	}
 
 	w.logger.Debug("executing", "execution_id", executionID, "module", moduleName, "target", targetName, "run_id", runID, "timeout_ms", timeoutMs)
@@ -704,28 +718,53 @@ func (w *Worker) handleExecute(params []any) error {
 		_ = conn.Notify("started", executionID, map[string]any{})
 	}
 
-	// Convert arguments to adapter format
-	args, err := w.convertArguments(arguments)
-	if err != nil {
-		w.logger.Error("failed to convert arguments", "error", err)
-		w.ReportError(context.Background(), executionID, "internal", err.Error(), "", nil)
-		return nil
+	// Getting it ready can mean downloading what it's given and starting a
+	// process, so it's done apart from the engine's messages: another
+	// execution's abort, say, can't wait for it.
+	prepared := w.pool.Prepare(executionID)
+	go func() {
+		defer prepared()
+		err := w.prepareAndExecute(executionID, moduleName, targetName, arguments, timeoutMs, streams, checkpoints)
+		if err == nil {
+			return
+		}
+		if !errors.Is(err, pool.ErrAborted) {
+			w.logger.Error("failed to execute", "error", err, "execution_id", executionID)
+			_ = w.ReportError(context.Background(), executionID, "internal", err.Error(), "", nil)
+		}
+		// There's no process to exit, so nothing else will say it's over.
+		_ = w.NotifyTerminated(context.Background(), executionID)
+	}()
+
+	return nil
+}
+
+// prepareAndExecute fetches what an execution is given, and starts it.
+func (w *Worker) prepareAndExecute(executionID, module, target string, arguments []any, timeoutMs int64, streams *adapter.StreamsConfig, rawCheckpoints map[string]any) error {
+	var checkpoints map[string]*adapter.Value
+	if len(rawCheckpoints) > 0 {
+		checkpoints = make(map[string]*adapter.Value, len(rawCheckpoints))
+		for name, raw := range rawCheckpoints {
+			value, err := w.convertValueFromEngine(raw)
+			if err != nil {
+				return fmt.Errorf("checkpoint %q: %w", name, err)
+			}
+			checkpoints[name] = value
+		}
 	}
 
-	// Update status
+	args, err := w.convertArguments(arguments)
+	if err != nil {
+		return err
+	}
+
 	w.mu.Lock()
-	if state, ok := w.executions[executionID]; ok {
+	if state, ok := w.executions[executionID]; ok && state.status == "starting" {
 		state.status = "executing"
 	}
 	w.mu.Unlock()
 
-	// Execute on pool
-	if err := w.pool.Execute(context.Background(), executionID, moduleName, targetName, args, timeoutMs, streams, checkpoints); err != nil {
-		w.logger.Error("failed to execute", "error", err, "run_id", runID)
-		w.ReportError(context.Background(), executionID, "internal", err.Error(), "", nil)
-	}
-
-	return nil
+	return w.pool.Execute(context.Background(), executionID, module, target, args, timeoutMs, streams, checkpoints)
 }
 
 func (w *Worker) convertArguments(args []any) ([]adapter.Argument, error) {
@@ -858,18 +897,14 @@ func (w *Worker) handleStreamItems(params []any) error {
 		return fmt.Errorf("stream_items: items is not an array (got %T)", params[2])
 	}
 
-	converted := make([]any, len(rawItems))
+	items := make([][]any, len(rawItems))
 	maxSequence := -1
 	for i, raw := range rawItems {
 		itemArr, ok := raw.([]any)
 		if !ok || len(itemArr) != 2 {
 			return fmt.Errorf("stream_items: item %d malformed", i)
 		}
-		value, err := w.convertValueFromEngine(itemArr[1])
-		if err != nil {
-			return fmt.Errorf("stream_items: item %d value: %w", i, err)
-		}
-		converted[i] = []any{itemArr[0], value}
+		items[i] = itemArr
 		if seq, ok := itemArr[0].(float64); ok && int(seq) > maxSequence {
 			maxSequence = int(seq)
 		}
@@ -877,23 +912,91 @@ func (w *Worker) handleStreamItems(params []any) error {
 
 	// Advance the tracked cursor so a post-reconnect re-subscribe resumes
 	// after the last item the consumer was sent, and count the delivery so
-	// the re-subscribe can restate the credit accounting.
+	// the re-subscribe can restate the credit accounting. Done before the
+	// items are fetched, as they're still delivered if the connection drops
+	// meanwhile, and mustn't be asked for again.
+	key := streamSubKey{executionID, int(subscriptionID)}
 	if maxSequence >= 0 {
 		w.streamSubsMu.Lock()
-		if sub, ok := w.streamSubs[streamSubKey{executionID, int(subscriptionID)}]; ok {
+		if sub, ok := w.streamSubs[key]; ok {
 			if maxSequence+1 > sub.nextSequence {
 				sub.nextSequence = maxSequence + 1
 			}
-			sub.delivered += len(converted)
+			sub.delivered += len(items)
 		}
 		w.streamSubsMu.Unlock()
 	}
 
-	return w.pool.PushToExecutor(executionID, "stream_items", map[string]any{
-		"execution_id":    executionID,
-		"subscription_id": int(subscriptionID),
-		"items":           converted,
+	w.deliver(key, func() error {
+		converted := make([]any, len(items))
+		for i, item := range items {
+			value, err := w.convertValueFromEngine(item[1])
+			if err != nil {
+				return fmt.Errorf("stream_items: item %d value: %w", i, err)
+			}
+			converted[i] = []any{item[0], value}
+		}
+		return w.pool.PushToExecutor(executionID, "stream_items", map[string]any{
+			"execution_id":    executionID,
+			"subscription_id": int(subscriptionID),
+			"items":           converted,
+		})
 	})
+	return nil
+}
+
+// deliver passes something on to a subscription's consumer, after whatever's
+// already waiting to be. It's done apart from the engine's messages, as an item
+// can be a blob that has to be downloaded, and nothing else can wait for that.
+func (w *Worker) deliver(key streamSubKey, delivery func() error) {
+	w.deliveriesMu.Lock()
+	defer w.deliveriesMu.Unlock()
+	if _, failed := w.failedDeliveries[key]; failed {
+		return
+	}
+	waiting, running := w.deliveries[key]
+	w.deliveries[key] = append(waiting, delivery)
+	if !running {
+		go w.runDeliveries(key)
+	}
+}
+
+func (w *Worker) runDeliveries(key streamSubKey) {
+	for {
+		w.deliveriesMu.Lock()
+		waiting := w.deliveries[key]
+		if len(waiting) == 0 {
+			delete(w.deliveries, key)
+			w.deliveriesMu.Unlock()
+			return
+		}
+		w.deliveries[key] = waiting[1:]
+		w.deliveriesMu.Unlock()
+
+		if err := waiting[0](); err != nil {
+			w.logger.Error("failed to deliver to stream consumer", "error", err,
+				"execution_id", key.executionID, "subscription_id", key.subscriptionID)
+			w.failDeliveries(key, err)
+			return
+		}
+	}
+}
+
+// failDeliveries ends a subscription that something couldn't be passed on to,
+// with an error, rather than have its consumer carry on without it.
+func (w *Worker) failDeliveries(key streamSubKey, cause error) {
+	w.deliveriesMu.Lock()
+	delete(w.deliveries, key)
+	w.failedDeliveries[key] = struct{}{}
+	w.deliveriesMu.Unlock()
+
+	_ = w.pool.PushToExecutor(key.executionID, "stream_closed", map[string]any{
+		"execution_id":    key.executionID,
+		"subscription_id": key.subscriptionID,
+		"reason":          "errored",
+		"error":           map[string]any{"type": "internal", "message": cause.Error(), "frames": []any{}},
+	})
+	_ = w.StreamUnsubscribe(context.Background(), key.executionID, key.subscriptionID)
 }
 
 // handleStreamClosed forwards an engine-pushed stream-closed notification.
@@ -919,8 +1022,9 @@ func (w *Worker) handleStreamClosed(params []any) error {
 	errField := params[3]
 
 	// The subscription is finished — stop tracking it for re-subscribes.
+	key := streamSubKey{executionID, int(subscriptionID)}
 	w.streamSubsMu.Lock()
-	delete(w.streamSubs, streamSubKey{executionID, int(subscriptionID)})
+	delete(w.streamSubs, key)
 	w.streamSubsMu.Unlock()
 
 	forwarded := map[string]any{
@@ -931,7 +1035,10 @@ func (w *Worker) handleStreamClosed(params []any) error {
 	if errField != nil {
 		forwarded["error"] = errField
 	}
-	return w.pool.PushToExecutor(executionID, "stream_closed", forwarded)
+	w.deliver(key, func() error {
+		return w.pool.PushToExecutor(executionID, "stream_closed", forwarded)
+	})
+	return nil
 }
 
 // handleStreamDemand forwards an engine-pushed demand grant to the producer
@@ -990,17 +1097,24 @@ func (w *Worker) heartbeatLoop(ctx context.Context) {
 	ticker := time.NewTicker(w.heartbeatInterval)
 	defer ticker.Stop()
 
+	// Whether the last one sent on this connection reported nothing running.
+	// There's always one, even with nothing to report: it's how the engine
+	// finds out that something it gave the worker was lost with the last
+	// connection.
+	idle := false
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			w.sendHeartbeat(ctx)
+			idle = w.sendHeartbeat(idle)
 		}
 	}
 }
 
-func (w *Worker) sendHeartbeat(ctx context.Context) {
+// sendHeartbeat reports what's running, unless that's nothing and the engine
+// has been told so (wasIdle). It gives whether it now has.
+func (w *Worker) sendHeartbeat(wasIdle bool) bool {
 	w.mu.RLock()
 	statuses := make(map[string]int)
 	for id, state := range w.executions {
@@ -1031,19 +1145,20 @@ func (w *Worker) sendHeartbeat(ctx context.Context) {
 	// idle worker doesn't keep the engine awake. The connection's pings are
 	// what show it's alive.
 	idle := len(statuses) == 0
-	if idle && w.heartbeatIdle {
-		return
+	if idle && wasIdle {
+		return true
 	}
 
 	// Send heartbeat via WebSocket (like Python does with record_heartbeats)
 	conn := w.getConn()
 	if conn == nil {
-		return // Not connected, skip heartbeat
+		return wasIdle // Not connected, skip heartbeat
 	}
-	w.heartbeatIdle = idle
 	if err := conn.Notify("record_heartbeats", statuses); err != nil {
 		w.logger.Error("heartbeat failed", "error", err)
+		return false
 	}
+	return idle
 }
 
 // ExecutionHandler implementation
@@ -1156,12 +1271,8 @@ func (w *Worker) SubmitExecution(ctx context.Context, params *adapter.SubmitExec
 		concurrencyConfig = c
 	}
 
-	// Engine expects: module, target, type, arguments, parent_id, group_id, wait_for, cache, defer, memo, delay, retries, recurrent, requires, timeout, streams, concurrency
-	conn, err := w.requireConn()
-	if err != nil {
-		return nil, err
-	}
-	result, err := conn.Request(ctx, "submit",
+	// Engine expects: module, target, type, arguments, parent_id, group_id, wait_for, cache, defer, memo, delay, retries, recurrent, requires, timeout, streams, concurrency, key
+	result, err := w.request(ctx, params.ExecutionID, "submit",
 		module,             // module
 		name,               // target
 		targetType,         // type
@@ -1179,6 +1290,7 @@ func (w *Worker) SubmitExecution(ctx context.Context, params *adapter.SubmitExec
 		timeout,            // timeout
 		streams,            // streams
 		concurrencyConfig,  // concurrency
+		w.requestKey(),     // key
 	)
 	if err != nil {
 		return nil, err
@@ -1243,27 +1355,15 @@ func (w *Worker) processReferences(refs [][]any) ([]any, error) {
 }
 
 func (w *Worker) Select(ctx context.Context, params *adapter.SelectParams) (*adapter.SelectResult, error) {
-	var result any
-	for {
-		conn, err := w.waitForConn(ctx)
-		if err != nil {
-			return nil, err
-		}
-		result, err = conn.Request(ctx, "select",
-			params.Handles,
-			params.ExecutionID,
-			params.TimeoutMs,
-			params.Suspend,
-			params.CancelRemaining,
-		)
-		if err != nil {
-			if isConnectionError(err) {
-				w.logger.Debug("retrying select after reconnect")
-				continue
-			}
-			return nil, err
-		}
-		break
+	result, err := w.request(ctx, params.ExecutionID, "select",
+		params.Handles,
+		params.ExecutionID,
+		params.TimeoutMs,
+		params.Suspend,
+		params.CancelRemaining,
+	)
+	if err != nil {
+		return nil, err
 	}
 
 	if result == nil {
@@ -1356,11 +1456,6 @@ func (w *Worker) engineValueToAdapter(valueArr []any) (*adapter.Value, error) {
 }
 
 func (w *Worker) SubmitInput(ctx context.Context, params *adapter.SubmitInputParams) (string, error) {
-	conn, err := w.requireConn()
-	if err != nil {
-		return "", err
-	}
-
 	// Convert placeholder values to engine format
 	var enginePlaceholders map[string]any
 	if params.Placeholders != nil {
@@ -1388,7 +1483,7 @@ func (w *Worker) SubmitInput(ctx context.Context, params *adapter.SubmitInputPar
 		params.Requires,
 	}
 
-	result, err := conn.Request(ctx, "submit_input", reqParams...)
+	result, err := w.request(ctx, params.ExecutionID, "submit_input", reqParams...)
 	if err != nil {
 		return "", err
 	}
@@ -1440,11 +1535,7 @@ func (w *Worker) PersistAsset(ctx context.Context, executionID string, paths map
 	}
 
 	// Python params: (execution_id, name, entries)
-	conn, err := w.requireConn()
-	if err != nil {
-		return nil, err
-	}
-	result, err := conn.Request(ctx, "put_asset", executionID, name, entries)
+	result, err := w.request(ctx, executionID, "put_asset", executionID, name, entries)
 	if err != nil {
 		return nil, err
 	}
@@ -1466,11 +1557,7 @@ func (w *Worker) PersistAsset(ctx context.Context, executionID string, paths map
 
 func (w *Worker) GetAsset(ctx context.Context, executionID string, assetID string) (map[string]any, error) {
 	// Python params: (asset_id, execution_id)
-	conn, err := w.requireConn()
-	if err != nil {
-		return nil, err
-	}
-	result, err := conn.Request(ctx, "get_asset", assetID, executionID)
+	result, err := w.request(ctx, executionID, "get_asset", assetID, executionID)
 	if err != nil {
 		return nil, err
 	}
@@ -1490,15 +1577,11 @@ func (w *Worker) GetAsset(ctx context.Context, executionID string, assetID strin
 // is the resulting version's number: the existing version's when the head
 // already held that value.
 func (w *Worker) CatalogPublish(ctx context.Context, executionID, path string, value *adapter.Value) (int64, error) {
-	conn, err := w.requireConn()
-	if err != nil {
-		return 0, err
-	}
 	engineValue, err := w.convertValueToEngineFormat(value)
 	if err != nil {
 		return 0, err
 	}
-	result, err := conn.Request(ctx, "catalog_publish", executionID, path, engineValue)
+	result, err := w.request(ctx, executionID, "catalog_publish", executionID, path, engineValue, w.requestKey())
 	if err != nil {
 		return 0, catalogRequestError(err)
 	}
@@ -1513,15 +1596,11 @@ func (w *Worker) CatalogPublish(ctx context.Context, executionID, path string, v
 // or a named version, downloading a blob-backed value so the adapter gets
 // a local path. A nil result with no error means nothing is there.
 func (w *Worker) CatalogGet(ctx context.Context, executionID, path string, number *int64) (*adapter.CatalogGetResult, error) {
-	conn, err := w.requireConn()
-	if err != nil {
-		return nil, err
-	}
 	var numberArg any
 	if number != nil {
 		numberArg = *number
 	}
-	result, err := conn.Request(ctx, "catalog_get", executionID, path, numberArg)
+	result, err := w.request(ctx, executionID, "catalog_get", executionID, path, numberArg)
 	if err != nil {
 		return nil, catalogRequestError(err)
 	}
@@ -1558,26 +1637,40 @@ func catalogRequestError(err error) error {
 	return err
 }
 
+// Suspend asks the engine to end the execution here and resume it later. If
+// there's no connection, or it's lost before the engine hears, it's asked when
+// there's one again (see catchUp). Asking twice does no harm.
 func (w *Worker) Suspend(ctx context.Context, executionID string, executeAfter *int64, streamWait *adapter.StreamWait, catalogWait *adapter.CatalogWait) error {
-	conn, err := w.requireConn()
-	if err != nil {
-		return err
-	}
 	// Params: (execution_id, execute_after_ms[, wait]). The third is only
 	// sent when there is a wait — a stream position or a catalog path — so
 	// the message stays the shape older engines expect.
+	params := []any{executionID, executeAfter}
 	if streamWait != nil {
-		return conn.Notify("suspend", executionID, executeAfter, map[string]any{
+		params = append(params, map[string]any{
 			"stream_id": streamWait.StreamID,
 			"sequence":  streamWait.Sequence,
 		})
-	}
-	if catalogWait != nil {
-		return conn.Notify("suspend", executionID, executeAfter, map[string]any{
+	} else if catalogWait != nil {
+		params = append(params, map[string]any{
 			"path": catalogWait.Path,
 		})
 	}
-	return conn.Notify("suspend", executionID, executeAfter)
+
+	w.mu.Lock()
+	state, ok := w.executions[executionID]
+	if ok {
+		state.pendingSuspend = params
+	}
+	w.mu.Unlock()
+	if !ok {
+		// Already pruned, and so being stopped.
+		return nil
+	}
+
+	w.sendMu.Lock()
+	defer w.sendMu.Unlock()
+	w.sendSuspend(executionID)
+	return nil
 }
 
 // SetCheckpoints buffers a checkpoint delta. Delivery is throttled, so this
@@ -1627,10 +1720,13 @@ func (w *Worker) FlushBuffers(ctx context.Context, executionID string) error {
 // so the two directions don't share a method name.
 type checkpointSink struct{ w *Worker }
 
-func (s checkpointSink) SetCheckpoints(ctx context.Context, executionID string, set map[string]*adapter.Value, reset []string) error {
-	conn, err := s.w.requireConn()
-	if err != nil {
-		return err
+func (s checkpointSink) SetCheckpoints(ctx context.Context, executionID string, set map[string]*adapter.Value, reset []string, wait bool) error {
+	var conn *api.Connection
+	if !wait {
+		var err error
+		if conn, err = s.w.requireConn(); err != nil {
+			return err
+		}
 	}
 
 	// Values are composed here rather than in the adapter, so a value
@@ -1650,7 +1746,11 @@ func (s checkpointSink) SetCheckpoints(ctx context.Context, executionID string, 
 
 	// A request rather than a notification: the response is what makes a
 	// flush an actual barrier.
-	_, err = conn.Request(ctx, "checkpoint_update", executionID, composed, reset)
+	if wait {
+		_, err := s.w.request(ctx, executionID, "checkpoint_update", executionID, composed, reset)
+		return err
+	}
+	_, err := conn.Request(ctx, "checkpoint_update", executionID, composed, reset)
 	return err
 }
 
@@ -1682,12 +1782,21 @@ func (w *Worker) UploadBlob(ctx context.Context, executionID, sourcePath string)
 }
 
 func (w *Worker) RegisterGroup(ctx context.Context, executionID string, groupID int, name *string, concurrency int) error {
-	conn, err := w.requireConn()
-	if err != nil {
-		return err
-	}
 	// Engine params: (parent_id, group_id, name, concurrency)
-	return conn.Notify("register_group", executionID, groupID, name, concurrency)
+	params := []any{executionID, groupID, name, concurrency}
+
+	w.sendMu.Lock()
+	defer w.sendMu.Unlock()
+	w.mu.Lock()
+	state, ok := w.executions[executionID]
+	if ok {
+		state.groups = append(state.groups, params)
+	}
+	w.mu.Unlock()
+	if ok {
+		w.sendKept(executionID, "register_group", params...)
+	}
+	return nil
 }
 
 // StreamRegister declares an execution's k-th stream to the engine, which
@@ -1696,10 +1805,6 @@ func (w *Worker) RegisterGroup(ctx context.Context, executionID string, groupID 
 // than a notification: the producer needs the reply (id, index, head)
 // before it can embed the handle in its result or append anything.
 func (w *Worker) StreamRegister(ctx context.Context, executionID string, position int, buffer *int, timeoutMs *int) (*adapter.StreamRegisterResult, error) {
-	conn, err := w.waitForConn(ctx)
-	if err != nil {
-		return nil, err
-	}
 	// The wire protocol takes buffer and timeout_ms positionally; nil
 	// encodes to JSON null. Engine reads [execution_id, position, buffer,
 	// timeout_ms].
@@ -1710,7 +1815,7 @@ func (w *Worker) StreamRegister(ctx context.Context, executionID string, positio
 	if timeoutMs != nil {
 		timeoutArg = *timeoutMs
 	}
-	result, err := conn.Request(ctx, "stream_register", executionID, position, bufferArg, timeoutArg)
+	result, err := w.request(ctx, executionID, "stream_register", executionID, position, bufferArg, timeoutArg)
 	if err != nil {
 		return nil, err
 	}
@@ -1731,23 +1836,21 @@ func (w *Worker) StreamRegister(ctx context.Context, executionID string, positio
 }
 
 func (w *Worker) StreamAppend(ctx context.Context, executionID string, index int, sequence int, value *adapter.Value) error {
-	conn, err := w.requireConn()
-	if err != nil {
-		return err
-	}
 	// Apply blob threshold + upload fragment references just like ReportResult.
 	engineValue, err := w.convertValueToEngineFormat(value)
 	if err != nil {
+		// The stream can't go on without it, or consumers would miss it
+		// without knowing.
+		_ = w.StreamClose(ctx, executionID, index, &adapter.StreamCloseError{
+			Type:    "internal",
+			Message: fmt.Sprintf("failed to store stream item %d: %s", sequence, err),
+		}, nil)
 		return err
 	}
-	return conn.Notify("stream_append", executionID, index, sequence, engineValue)
+	return w.sendStream(ctx, executionID, true, "stream_append", executionID, index, sequence, engineValue)
 }
 
 func (w *Worker) StreamClose(ctx context.Context, executionID string, index int, streamErr *adapter.StreamCloseError, reason *string) error {
-	conn, err := w.requireConn()
-	if err != nil {
-		return err
-	}
 	var errTuple any
 	if streamErr != nil {
 		// Match the shape used for put_error: [type, message, frames].
@@ -1761,20 +1864,15 @@ func (w *Worker) StreamClose(ctx context.Context, executionID string, index int,
 	// object→errored). A non-nil reason (today only "timeout") is
 	// passed through explicitly.
 	if reason == nil {
-		return conn.Notify("stream_close", executionID, index, errTuple)
+		return w.sendStream(ctx, executionID, false, "stream_close", executionID, index, errTuple)
 	}
-	return conn.Notify("stream_close", executionID, index, errTuple, *reason)
+	return w.sendStream(ctx, executionID, false, "stream_close", executionID, index, errTuple, *reason)
 }
 
 func (w *Worker) StreamSubscribe(ctx context.Context, executionID string, subscriptionID int, streamID string, fromSequence int, stride map[string]any, prefetch int) error {
-	conn, err := w.requireConn()
-	if err != nil {
-		return err
-	}
-
-	// Track before notifying so the subscription is re-established on
-	// reconnect (see resubscribeStreams) even if the connection drops
-	// immediately after this send.
+	// Track before notifying so the subscription is (re-)established on
+	// reconnect (see resubscribeStreams) if there's no connection, or it
+	// drops immediately after this send.
 	w.streamSubsMu.Lock()
 	w.streamSubs[streamSubKey{executionID, subscriptionID}] = &streamSubscription{
 		streamID:     streamID,
@@ -1785,6 +1883,10 @@ func (w *Worker) StreamSubscribe(ctx context.Context, executionID string, subscr
 	}
 	w.streamSubsMu.Unlock()
 
+	conn := w.getConn()
+	if conn == nil {
+		return nil
+	}
 	// Params: [subscription_id, consumer_execution_id, stream_id, from_sequence, stride, prefetch]
 	return conn.Notify("stream_subscribe", subscriptionID, executionID, streamID, fromSequence, stride, prefetch)
 }
@@ -1816,14 +1918,14 @@ func (w *Worker) StreamAck(ctx context.Context, executionID string, subscription
 }
 
 func (w *Worker) StreamUnsubscribe(ctx context.Context, executionID string, subscriptionID int) error {
+	w.streamSubsMu.Lock()
+	delete(w.streamSubs, streamSubKey{executionID, subscriptionID})
+	w.streamSubsMu.Unlock()
+
 	conn, err := w.requireConn()
 	if err != nil {
 		return err
 	}
-
-	w.streamSubsMu.Lock()
-	delete(w.streamSubs, streamSubKey{executionID, subscriptionID})
-	w.streamSubsMu.Unlock()
 
 	// Engine params: [consumer_execution_id, subscription_id]. The consumer
 	// id scopes the subscription key server-side, so two adapters in the
@@ -1832,11 +1934,7 @@ func (w *Worker) StreamUnsubscribe(ctx context.Context, executionID string, subs
 }
 
 func (w *Worker) Cancel(ctx context.Context, executionID string, handles []adapter.SelectHandle) error {
-	conn, err := w.waitForConn(ctx)
-	if err != nil {
-		return err
-	}
-	_, err = conn.Request(ctx, "cancel", handles, executionID)
+	_, err := w.request(ctx, executionID, "cancel", handles, executionID)
 	return err
 }
 
@@ -2138,7 +2236,7 @@ func (w *Worker) ReportResult(ctx context.Context, executionID string, result *a
 	}
 
 	// Try to send immediately
-	w.trySendResult(executionID)
+	w.reportResult(executionID)
 	return nil
 }
 
@@ -2168,7 +2266,7 @@ func (w *Worker) ReportError(ctx context.Context, executionID string, errorType,
 	}
 
 	// Try to send immediately
-	w.trySendResult(executionID)
+	w.reportResult(executionID)
 	return nil
 }
 
@@ -2177,8 +2275,7 @@ func (w *Worker) ReportTimeout(ctx context.Context, executionID string) error {
 	w.mu.Lock()
 	state, ok := w.executions[executionID]
 	if ok {
-		state.pendingNotify = "put_timeout"
-		state.pendingValue = nil
+		state.timedOut = true
 		elapsed := time.Since(state.startTime).Round(time.Millisecond)
 		w.logger.Info("execution timed out", "execution_id", executionID, "target", state.target, "elapsed", elapsed)
 	}
@@ -2188,7 +2285,7 @@ func (w *Worker) ReportTimeout(ctx context.Context, executionID string) error {
 		return nil
 	}
 
-	w.trySendResult(executionID)
+	w.reportResult(executionID)
 	return nil
 }
 
@@ -2237,87 +2334,12 @@ func (w *Worker) convertValueToEngineFormat(v *adapter.Value) (any, error) {
 	}
 }
 
-// trySendResult attempts to deliver the buffered result for an execution.
-// The result stays buffered (pendingNotify is never cleared) so it can be
-// re-sent on reconnect — a successful local WebSocket write doesn't guarantee
-// the data reaches the engine if the connection drops mid-flight. The engine
-// deduplicates via has_result?.
-// After the write completes, chains to trySendTerminated if the process has
-// already exited, relying on sendCh FIFO ordering to ensure the result
-// message precedes notify_terminated.
-func (w *Worker) trySendResult(executionID string) {
-	conn := w.getConn()
-	if conn == nil || !conn.IsConnected() {
-		return
-	}
-
-	// Read pending data under read lock
-	w.mu.RLock()
-	state, ok := w.executions[executionID]
-	if !ok || state.pendingNotify == "" {
-		w.mu.RUnlock()
-		return
-	}
-	notify := state.pendingNotify
-	value := state.pendingValue
-	w.mu.RUnlock()
-
-	// After the write completes, chain to trySendTerminated if pending.
-	// pendingNotify is NOT cleared — the result stays buffered for potential
-	// re-send on reconnect.
-	onSent := func() {
-		w.mu.RLock()
-		sendTerminated := false
-		if state, ok := w.executions[executionID]; ok && state.pendingTerminated {
-			sendTerminated = true
-		}
-		w.mu.RUnlock()
-
-		if sendTerminated {
-			w.trySendTerminated(executionID)
-		}
-	}
-
-	if err := conn.NotifyWithCallback(onSent, notify, executionID, value); err != nil {
-		w.logger.Warn("failed to send result, will retry on reconnect", "execution_id", executionID, "error", err)
-		return
-	}
-}
-
-// trySendTerminated attempts to deliver a pending notify_terminated message.
-// Should only be called after the result has been queued to sendCh (either
-// via the write callback chain or from flushPending), so that FIFO ordering
-// ensures the result message precedes notify_terminated.
-//
-// The execution entry stays in w.executions (with pendingTerminated = true)
-// even after a successful send — "successful" here means the local write
-// didn't error, which doesn't guarantee delivery when the underlying TCP
-// connection is failing silently. The authoritative signal that the
-// engine received the termination is the next session message: if the
-// execution isn't in the engine's known set, handleSession drops it.
-// Until then, a reconnect triggers flushPending which re-sends both the
-// buffered result (via trySendResult) and this termination.
-func (w *Worker) trySendTerminated(executionID string) {
-	conn := w.getConn()
-	if conn == nil || !conn.IsConnected() {
-		return
-	}
-
-	w.mu.RLock()
-	state, ok := w.executions[executionID]
-	if !ok || !state.pendingTerminated {
-		w.mu.RUnlock()
-		return
-	}
-	w.mu.RUnlock()
-
-	if err := conn.Notify("notify_terminated", []string{executionID}); err != nil {
-		w.logger.Warn("failed to send terminated, will retry on reconnect", "execution_id", executionID, "error", err)
-		return
-	}
-	w.mu.Lock()
-	state.terminationQueued = true
-	w.mu.Unlock()
+// reportResult sends a result that's just been kept. It stays kept, as being
+// written to the connection doesn't mean that the engine has had it.
+func (w *Worker) reportResult(executionID string) {
+	w.sendMu.Lock()
+	defer w.sendMu.Unlock()
+	w.sendResult(executionID)
 }
 
 // NotifyTerminated is called by the pool after an execution's process has exited.
@@ -2339,36 +2361,18 @@ func (w *Worker) NotifyTerminated(ctx context.Context, executionID string) error
 	state.pendingTerminated = true
 	w.mu.Unlock()
 
-	w.trySendTerminated(executionID)
+	w.deliveriesMu.Lock()
+	for key := range w.failedDeliveries {
+		if key.executionID == executionID {
+			delete(w.failedDeliveries, key)
+		}
+	}
+	w.deliveriesMu.Unlock()
+
+	w.sendMu.Lock()
+	defer w.sendMu.Unlock()
+	w.sendTerminated(executionID)
 	return nil
-}
-
-// flushPending attempts to deliver all buffered results and terminations.
-// Results are sent first; trySendResult chains to trySendTerminated when both
-// are pending. Standalone terminations (result already delivered) are sent after.
-func (w *Worker) flushPending() {
-	w.mu.RLock()
-	var pendingResults []string
-	var pendingTerminations []string
-	for id, state := range w.executions {
-		if state.pendingNotify != "" {
-			pendingResults = append(pendingResults, id)
-		}
-		if state.pendingTerminated {
-			pendingTerminations = append(pendingTerminations, id)
-		}
-	}
-	w.mu.RUnlock()
-
-	// Send results first. The write callback in trySendResult chains to
-	// trySendTerminated if both are pending.
-	for _, id := range pendingResults {
-		w.trySendResult(id)
-	}
-	// Send any remaining terminations (where result was already delivered earlier)
-	for _, id := range pendingTerminations {
-		w.trySendTerminated(id)
-	}
 }
 
 // handleSession is called when a session message is received (including on reconnect).
@@ -2393,6 +2397,7 @@ func (w *Worker) handleSession(executionIDs []string) {
 			stale = append(stale, id)
 		}
 	}
+	w.madeRoom()
 	w.mu.Unlock()
 	if w.pool != nil {
 		for _, id := range stale {
@@ -2400,8 +2405,10 @@ func (w *Worker) handleSession(executionIDs []string) {
 		}
 	}
 
-	// Flush any buffered results and terminations
-	w.flushPending()
+	if conn := w.getConn(); conn != nil {
+		w.catchUp(conn)
+		w.setReady(conn)
+	}
 
 	w.resubscribeStreams(known)
 }

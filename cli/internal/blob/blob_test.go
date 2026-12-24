@@ -5,7 +5,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 // fakeStore records what it was asked, so a test can tell an upload that
@@ -139,5 +146,92 @@ func TestManagerGetRangeNotFound(t *testing.T) {
 	m := NewManager([]Store{stored("abc", "0123456789")}, t.TempDir(), 200)
 	if _, err := m.GetRange("missing", 0, 4); err == nil {
 		t.Fatal("expected an error for a blob no store holds")
+	}
+}
+
+// However many want it at once, a blob is downloaded once, and none is given it
+// until it's whole.
+func TestBlobWantedSeveralTimesAtOnceIsDownloadedOnce(t *testing.T) {
+	const half = 500_000
+	key := strings.Repeat("ab", 32)
+	var requests atomic.Int32
+	started, release := make(chan struct{}), make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if requests.Add(1) == 1 {
+			close(started)
+		}
+		_, _ = w.Write(make([]byte, half))
+		w.(http.Flusher).Flush()
+		<-release
+		_, _ = w.Write(make([]byte, half))
+	}))
+	defer server.Close()
+	m := NewManager([]Store{NewHTTPStore(server.URL, "")}, t.TempDir(), 100)
+
+	sizes := make(chan int64, 4)
+	fetch := func() {
+		path, err := m.Download(key)
+		if err != nil {
+			t.Error(err)
+			sizes <- -1
+			return
+		}
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Error(err)
+			sizes <- -1
+			return
+		}
+		sizes <- info.Size()
+	}
+	go fetch()
+	<-started
+	for range 3 {
+		go fetch()
+	}
+	select {
+	case size := <-sizes:
+		t.Errorf("given %d bytes while it was still downloading", size)
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(release)
+	for range 4 {
+		if size := <-sizes; size != 2*half {
+			t.Errorf("got %d bytes", size)
+		}
+	}
+	if n := requests.Load(); n != 1 {
+		t.Errorf("downloaded %d times", n)
+	}
+}
+
+// One that fails leaves nothing that would be taken for the blob, and can be
+// tried again.
+func TestFailedDownloadIsntCached(t *testing.T) {
+	key := strings.Repeat("ab", 32)
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if requests.Add(1) == 1 {
+			w.Header().Set("Content-Length", "10")
+			_, _ = w.Write([]byte("part"))
+			return
+		}
+		_, _ = w.Write([]byte("whole"))
+	}))
+	defer server.Close()
+	m := NewManager([]Store{NewHTTPStore(server.URL, "")}, t.TempDir(), 100)
+	if _, err := m.Download(key); err == nil {
+		t.Fatal("expected the cut off download to fail")
+	}
+	entries, err := os.ReadDir(filepath.Dir(m.CachePath(key)))
+	if err != nil || len(entries) != 0 {
+		t.Fatalf("left behind: %v (%v)", entries, err)
+	}
+	path, err := m.Download(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if content, _ := os.ReadFile(path); string(content) != "whole" {
+		t.Errorf("got %q", content)
 	}
 }

@@ -1,4 +1,5 @@
 export { Engine, socketToken } from "./engine.ts";
+export { plausibleToken, studioKeyId } from "./auth.ts";
 export { sha256 } from "./hash.ts";
 export type {
   EngineConfig,
@@ -11,6 +12,8 @@ export type {
 } from "./engine.ts";
 export type {
   Attachment,
+  CheckRequest,
+  CheckResult,
   ConnId,
   Connection,
   Effect,
@@ -30,4 +33,5 @@ export { migrate } from "./sql/migrate.ts";
 export { migrations } from "./schema.ts";
 export { HANDOFF_WAIT } from "./lifecycle.ts";
 export { buildKey } from "./steps.ts";
+export { storedDefinition } from "./pools.ts";
 export { CAUSES, type Cause, type Usage } from "./usage.ts";

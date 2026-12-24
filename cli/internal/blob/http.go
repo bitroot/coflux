@@ -7,7 +7,12 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"time"
 )
+
+// How long a blob store may take to start answering. How long a blob then takes
+// depends on its size, so isn't limited.
+const responseTimeout = 60 * time.Second
 
 // HTTPStore implements Store using HTTP GET/PUT
 type HTTPStore struct {
@@ -18,10 +23,12 @@ type HTTPStore struct {
 
 // NewHTTPStore creates a new HTTP blob store
 func NewHTTPStore(baseURL string, token string) *HTTPStore {
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.ResponseHeaderTimeout = responseTimeout
 	return &HTTPStore{
 		baseURL: baseURL,
 		token:   token,
-		client:  &http.Client{},
+		client:  &http.Client{Transport: transport},
 	}
 }
 

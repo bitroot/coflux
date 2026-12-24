@@ -1,8 +1,16 @@
 // What a launcher is, and the HTTP it's given to make its requests with.
 
-import type { LaunchData, LaunchResult, Launcher, PollResult, StopResult } from "@coflux/core";
+import type {
+  CheckRequest,
+  CheckResult,
+  LaunchData,
+  LaunchResult,
+  Launcher,
+  PollResult,
+  StopResult,
+} from "@coflux/core";
 
-export type { LaunchData, LaunchResult, Launcher, PollResult, StopResult };
+export type { CheckRequest, CheckResult, LaunchData, LaunchResult, Launcher, PollResult, StopResult };
 
 export interface LaunchRequest {
   // The worker's external id, and the pool it's for.
@@ -17,9 +25,11 @@ export interface LaunchRequest {
 }
 
 // One kind of launcher. Each call settles with a result rather than throwing,
-// though a host should still treat a throw as a failure.
+// though a host should still treat a throw as a failure. A check asks only
+// what can be asked without starting anything.
 export interface WorkerLauncher {
   launch(request: LaunchRequest): Promise<LaunchResult>;
+  check(request: CheckRequest): Promise<CheckResult>;
   poll(data: LaunchData, launcher: Launcher): Promise<PollResult>;
   stop(data: LaunchData, launcher: Launcher): Promise<StopResult>;
 }

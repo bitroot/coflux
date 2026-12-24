@@ -3,6 +3,8 @@ package worker
 import (
 	"errors"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -235,4 +237,76 @@ func TestEngineThatCantBeReachedIsTriedAgainWithAGrowingWait(t *testing.T) {
 	}
 	h.engine.Accept()
 	h.engine.WaitConnections(t, 2)
+}
+
+// Nor does it when it's refused for that before it has a connection.
+func TestInvalidSessionRefusedStopsTheWorker(t *testing.T) {
+	h := newHarness(t)
+	h.start()
+
+	h.engine.Refuse(http.StatusUnauthorized, "session_invalid")
+	h.engine.Drop()
+	err := h.exited()
+	if err == nil || !strings.Contains(err.Error(), "session_invalid") {
+		t.Fatalf("expected the worker to stop for the invalid session, got %v", err)
+	}
+}
+
+// A process that's asked to be suspended waits to be stopped, so the engine
+// has to hear of it, whether the connection was lost after it was asked or
+// before.
+func TestSuspendLostWithTheConnectionIsSentAgain(t *testing.T) {
+	for _, during := range []bool{false, true} {
+		h := newHarness(t)
+		h.holdReconnects()
+		h.start()
+		x := h.execute("R1:1:1")
+		h.engine.Greet("R1:1:1")
+		params := map[string]any{"execution_id": "R1:1:1", "execute_after": 1000}
+		if during {
+			h.engine.Drop()
+			h.disconnected()
+		}
+		if response := x.Call(t, "suspend", params); response.Error != nil {
+			t.Fatalf("suspend: %s", response.Raw)
+		}
+		if !during {
+			h.engine.Expect(t, "suspend")
+			h.engine.Drop()
+			h.disconnected()
+		}
+		h.reconnect()
+		again := h.engine.Expect(t, "suspend")
+		if again.Conn != 2 {
+			t.Errorf("sent on connection %d", again.Conn)
+		}
+		jsonEqual(t, "suspend", again.Params, []any{"R1:1:1", 1000})
+	}
+}
+
+// The session's token isn't to be seen in the temporary directory's listing,
+// nor blobs read by anyone else.
+func TestCacheIsPrivateAndDoesntNameTheSession(t *testing.T) {
+	h := newHarness(t)
+	temp := os.Getenv("TMPDIR") // the harness's own
+	h.session = "abcdef.SECRET"
+	h.start()
+	dirs, err := filepath.Glob(filepath.Join(temp, "coflux-worker-*"))
+	if err != nil || len(dirs) != 1 {
+		t.Fatalf("found %v (%v)", dirs, err)
+	}
+	info, err := os.Stat(dirs[0])
+	if err != nil || info.Mode().Perm() != 0o700 {
+		t.Errorf("mode %v (%v)", info.Mode(), err)
+	}
+	named, _ := filepath.Glob(filepath.Join(temp, "*SECRET*"))
+	if len(named) != 0 {
+		t.Errorf("found %v", named)
+	}
+
+	h.cancel()
+	_ = h.exited()
+	if _, err := os.Stat(dirs[0]); !os.IsNotExist(err) {
+		t.Errorf("left behind: %v", err)
+	}
 }

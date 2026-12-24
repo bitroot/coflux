@@ -24,7 +24,7 @@ The first time, the CLI downloads the engine matching its version, and keeps it 
 | `--data-dir` | `./data` | Directory for persistent data |
 | `--no-auth` | `false` | Disable authentication |
 | `--super-token` or `--super-token-hash` | _(none)_ | Set a super token (plain text or pre-hashed SHA-256 hex) |
-| `--secret` | _(none)_ | Engine secret, for signing service tokens and encrypting secrets |
+| `--secret` | _(none)_ | Engine secret, for signing tokens and encrypting secrets |
 | `--team` | _(none)_ | Team IDs allowed for Studio auth (repeatable) |
 | `--launcher` | _(none)_ | Allowed launcher types (repeatable: `docker`, `process`, `kubernetes`, `ecs`, `lambda`) |
 | `--docker` | `false` | Run the engine in Docker |
@@ -70,7 +70,7 @@ The engine is configured via environment variables. When using `coflux engine`, 
 | `COFLUX_PUBLIC_HOST` | `localhost:PORT` | Public host (use `%` prefix for subdomain routing) |
 | `COFLUX_REQUIRE_AUTH` | `true` | Whether authentication is required |
 | `COFLUX_SUPER_TOKEN_HASH` | _(none)_ | SHA-256 hex hash of the super token |
-| `COFLUX_SECRET` | _(none)_ | Engine secret, for signing service tokens and encrypting secrets |
+| `COFLUX_SECRET` | _(none)_ | Engine secret, for signing tokens and encrypting secrets |
 | `COFLUX_STUDIO_TEAMS` | _(none)_ | Comma-separated team IDs for Studio auth |
 | `COFLUX_STUDIO_URL` | `https://studio.coflux.com` | Studio URL |
 | `COFLUX_DATA_DIR` | `./data` | Data directory path |
@@ -94,6 +94,8 @@ Setting `COFLUX_HOLD` to a reason (a word, such as `maintenance`) puts every pro
 
 The engine stores data in the configured data directory. Each project has a directory under `projects/`, holding an SQLite database for orchestration (including service tokens and secrets) and another for logs and metrics. Blobs are stored under `blobs/`, shared between projects.
 
+A data directory is for one engine at a time, and an engine won't start on one that another is using. When replacing an engine (in a rolling deploy, for example), stop the old one before starting the new one. This relies on file locks, which some network filesystems don't support.
+
 To keep a project's database from growing without bound, once it passes `COFLUX_ARCHIVE_THRESHOLD`, its oldest settled runs are moved into the project's `archive/` directory. Archived runs are still served from there, and a run is brought back if one of its steps is re-run.
 
 ### Upgrading from 0.12
@@ -103,3 +105,5 @@ The first time the engine starts on a data directory from 0.12, it migrates each
 The old files are left where they are, unchanged, so you can go back to 0.12 with them. Anything done since on the new engine won't be there, though, and work that was in progress may run again. Going forward again doesn't migrate a second time: the engine carries on from its own data, without whatever was done in 0.12 meanwhile. Once you're happy with the upgrade, you can delete the old files: `orchestration.sqlite`, `admin.sqlite`, `logs.sqlite` and `metrics.sqlite`, and the `orchestration/`, `logs/` and `metrics/` directories, in each project's directory.
 
 Work that was in progress carries on. Executions that hadn't started are queued again, still waiting for whatever they were waiting for. Ones a worker was running are treated as abandoned once their session times out, and retried if their retry settings allow. Any that 0.12 left unfinished in an older epoch, where it no longer scheduled them, are marked as abandoned. Workers that 0.12 launched for pools aren't managed by the new engine, so stop any that are still running.
+
+Upgrade the CLI and workers along with the engine: a worker from 0.12 is refused by the new engine (`version_mismatch`), and exits.

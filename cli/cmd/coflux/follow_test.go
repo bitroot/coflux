@@ -17,8 +17,13 @@ func plainText(s string) string {
 
 func renderTree(t *testing.T, data map[string]any) string {
 	t.Helper()
+	return renderTreeWaiting(t, data, nil)
+}
+
+func renderTreeWaiting(t *testing.T, data map[string]any, queue map[string]any) string {
+	t.Helper()
 	out, _ := captureOutput(t, "", func() {
-		renderStepTree(data, map[string]stepState{}, 0, 0)
+		renderStepTree(data, workersGates(queue), map[string]stepState{}, 0, 0)
 	})
 	return plainText(out)
 }
@@ -82,6 +87,41 @@ func TestStepTreeShowsTheLatestAttempt(t *testing.T) {
 	got := renderTree(t, map[string]any{"steps": map[string]any{"R:1": step}})
 	if want := "● 1:10 m/w [R]  Running...\n"; got != want {
 		t.Errorf("tree = %q, want %q", got, want)
+	}
+}
+
+func TestStepTreeSaysWhyNoWorkerHasTakenAStep(t *testing.T) {
+	root := treeStep("m", "root", "", "1", nil)
+	root["executions"].(map[string]any)["1"].(map[string]any)["executionId"] = "R:1:1"
+	pending := func(target string) map[string]any {
+		step := treeStep("m", target, "R:1:1", "1", nil)
+		delete(step["executions"].(map[string]any)["1"].(map[string]any), "assignedAt")
+		return step
+	}
+	gate := func(fields map[string]any) map[string]any {
+		fields["type"] = "workers"
+		return map[string]any{"dependencies": []any{fields}}
+	}
+	data := map[string]any{"steps": map[string]any{
+		"R:1": root, "R:2": pending("a"), "R:3": pending("b"), "R:4": pending("c"), "R:5": pending("d"),
+	}}
+	queue := map[string]any{
+		// Its own gate is of a step that's since been taken.
+		"R:1:1": gate(map[string]any{"reason": "none"}),
+		"R:2:1": gate(map[string]any{"reason": "starting", "pools": []any{"app"}}),
+		"R:3:1": gate(map[string]any{"reason": "failing", "pools": []any{"batch"}, "error": "launch_process_failed", "retryAt": float64(time.Now().Add(3 * time.Second).UnixMilli())}),
+		// Waiting on something else, which the tree leaves to the queue.
+		"R:4:1": map[string]any{"dependencies": []any{map[string]any{"type": "execution", "executionId": "R:2:1"}}},
+	}
+
+	got := renderTreeWaiting(t, data, queue)
+	want := "● 1:1 m/root [R]  Running...\n" +
+		"├─ ● 2:1 m/a  Waiting on a worker starting (pool app)\n" +
+		"├─ ● 3:1 m/b  No worker: pool batch failing: launch_process_failed, retrying in 3s\n" +
+		"├─ ● 4:1 m/c\n" +
+		"└─ ● 5:1 m/d\n"
+	if got != want {
+		t.Errorf("tree:\n%s\nwant:\n%s", got, want)
 	}
 }
 
@@ -196,6 +236,29 @@ func TestStatusAnnotation(t *testing.T) {
 		if got := plainText(statusAnnotation(tt.status, tt.detail)); got != tt.want {
 			t.Errorf("statusAnnotation(%q, %q) = %q, want %q", tt.status, tt.detail, got, tt.want)
 		}
+	}
+}
+
+func TestWatchingARunShowsWhatTheQueueSaysOfIt(t *testing.T) {
+	engine := capturedEngine(t)
+	pending := runTopic(nil)
+	delete(pending["steps"].(map[string]any)["R1:1"].(map[string]any)["executions"].(map[string]any)["1"].(map[string]any), "assignedAt")
+	engine.Topic("workspaces/"+capturedWorkspace+"/runs/R1", pending)
+	engine.Topic("workspaces/"+capturedWorkspace+"/queue", map[string]any{
+		"R1:1:1": map[string]any{"dependencies": []any{map[string]any{"type": "workers", "reason": "disabled", "pools": []any{"batch"}}}},
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	go func() {
+		time.Sleep(300 * time.Millisecond)
+		cancel()
+	}()
+	out, _ := captureOutput(t, "", func() {
+		_, _ = watchRun(ctx, engine.Host(), false, "", "R1", capturedWorkspace)
+	})
+	if !strings.HasSuffix(plainText(out), "● 1:1 m/w [R1]  No worker: pool batch disabled\n") {
+		t.Errorf("output = %q", plainText(out))
 	}
 }
 

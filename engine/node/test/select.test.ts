@@ -196,3 +196,31 @@ test("a select that suspends on several handles resumes once any one resolves, a
   harness.finish("a", successor, "resumed");
   assert.equal(harness.result(workspace, run!).value.data, "resumed");
 });
+
+test("a select that cancels the rest cancels the executions with its answer, whether that comes later or at once, and leaves inputs", () => {
+  const { harness, workspace } = setup();
+  const { root, first, second } = children(harness, workspace);
+  const question = harness.input("a", root);
+  const handles = [handle(first), handle(second), inputHandle(question)];
+  const result = (id: string) => harness.execution(workspace, id).result?.type ?? null;
+
+  const waiting = harness.call("a", "select", [handles, root, null, false, true]);
+  // What it asked for is kept, if the engine loses its memory meanwhile.
+  harness.restart();
+  harness.finish("a", first, 1);
+  assert.deepEqual(harness.answer("a", waiting), { value: { winner: 0, status: "ok", value: raw(1) } });
+  assert.deepEqual(harness.aborts("a"), [second]);
+  assert.equal(result(second), "cancelled");
+  assert.equal(result(first), "value");
+  const input = harness.select("a", root, [inputHandle(question)], { timeoutMs: 0 });
+  assert.deepEqual(harness.answer("a", input), { value: null });
+
+  const third = harness.child("a", root, "child", [raw(3)]);
+  harness.call("a", "select", [[handle(first), handle(third)], root, null, false, true]);
+  assert.equal(result(third), "cancelled");
+
+  // Nothing's cancelled unless it's asked for.
+  const fourth = harness.child("a", root, "child", [raw(4)]);
+  harness.select("a", root, [handle(first), handle(fourth)]);
+  assert.equal(result(fourth), null);
+});

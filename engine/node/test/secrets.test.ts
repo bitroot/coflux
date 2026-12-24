@@ -7,7 +7,7 @@ import {
   deleteSecret,
   resolveSecret,
   secretsTopic,
-  setSecret,
+  setSecrets,
 } from "../../core/src/secrets.ts";
 import { migrate } from "../../core/src/sql/migrate.ts";
 import { State } from "../../core/src/state.ts";
@@ -35,7 +35,7 @@ function state(config: { secret?: string; project?: string } = { secret: "s", pr
 }
 
 const set = (s: State, scope: string, name: string, value: string, access = FULL_ACCESS) =>
-  setSecret(s, access, [scope], name, value);
+  setSecrets(s, access, [scope], { [name]: value });
 const resolve = (s: State, workspace: string, name: string) => {
   const found = resolveSecret(s, workspace, name);
   return typeof found === "string" ? found : found.value;
@@ -44,9 +44,9 @@ const resolve = (s: State, workspace: string, name: string) => {
 test("a secret's value round-trips, and setting it again replaces it and bumps the version", () => {
   const s = state();
   const by: Access = { ...FULL_ACCESS, principal: { type: "user", externalId: "user-1" } };
-  assert.deepEqual(set(s, "*", "api-key", "first", by), [{ workspaces: "*", version: 1 }]);
+  assert.deepEqual(set(s, "*", "api-key", "first", by), [{ name: "api-key", workspaces: "*", version: 1 }]);
   assert.equal(resolve(s, "development", "api-key"), "first");
-  assert.deepEqual(set(s, "*", "api-key", "second", by), [{ workspaces: "*", version: 2 }]);
+  assert.deepEqual(set(s, "*", "api-key", "second", by), [{ name: "api-key", workspaces: "*", version: 2 }]);
   assert.equal(resolve(s, "development", "api-key"), "second");
   const listed = secretsTopic(s, ["*"]).full() as any;
   assert.deepEqual(Object.keys(listed), ["api-key@*"]);
@@ -112,8 +112,8 @@ function fleet(launcher: Record<string, unknown>, secrets: Record<string, string
     launcherTypes: ["kubernetes", "ecs"],
   });
   const { id: workspace } = harness.post("create_workspace", { name: "dev" });
-  for (const [name, value] of Object.entries(secrets)) {
-    harness.post("set_secret", { name, workspaces: ["*"], value });
+  if (Object.keys(secrets).length > 0) {
+    harness.post("set_secrets", { workspaces: ["*"], values: secrets });
   }
   const reply = harness.http({
     method: "POST",
@@ -160,26 +160,84 @@ test("a launcher is given the values of the secrets its config names", () => {
       cluster: "c",
       taskDefinition: "t",
       region: "eu-west-1",
-      credentialsSecret: "aws",
+      credentialsSecrets: { accessKeyId: "aws-key-id", secretAccessKey: "aws-secret" },
     },
-    {
-      aws: JSON.stringify({
-        Version: 1,
-        AccessKeyId: "AKIA1",
-        SecretAccessKey: "s3cr3t",
-        SessionToken: "tok",
-      }),
-    },
+    { "aws-key-id": "AKIA1", "aws-secret": "s3cr3t" },
   );
   ecs.harness.submit(ecs.workspace);
   assert.deepEqual(launches(ecs.harness)[0].launcher.credentials, {
     accessKeyId: "AKIA1",
     secretAccessKey: "s3cr3t",
-    sessionToken: "tok",
   });
 });
 
-test("a launch fails, without calling the launcher, when a secret has gone or can't be used", () => {
+test("a launcher is told whom it's for, by workspace and pool, which a pool can't say itself", () => {
+  const ecs = { type: "ecs", cluster: "c", taskDefinition: "t", region: "eu-west-1" };
+  const { harness, workspace } = fleet(ecs, {});
+  harness.submit(workspace);
+  assert.equal(launches(harness)[0].launcher.subject, "workspace:dev:pool:p");
+  harness.post("check_pool", { workspaceId: workspace, poolName: "p" });
+  assert.equal(harness.checks[0]!.launcher.subject, "workspace:dev:pool:p");
+
+  const reply = harness.http({
+    method: "POST",
+    path: "/api/update_pool",
+    query: {},
+    headers: {},
+    body: JSON.stringify({
+      workspaceId: workspace,
+      poolName: "p",
+      pool: { launcher: { subject: "workspace:production:pool:p" } },
+    }),
+  });
+  assert.equal(reply.status, 400);
+  assert.deepEqual(JSON.parse(reply.body!).details, { "pool.launcher.subject": "unknown_field" });
+});
+
+test("a pool's credentials name a secret for each part", () => {
+  const harness = new Harness(false, { secret: "engine-secret", project: "p1", launcherTypes: ["ecs"] });
+  const { id: workspace } = harness.post("create_workspace", { name: "dev" });
+  harness.post("set_secrets", { workspaces: ["*"], values: { id: "AKIA1", key: "s3cr3t" } });
+  const create = (credentialsSecrets: unknown) => {
+    const launcher = { type: "ecs", cluster: "c", taskDefinition: "t", region: "eu-west-1", credentialsSecrets };
+    const reply = harness.http({
+      method: "POST",
+      path: "/api/create_pool",
+      query: {},
+      headers: {},
+      body: JSON.stringify({ workspaceId: workspace, poolName: "p", pool: { launcher } }),
+    });
+    return [reply.status, JSON.parse(reply.body || "null")?.details];
+  };
+  assert.deepEqual(create("aws"), [400, { "pool.launcher.credentialsSecrets": "invalid" }]);
+  assert.deepEqual(create({ accessKeyId: "id" }), [
+    400,
+    { "pool.launcher.credentialsSecrets.secretAccessKey": "required" },
+  ]);
+  assert.deepEqual(create({ accessKeyId: "id", secretAccessKey: "key", sessionToken: "t" }), [
+    400,
+    { "pool.launcher.credentialsSecrets.sessionToken": "unknown_field" },
+  ]);
+  assert.deepEqual(create({ accessKeyId: "id", secretAccessKey: "gone" }), [
+    400,
+    { secrets: ["gone"] },
+  ]);
+  assert.deepEqual(create({ accessKeyId: "id", secretAccessKey: "key" }), [204, undefined]);
+
+  // A patch can change one part.
+  harness.post("set_secrets", { workspaces: ["*"], values: { "id-2": "AKIA2" } });
+  harness.post("update_pool", {
+    workspaceId: workspace,
+    poolName: "p",
+    pool: { launcher: { credentialsSecrets: { accessKeyId: "id-2" } } },
+  });
+  assert.deepEqual(harness.get(`workspaces/${workspace}/pools/p`).pool.launcher.credentialsSecrets, {
+    accessKeyId: "id-2",
+    secretAccessKey: "key",
+  });
+});
+
+test("a launch fails, without calling the launcher, when a secret has gone", () => {
   const missing = fleet(
     { type: "kubernetes", image: "worker", tokenSecret: "k8s-token" },
     { "k8s-token": "bearer" },
@@ -188,33 +246,36 @@ test("a launch fails, without calling the launcher, when a secret has gone or ca
   missing.harness.submit(missing.workspace);
   assert.deepEqual(launches(missing.harness), []);
   assert.deepEqual(failures(missing.harness, missing.workspace), [
-    ["launch_secret_missing", "secret not found: k8s-token"],
+    ["launch_secret_missing", "Secret not found: k8s-token"],
   ]);
 
-  const invalid = fleet(
-    { type: "ecs", cluster: "c", taskDefinition: "t", region: "eu-west-1", credentialsSecret: "aws" },
-    { aws: "plain text" },
+  const partial = fleet(
+    {
+      type: "ecs",
+      cluster: "c",
+      taskDefinition: "t",
+      region: "eu-west-1",
+      credentialsSecrets: { accessKeyId: "aws-key-id", secretAccessKey: "aws-secret" },
+    },
+    { "aws-key-id": "AKIA1", "aws-secret": "s3cr3t" },
   );
-  invalid.harness.submit(invalid.workspace);
-  assert.deepEqual(launches(invalid.harness), []);
-  assert.deepEqual(failures(invalid.harness, invalid.workspace), [
-    ["launch_secret_invalid", "secret can't be used: aws"],
+  partial.harness.post("delete_secret", { name: "aws-secret", workspaces: ["*"] });
+  partial.harness.submit(partial.workspace);
+  assert.deepEqual(launches(partial.harness), []);
+  assert.deepEqual(failures(partial.harness, partial.workspace), [
+    ["launch_secret_missing", "Secret not found: aws-secret"],
   ]);
 });
 
 test("a secret is stored as AES-GCM under a key derived from the engine's secret", async () => {
   const { createDecipheriv, hkdfSync } = await import("node:crypto");
   const { harness, post } = secured();
-  const set = post("set_secret", {
-    name: "api-key",
-    workspaces: ["*", "staging"],
-    value: "s3cr3t",
-  });
+  const set = post("set_secrets", { workspaces: ["*", "staging"], values: { "api-key": "s3cr3t" } });
   assert.deepEqual(set.secrets, [
-    { workspaces: "*", version: 1 },
-    { workspaces: "staging", version: 1 },
+    { name: "api-key", workspaces: "*", version: 1 },
+    { name: "api-key", workspaces: "staging", version: 1 },
   ]);
-  post("set_secret", { name: "api-key", workspaces: ["staging"], value: "rotated" });
+  post("set_secrets", { workspaces: ["staging"], values: { "api-key": "rotated" } });
 
   const rows = harness.sql.all<{
     scope: string;
@@ -247,16 +308,15 @@ test("a value set for several scopes is a secret for each, rotated and deleted o
     Object.values(as(harness, "super-token", "GET", "/topics/secrets").body as Record<string, any>)
       .map((secret) => [secret.workspaces, secret.name, secret.version])
       .sort();
-  const both = { name: "api-key", workspaces: ["staging", "production/*"], value: "v" };
-  assert.deepEqual(post("set_secret", both), {
-    name: "api-key",
+  const both = { workspaces: ["staging", "production/*"], values: { "api-key": "v" } };
+  assert.deepEqual(post("set_secrets", both), {
     secrets: [
-      { workspaces: "staging", version: 1 },
-      { workspaces: "production/*", version: 1 },
+      { name: "api-key", workspaces: "staging", version: 1 },
+      { name: "api-key", workspaces: "production/*", version: 1 },
     ],
   });
-  post("set_secret", { name: "api-key", workspaces: ["staging"], value: "rotated" });
-  post("set_secret", { name: "other", workspaces: ["staging"], value: "x" });
+  post("set_secrets", { workspaces: ["staging"], values: { "api-key": "rotated" } });
+  post("set_secrets", { workspaces: ["staging"], values: { other: "x" } });
   assert.deepEqual(listed(), [
     ["production/*", "api-key", 1],
     ["staging", "api-key", 2],
@@ -274,24 +334,47 @@ test("a value set for several scopes is a secret for each, rotated and deleted o
   assert.equal(remove(["staging"]).status, 404);
 });
 
-test("a secret's name and scopes are checked before anything is set", () => {
+test("several secrets are set together, each version on its own", () => {
   const { harness, post } = secured();
-  const set = (body: object) => as(harness, "super-token", "POST", "/api/set_secret", body);
+  post("set_secrets", { workspaces: ["staging"], values: { "key-id": "AKIA1" } });
+  assert.deepEqual(
+    post("set_secrets", { workspaces: ["staging"], values: { "key-id": "AKIA2", "key-secret": "s2" } }),
+    {
+      secrets: [
+        { name: "key-id", workspaces: "staging", version: 2 },
+        { name: "key-secret", workspaces: "staging", version: 1 },
+      ],
+    },
+  );
+  assert.deepEqual(Object.keys(as(harness, "super-token", "GET", "/topics/secrets").body).sort(), [
+    "key-id@staging",
+    "key-secret@staging",
+  ]);
+});
+
+test("secrets' names and scopes are checked before any is set", () => {
+  const { harness, post } = secured();
+  const set = (body: object) => as(harness, "super-token", "POST", "/api/set_secrets", body);
   const refused = (details: object) => ({ status: 400, body: { error: "bad_request", details } });
-  const named = (name: string, workspaces: string[]) => set({ name, workspaces, value: "v" });
-  assert.deepEqual(named("not valid!", ["default"]), refused({ name: "invalid" }));
+  const named = (name: string, workspaces: string[]) => set({ workspaces, values: { ok: "v", [name]: "v" } });
+  assert.deepEqual(named("not valid!", ["default"]), refused({ "values.not valid!": "malformed" }));
   assert.deepEqual(named("ok", ["trailing/"]), refused({ workspaces: "invalid" }));
   assert.deepEqual(named("ok", ["default", ""]), refused({ workspaces: "invalid" }));
   // There's no scope by default.
-  assert.deepEqual(set({ name: "ok", value: "v" }), refused({ workspaces: "required" }));
-  assert.deepEqual(set({ name: "ok", workspaces: ["default"] }), refused({ value: "required" }));
+  assert.deepEqual(set({ values: { ok: "v" } }), refused({ workspaces: "required" }));
+  assert.deepEqual(set({ workspaces: ["default"] }), refused({ values: "required" }));
+  assert.deepEqual(set({ workspaces: ["default"], values: {} }), refused({ values: "required" }));
+  assert.deepEqual(set({ workspaces: ["default"], values: ["v"] }), refused({ values: "invalid" }));
   const large = "x".repeat(65_537);
-  assert.deepEqual(set({ name: "ok", workspaces: ["default"], value: large }), refused({ value: "invalid" }));
+  assert.deepEqual(
+    set({ workspaces: ["default"], values: { ok: "v", big: large } }),
+    refused({ "values.big": "invalid" }),
+  );
   assert.deepEqual(
     as(harness, "super-token", "POST", "/api/delete_secret", { name: "ok", workspaces: ["trailing/"] }),
     refused({ workspaces: "invalid" }),
   );
   assert.deepEqual(as(harness, "super-token", "GET", "/topics/secrets").body, {});
   // An empty value is still a value.
-  assert.equal(post("set_secret", { name: "ok", workspaces: ["default"], value: "" }).secrets[0].version, 1);
+  assert.equal(post("set_secrets", { workspaces: ["default"], values: { ok: "" } }).secrets[0].version, 1);
 });

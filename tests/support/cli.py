@@ -235,10 +235,15 @@ def pools_create(
     idle_timeout=None,
     env=None,
     sets=(),
+    check=True,
     host=None,
     workspace="default",
 ):
+    """Create a pool, which the engine refuses if its launcher says it
+    wouldn't launch, unless it's not to be checked."""
     args = ["pools", "create", name, "--type", type]
+    if not check:
+        args.append("--no-check")
     args.extend(
         _pools_set_args(
             modules=modules,
@@ -274,8 +279,18 @@ def pools_delete(name, host=None, workspace="default"):
     _coflux("pools", "delete", name, host=host, workspace=workspace, output=None)
 
 
-def pools_launches(name, host=None, workspace="default"):
-    result = _coflux("pools", "launches", name, host=host, workspace=workspace)
+def pools_workers(name, host=None, workspace="default"):
+    result = _coflux("pools", "workers", name, host=host, workspace=workspace)
+    return json.loads(result.stdout)
+
+
+def pools_check(name, host=None, workspace="default"):
+    """What checking a pool found, whether or not it could launch, which the
+    command exits with an error for."""
+    try:
+        result = _coflux("pools", "check", name, host=host, workspace=workspace)
+    except subprocess.CalledProcessError as error:
+        return json.loads(error.stdout)
     return json.loads(result.stdout)
 
 

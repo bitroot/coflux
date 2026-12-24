@@ -16,13 +16,14 @@ T = t.TypeVar("T")
 
 def _parse_requires(
     requires: dict[str, str | bool | list[str]] | None,
-) -> dict[str, list[str]] | None:
+) -> dict[str, list[str] | bool] | None:
     if not requires:
         return None
 
-    def _parse_value(v: str | bool | list[str]) -> list[str]:
+    def _parse_value(v: str | bool | list[str]) -> list[str] | bool:
+        # `True` is any value; `False` is none
         if isinstance(v, bool):
-            return ["true"] if v else ["false"]
+            return True if v else []
         if isinstance(v, str):
             return [v]
         return v
@@ -80,7 +81,7 @@ class Prompt(t.Generic[T]):
         _key: str | None = None,
         _initial: t.Any = None,
         _model_schema: str | None = None,
-        _requires: dict[str, list[str]] | None = None,
+        _requires: dict[str, list[str] | bool] | None = None,
     ):
         # A template is usually a triple-quoted string indented to match the
         # code around it. That indentation is the code's, not the prompt's

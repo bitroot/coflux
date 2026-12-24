@@ -133,6 +133,7 @@ export class ProjectTelemetry {
       else ws.send(frame);
     });
     this.tails.set(ws, { token: tail.token, end });
+    ws.on("error", socketFailed);
     ws.on("message", (data) => {
       try {
         if (data.toString() !== NEXT) ws.close(4000, "protocol_error");
@@ -162,6 +163,12 @@ export class ProjectTelemetry {
   }
 }
 
+// A socket whose client broke the protocol, sent more than it may, or went
+// away. It closes itself, but an error nothing listens for ends the process.
+export function socketFailed(error: Error): void {
+  console.warn(`socket failed: ${error.message}`);
+}
+
 export async function blobs(
   store: FsBlobStore,
   key: string,
@@ -178,6 +185,13 @@ export async function blobs(
   if (reply.body === undefined || typeof reply.body === "string" || request.method === "HEAD") {
     response.end(typeof reply.body === "string" ? reply.body : undefined);
   } else {
-    await pipeline(reply.body, response);
+    // Closed here if the client goes (which it can before this starts, when
+    // the pipeline leaves the file open), as an open file that's collected
+    // stops the process.
+    try {
+      await pipeline(reply.body, response);
+    } catch {
+      reply.body.destroy();
+    }
   }
 }

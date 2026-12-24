@@ -622,4 +622,194 @@ export const migrations: readonly string[] = [
   CREATE INDEX inputs_unanswered ON inputs (workspace_id, created_at)
     WHERE response IS NULL;
   `,
+  `
+  -- What a worker's launcher last said it's waiting on (a pod that can't be
+  -- scheduled), from a poll. Written when it changes, and kept once the
+  -- worker's gone, for why one that never connected didn't.
+  ALTER TABLE workers ADD COLUMN detail TEXT;
+  `,
+  `
+  -- The worker a session was for, which is how an execution's pool is found
+  -- from the session it ran in, long after either is live.
+  CREATE INDEX workers_session ON workers (session_id);
+  `,
+  `
+  -- What sessions have said they can run, each list kept once. Every worker
+  -- started from the same code says the same, and a list can be thousands of
+  -- bytes where the rest of a session is a few hundred, which matters as
+  -- sessions are kept. A list is its targets' keys in order, as JSON, and is
+  -- found by that, which only happens when a session says what it can run.
+  -- One that hasn't yet has none.
+  CREATE TABLE target_sets (
+    id INTEGER PRIMARY KEY,
+    targets TEXT NOT NULL UNIQUE
+  ) STRICT;
+
+  INSERT INTO target_sets (targets)
+  SELECT DISTINCT targets FROM sessions WHERE targets IS NOT NULL;
+
+  ALTER TABLE sessions ADD COLUMN target_set_id INTEGER REFERENCES target_sets;
+  UPDATE sessions
+  SET target_set_id = (SELECT t.id FROM target_sets t WHERE t.targets = sessions.targets)
+  WHERE targets IS NOT NULL;
+  ALTER TABLE sessions DROP COLUMN targets;
+  `,
+  `
+  -- The version of its pool that a worker was launched from, in place of a
+  -- copy of the launcher that version has: a worker is polled and stopped
+  -- through its version's, whatever has become of the pool since, and a pool's
+  -- versions are kept. Null for one that isn't known to be from any. A worker
+  -- from before this was kept is from the version there was when it was made.
+  ALTER TABLE workers ADD COLUMN pool_version INTEGER;
+  UPDATE workers SET pool_version = (
+    SELECT MAX(v.version) FROM pool_versions v
+    WHERE v.workspace_id = workers.workspace_id AND v.name = workers.pool
+      AND v.definition IS NOT NULL AND v.created_at <= workers.created_at
+  );
+  ALTER TABLE workers DROP COLUMN launcher;
+  `,
+  `
+  -- A session that's over is kept, for what ran in it, but nothing can connect
+  -- to it again, so the hash of its secret goes as it ends. This is for those
+  -- that ended before it did.
+  UPDATE sessions SET secret_hash = '' WHERE expired_at IS NOT NULL AND secret_hash <> '';
+  `,
+  `
+  -- The version a pool was restored to, for a version that was made by going
+  -- back to an earlier one, so that its history says so.
+  ALTER TABLE pool_versions ADD COLUMN restored INTEGER;
+  `,
+  `
+  -- Whether a pool is disabled isn't part of its definition, so being enabled
+  -- or disabled isn't a version of it. Each time it was is here, with the
+  -- version it was at, and the latest since it was last deleted says whether
+  -- it is: one that's made again, created or restored, starts enabled.
+  CREATE TABLE pool_states (
+    id INTEGER PRIMARY KEY,
+    workspace_id INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    pool_version INTEGER NOT NULL,
+    state INTEGER NOT NULL, -- 0: active, 1: disabled
+    created_at INTEGER NOT NULL,
+    created_by TEXT,
+    FOREIGN KEY (workspace_id, name) REFERENCES pools
+  ) STRICT;
+
+  -- (By version, and then id, which is the order they were in.)
+  CREATE INDEX pool_states_version ON pool_states (workspace_id, name, pool_version);
+
+  -- The versions that were only being enabled or disabled: the pool as the
+  -- one before had it.
+  -- (Not temporary tables, as Cloud can't make them.)
+  CREATE TABLE switches AS
+  SELECT v.workspace_id, v.name, v.version, v.disabled, v.created_at, v.created_by
+  FROM pool_versions v
+  WHERE v.definition IS NOT NULL AND v.restored IS NULL
+    AND v.definition = (
+      SELECT p.definition FROM pool_versions p
+      WHERE p.workspace_id = v.workspace_id AND p.name = v.name AND p.version < v.version
+      ORDER BY p.version DESC LIMIT 1
+    );
+
+  -- What's left of each, by the version that it's now part of: the latest
+  -- before it that's staying.
+  CREATE TABLE switched AS
+  SELECT s.workspace_id, s.name, s.version, (
+    SELECT MAX(p.version) FROM pool_versions p
+    WHERE p.workspace_id = s.workspace_id AND p.name = s.name AND p.version < s.version
+      AND NOT EXISTS (
+        SELECT 1 FROM switches o
+        WHERE o.workspace_id = p.workspace_id AND o.name = p.name AND o.version = p.version
+      )
+  ) AS base
+  FROM switches s;
+
+  -- Those, and any other version that left the pool other than as it would
+  -- now be left: as the one before had it, or enabled where it's the first,
+  -- or follows a deletion. (One from before configuration was kept as history
+  -- can be disabled from the first.)
+  INSERT INTO pool_states (workspace_id, name, pool_version, state, created_at, created_by)
+  SELECT workspace_id, name, pool_version, disabled, created_at, created_by FROM (
+    SELECT s.workspace_id, s.name, t.base AS pool_version, s.disabled, s.created_at,
+      s.created_by, s.version AS position
+    FROM switches s
+    JOIN switched t ON t.workspace_id = s.workspace_id AND t.name = s.name AND t.version = s.version
+    UNION ALL
+    SELECT v.workspace_id, v.name, v.version, v.disabled, v.created_at, v.created_by, v.version
+    FROM pool_versions v
+    WHERE v.definition IS NOT NULL
+      AND NOT EXISTS (
+        SELECT 1 FROM switches s
+        WHERE s.workspace_id = v.workspace_id AND s.name = v.name AND s.version = v.version
+      )
+      AND v.disabled != COALESCE((
+        SELECT CASE WHEN p.definition IS NULL THEN 0 ELSE p.disabled END FROM pool_versions p
+        WHERE p.workspace_id = v.workspace_id AND p.name = v.name AND p.version < v.version
+        ORDER BY p.version DESC LIMIT 1
+      ), 0)
+  )
+  ORDER BY workspace_id, name, position;
+
+  -- (Versions keep their numbers, which workers and restores refer to.)
+  UPDATE workers SET pool_version = (
+    SELECT t.base FROM switched t
+    WHERE t.workspace_id = workers.workspace_id AND t.name = workers.pool
+      AND t.version = workers.pool_version
+  )
+  WHERE EXISTS (
+    SELECT 1 FROM switched t
+    WHERE t.workspace_id = workers.workspace_id AND t.name = workers.pool
+      AND t.version = workers.pool_version
+  );
+
+  UPDATE pool_versions SET restored = (
+    SELECT t.base FROM switched t
+    WHERE t.workspace_id = pool_versions.workspace_id AND t.name = pool_versions.name
+      AND t.version = pool_versions.restored
+  )
+  WHERE EXISTS (
+    SELECT 1 FROM switched t
+    WHERE t.workspace_id = pool_versions.workspace_id AND t.name = pool_versions.name
+      AND t.version = pool_versions.restored
+  );
+
+  DELETE FROM pool_versions
+  WHERE EXISTS (
+    SELECT 1 FROM switches s
+    WHERE s.workspace_id = pool_versions.workspace_id AND s.name = pool_versions.name
+      AND s.version = pool_versions.version
+  );
+
+  ALTER TABLE pool_versions DROP COLUMN disabled;
+  DROP TABLE switches;
+  DROP TABLE switched;
+
+  -- A pool's latest deletion, without going through the rest of its versions.
+  -- (With the definition, which is always null here, so that it's all that's
+  -- read: without it, the versions themselves seem as good.)
+  CREATE INDEX pool_versions_deleted ON pool_versions (workspace_id, name, version, definition)
+    WHERE definition IS NULL;
+  `,
+  `
+  -- Whether a call cancels the executions it was waiting on, besides what
+  -- answered it.
+  ALTER TABLE parked_calls ADD COLUMN cancel_remaining INTEGER NOT NULL DEFAULT 0;
+  `,
+  `
+  -- What a worker called the request that made this, so that when it's sent
+  -- again, the reply having been lost with the connection, it isn't made again.
+  -- Unique among the requests of the attempt that asked, and null for a run's
+  -- first step or a version published through the API.
+  ALTER TABLE steps ADD COLUMN request_key INTEGER;
+  ALTER TABLE catalog_versions ADD COLUMN request_key INTEGER;
+
+  -- A key is looked for on every submit, so it's in the index of a step's
+  -- children, rather than all of them being gone through or there being another
+  -- index to write to.
+  DROP INDEX steps_parent;
+  CREATE INDEX steps_parent ON steps (run_id, parent_step, parent_attempt, request_key)
+    WHERE parent_step IS NOT NULL;
+  CREATE INDEX catalog_versions_request ON catalog_versions (published_by, request_key)
+    WHERE request_key IS NOT NULL;
+  `,
 ];

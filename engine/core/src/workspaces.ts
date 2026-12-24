@@ -188,7 +188,7 @@ export function resumeWorkspace(state: State, id: number): void {
 }
 
 function dropSession(state: State, session: Session, now: number): void {
-  state.sql.run("UPDATE sessions SET expired_at = ? WHERE id = ?", now, session.id);
+  state.sql.run("UPDATE sessions SET expired_at = ?, secret_hash = '' WHERE id = ?", now, session.id);
   if (session.conn !== null) {
     state.workers.delete(session.conn);
     state.close(session.conn, "workspace_not_found");

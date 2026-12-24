@@ -3,11 +3,13 @@
 
 import assert from "node:assert/strict";
 import {
+  type CheckResult,
   type Connection,
   type Effect,
   Engine,
   type EngineConfig,
   type HttpRequest,
+  type Need,
   sha256,
 } from "@coflux/core";
 import { NodeSql } from "../src/sql.ts";
@@ -145,6 +147,10 @@ export class Harness {
   gets: string[] = [];
   // Launches, polls and stops, left for the test to answer.
   launcherCalls: Extract<Effect, { type: "launch" | "poll" | "stop" }>[] = [];
+  // Pool checks asked for, and how they're answered, as a host would before
+  // making the request; null to leave one unanswered.
+  checks: Extract<Need, { type: "check" }>[] = [];
+  checker: (need: Extract<Need, { type: "check" }>) => CheckResult | null = () => ({ ok: true });
   // Where ids come from. Replaced with `seeded()` for ids that are the same
   // every run.
   random: (bytes: number) => Uint8Array = (bytes) =>
@@ -222,10 +228,16 @@ export class Harness {
     }
   }
 
-  // A request as a host makes it: anything it needs from cold storage first.
+  // A request as a host makes it: anything it needs from cold storage, or a
+  // pool check, first.
   http(request: HttpRequest) {
     for (const need of this.engine.prefetch(request)) {
       if (need.type === "cold") this.engine.coldLoaded(need.key, this.store.get(need.key) ?? null);
+      if (need.type === "check") {
+        this.checks.push(need);
+        const result = this.checker(need);
+        if (result) this.engine.checked(need.key, result);
+      }
     }
     return this.engine.http(request);
   }

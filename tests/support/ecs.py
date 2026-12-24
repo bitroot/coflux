@@ -91,6 +91,14 @@ class FakeEcs:
                     "containerDefinitions": [{"name": self.container_name}],
                 }
             }
+        if action == "DescribeClusters":
+            found = body.get("clusters") == [self.cluster]
+            return 200, {
+                "clusters": [{"clusterName": self.cluster, "status": "ACTIVE"}]
+                if found
+                else [],
+                "failures": [] if found else [{"reason": "MISSING"}],
+            }
         if action == "RunTask":
             return self._run_task(body)
         if action == "DescribeTasks":

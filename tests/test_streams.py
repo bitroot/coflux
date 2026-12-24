@@ -239,3 +239,60 @@ def test_consumer_resubscribes_after_its_worker_reconnects(
                 assert ctx.result(prod_resp["runId"])["value"]["data"] == "produced"
         finally:
             proxy.close()
+
+
+def test_producer_loses_nothing_when_its_worker_reconnects(
+    worker, engine, project_id, tmp_path
+):
+    """Every item reaches the consumer, once and in order, however often the producer's worker loses its connection.
+
+    The producer's worker reaches the engine through a proxy whose
+    connections are cut while items are on their way, and again straight
+    after the stream is closed and the result given. The engine never says
+    what it missed, so it only gets it because the CLI sends again whatever
+    the engine hasn't confirmed.
+    """
+    targets = [
+        workflow("test", "producer", requires={"role": ["producer"]}),
+        workflow("test", "consumer", requires={"role": ["consumer"]}),
+    ]
+    count = 3000
+
+    with worker(targets, provides={"role": ["consumer"]}) as ctx:
+        proxy = TCPProxy("127.0.0.1", engine.port)
+        try:
+            with managed_worker(
+                targets,
+                f"{project_id}.localhost:{proxy.port}",
+                tmp_path / "producer-worker",
+                provides={"role": ["producer"]},
+            ) as producer_executor:
+                prod_resp = ctx.submit("test", "producer")
+                prod_ex = producer_executor.next_execute()
+                stream = prod_ex.conn.stream_register(prod_ex.execution_id, 0)
+
+                ctx.submit("test", "consumer")
+                cons_ex = ctx.executor.next_execute()
+                cons_ex.conn.stream_subscribe(
+                    cons_ex.execution_id, subscription_id=1, stream_id=stream["id"]
+                )
+
+                for sequence in range(count):
+                    prod_ex.conn.stream_append(
+                        prod_ex.execution_id, 0, sequence, sequence
+                    )
+                    if sequence in (500, 2500):
+                        proxy.disconnect()
+                prod_ex.conn.stream_close(prod_ex.execution_id, 0)
+                prod_ex.conn.complete(prod_ex.execution_id, value="produced")
+                proxy.disconnect()
+
+                items, closed = cons_ex.conn.drain_stream(subscription_id=1, timeout=30)
+                assert [item[0] for item in items] == list(range(count))
+                assert closed["reason"] == "complete"
+                cons_ex.conn.complete(cons_ex.execution_id)
+
+                result = ctx.result(prod_resp["runId"], timeout=20)
+                assert result["value"]["data"] == "produced"
+        finally:
+            proxy.close()

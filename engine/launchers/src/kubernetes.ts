@@ -8,6 +8,8 @@
 // and fails to launch on a host that knows of none.
 
 import {
+  type CheckRequest,
+  type CheckResult,
   type HttpClient,
   type HttpRequest,
   type LaunchData,
@@ -39,7 +41,11 @@ interface JobData {
 type Obj = { [key: string]: unknown };
 
 class ApiError extends Error {
-  constructor(readonly reason: string) {
+  constructor(
+    readonly reason: string,
+    // What the API server said, from the Status it answered with.
+    readonly detail: string | null = null,
+  ) {
     super(reason);
   }
 }
@@ -81,7 +87,7 @@ const LAUNCH_ERRORS: { [reason: string]: string } = {
 
 const LAUNCH_DETAILS: { [reason: string]: string } = {
   tls_unsupported: "caCert and insecure aren't supported by this engine",
-  cluster_missing: "the pool names no apiServer, and the engine knows of no cluster",
+  cluster_missing: "The pool names no apiServer, and the engine knows of no cluster",
 };
 
 export class KubernetesLauncher implements WorkerLauncher {
@@ -125,10 +131,18 @@ export class KubernetesLauncher implements WorkerLauncher {
       response = await this.http(request);
     } catch (error) {
       // A cluster the host can't trust as the pool says won't be reached at all.
-      throw new ApiError(error instanceof TlsUnsupported ? "tls_unsupported" : "request_failed");
+      if (error instanceof TlsUnsupported) throw new ApiError("tls_unsupported");
+      const why = error instanceof Error && error.message ? `: ${error.message}` : "";
+      throw new ApiError("request_failed", `${cluster.url} couldn't be reached${why}`);
     }
     const { status } = response;
     if (status >= 200 && status < 300) return response.body;
+    let message: unknown;
+    try {
+      message = parseJson(response.body)["message"];
+    } catch {
+      message = null;
+    }
     throw new ApiError(
       status === 404
         ? "not_found"
@@ -141,66 +155,16 @@ export class KubernetesLauncher implements WorkerLauncher {
               : status === 403
                 ? "forbidden"
                 : "api_error",
+      typeof message === "string" && message !== "" ? truncateBytes(message, LOG_MAX_BYTES) : null,
     );
   }
 
   async launch({ launcher, env, args, pool }: LaunchRequest): Promise<LaunchResult> {
-    const namespace = typeof launcher["namespace"] === "string" ? launcher["namespace"] : "default";
-    const jobName = generateJobName(pool);
-    const container: Obj = {
-      name: "worker",
-      image: launcher["image"],
-      args,
-      env: Object.entries(env).map(([name, value]) => ({ name, value })),
-    };
-    if (typeof launcher["imagePullPolicy"] === "string") {
-      container["imagePullPolicy"] = launcher["imagePullPolicy"];
-    }
-    const resources = resourceSpec(launcher["resources"]);
-    if (resources) container["resources"] = resources;
-    if (nonEmpty(launcher["volumeMounts"])) container["volumeMounts"] = launcher["volumeMounts"];
-
-    const podSpec: Obj = { restartPolicy: "Never", containers: [container] };
-    if (typeof launcher["serviceAccount"] === "string") {
-      podSpec["serviceAccountName"] = launcher["serviceAccount"];
-    }
-    if (isObject(launcher["nodeSelector"]) && Object.keys(launcher["nodeSelector"]).length > 0) {
-      podSpec["nodeSelector"] = launcher["nodeSelector"];
-    }
-    if (nonEmpty(launcher["tolerations"])) podSpec["tolerations"] = launcher["tolerations"];
-    if (nonEmpty(launcher["imagePullSecrets"])) {
-      podSpec["imagePullSecrets"] = (launcher["imagePullSecrets"] as string[]).map((name) => ({ name }));
-    }
-    if (nonEmpty(launcher["hostAliases"])) podSpec["hostAliases"] = launcher["hostAliases"];
-    if (nonEmpty(launcher["volumes"])) podSpec["volumes"] = launcher["volumes"];
-
-    const labels: Obj = {
-      "app.kubernetes.io/managed-by": "coflux",
-      "coflux.com/component": "worker",
-      ...(isObject(launcher["labels"]) ? launcher["labels"] : {}),
-    };
-    const annotations = isObject(launcher["annotations"]) ? launcher["annotations"] : {};
-    const podMetadata: Obj = { labels: { ...labels, "job-name": jobName } };
-    if (Object.keys(annotations).length > 0) podMetadata["annotations"] = annotations;
-
-    const jobSpec: Obj = {
-      backoffLimit: 0,
-      ttlSecondsAfterFinished: 300,
-      template: { metadata: podMetadata, spec: podSpec },
-    };
-    if (typeof launcher["activeDeadlineSeconds"] === "number") {
-      jobSpec["activeDeadlineSeconds"] = launcher["activeDeadlineSeconds"];
-    }
-    const job = {
-      apiVersion: "batch/v1",
-      kind: "Job",
-      metadata: { name: jobName, namespace, labels },
-      spec: jobSpec,
-    };
+    const { job, namespace } = jobFor(launcher, env, args, pool);
     try {
       const cluster = await this.cluster(launcher);
       const body = parseJson(
-        await this.request(cluster, "POST", `/apis/batch/v1/namespaces/${namespace}/jobs`, job),
+        await this.request(cluster, "POST", path`/apis/batch/v1/namespaces/${namespace}/jobs`, job),
       );
       const metadata = body["metadata"];
       const name = isObject(metadata) ? metadata["name"] : undefined;
@@ -208,10 +172,21 @@ export class KubernetesLauncher implements WorkerLauncher {
       const data: JobData = { jobName: name, namespace };
       return { ok: true, data };
     } catch (error) {
-      const reason = error instanceof ApiError ? error.reason : "api_error";
-      const code = LAUNCH_ERRORS[reason] ?? "launch_api_error";
-      const detail = LAUNCH_DETAILS[reason];
-      return detail ? { ok: false, error: code, detail } : { ok: false, error: code };
+      return launchFailure(error);
+    }
+  }
+
+  // The job a launch would create, created as a dry run: the API server checks
+  // it as it would a real one, permissions and admission included, and keeps
+  // nothing.
+  async check({ launcher, env, args, pool }: CheckRequest): Promise<CheckResult> {
+    const { job, namespace } = jobFor(launcher, env, args, pool);
+    try {
+      const cluster = await this.cluster(launcher);
+      await this.request(cluster, "POST", path`/apis/batch/v1/namespaces/${namespace}/jobs?dryRun=All`, job);
+      return { ok: true, detail: `Job for image ${launcher["image"]} accepted in namespace ${namespace} (dry run)` };
+    } catch (error) {
+      return launchFailure(error);
     }
   }
 
@@ -222,7 +197,7 @@ export class KubernetesLauncher implements WorkerLauncher {
       await this.request(
         cluster,
         "DELETE",
-        `/apis/batch/v1/namespaces/${namespace}/jobs/${jobName}?propagationPolicy=Background`,
+        path`/apis/batch/v1/namespaces/${namespace}/jobs/${jobName}?propagationPolicy=Background`,
       );
       return { ok: true };
     } catch (error) {
@@ -238,7 +213,7 @@ export class KubernetesLauncher implements WorkerLauncher {
     try {
       cluster = await this.cluster(launcher);
       job = parseJson(
-        await this.request(cluster, "GET", `/apis/batch/v1/namespaces/${namespace}/jobs/${jobName}`),
+        await this.request(cluster, "GET", path`/apis/batch/v1/namespaces/${namespace}/jobs/${jobName}`),
       );
     } catch (error) {
       if (error instanceof ApiError && error.reason === "not_found") {
@@ -253,16 +228,24 @@ export class KubernetesLauncher implements WorkerLauncher {
     if (has("Complete")) return { status: "exited", error: null, logs: null };
     const pod = await this.pod(cluster, namespace, jobName);
     if (has("Failed")) {
+      // An evicted pod's containers never say so: only the pod does.
+      const evicted = pod && podStatus(pod)["reason"] === "Evicted";
+      if (evicted) return { status: "exited", error: "pod_evicted", logs: podMessage(pod) };
       const terminated = pod && terminatedReason(pod);
       const error = terminated ?? failureReason(conditions);
       const logs = pod ? await this.podLog(cluster, namespace, pod) : null;
       return { status: "exited", error, logs };
     }
     // No terminal condition yet: a container can be stuck in a way a job never
-    // reports (an image that can't be pulled, a bad config).
+    // reports (an image that can't be pulled, a bad config). Its job would go
+    // on trying for good, so it's deleted, and the worker is only said to have
+    // gone once it has been: until then it's still there, waiting.
     const waiting = pod && terminalWaiting(pod);
-    if (waiting) return { status: "exited", error: podError(waiting.reason), logs: waiting.message };
-    return { status: "running" };
+    if (waiting && (await this.stop(data, launcher)).ok) {
+      return { status: "exited", error: podError(waiting.reason), logs: waiting.message };
+    }
+    const detail = pod ? pendingDetail(pod) : "no pod yet";
+    return detail ? { status: "running", detail } : { status: "running" };
   }
 
   private async pod(cluster: Cluster, namespace: string, jobName: string): Promise<Obj | null> {
@@ -271,7 +254,7 @@ export class KubernetesLauncher implements WorkerLauncher {
         await this.request(
           cluster,
           "GET",
-          `/api/v1/namespaces/${namespace}/pods?labelSelector=job-name%3D${jobName}`,
+          path`/api/v1/namespaces/${namespace}/pods?labelSelector=job-name%3D${jobName}`,
         ),
       );
       const items = body["items"];
@@ -289,7 +272,7 @@ export class KubernetesLauncher implements WorkerLauncher {
       const body = await this.request(
         cluster,
         "GET",
-        `/api/v1/namespaces/${namespace}/pods/${name}/log?tailLines=${LOG_TAIL_LINES}`,
+        path`/api/v1/namespaces/${namespace}/pods/${name}/log?tailLines=${String(LOG_TAIL_LINES)}`,
       );
       return body === "" ? null : truncateBytes(body, LOG_MAX_BYTES);
     } catch {
@@ -298,11 +281,118 @@ export class KubernetesLauncher implements WorkerLauncher {
   }
 }
 
+// An API path, with what's put into it escaped, so that a name can't make it
+// another path (or add to its query).
+function path(strings: TemplateStringsArray, ...parts: string[]): string {
+  return strings.reduce((out, string, i) => out + encodeURIComponent(parts[i - 1]!) + string);
+}
+
+// The job a launch creates for a worker, and the namespace it's in.
+function jobFor(
+  launcher: Launcher,
+  env: { [name: string]: string },
+  args: string[],
+  pool: string,
+): { job: Obj; namespace: string } {
+  const namespace = typeof launcher["namespace"] === "string" ? launcher["namespace"] : "default";
+  const jobName = generateJobName(pool);
+  const container: Obj = {
+    name: "worker",
+    image: launcher["image"],
+    args,
+    env: Object.entries(env).map(([name, value]) => ({ name, value })),
+  };
+  if (typeof launcher["imagePullPolicy"] === "string") {
+    container["imagePullPolicy"] = launcher["imagePullPolicy"];
+  }
+  const resources = resourceSpec(launcher["resources"]);
+  if (resources) container["resources"] = resources;
+  if (nonEmpty(launcher["volumeMounts"])) container["volumeMounts"] = launcher["volumeMounts"];
+
+  const podSpec: Obj = { restartPolicy: "Never", containers: [container] };
+  if (typeof launcher["serviceAccount"] === "string") {
+    podSpec["serviceAccountName"] = launcher["serviceAccount"];
+  }
+  if (isObject(launcher["nodeSelector"]) && Object.keys(launcher["nodeSelector"]).length > 0) {
+    podSpec["nodeSelector"] = launcher["nodeSelector"];
+  }
+  if (nonEmpty(launcher["tolerations"])) podSpec["tolerations"] = launcher["tolerations"];
+  if (nonEmpty(launcher["imagePullSecrets"])) {
+    podSpec["imagePullSecrets"] = (launcher["imagePullSecrets"] as string[]).map((name) => ({ name }));
+  }
+  if (nonEmpty(launcher["hostAliases"])) podSpec["hostAliases"] = launcher["hostAliases"];
+  if (nonEmpty(launcher["volumes"])) podSpec["volumes"] = launcher["volumes"];
+
+  const labels: Obj = {
+    "app.kubernetes.io/managed-by": "coflux",
+    "coflux.com/component": "worker",
+    ...(isObject(launcher["labels"]) ? launcher["labels"] : {}),
+  };
+  const annotations = isObject(launcher["annotations"]) ? launcher["annotations"] : {};
+  const podMetadata: Obj = { labels: { ...labels, "job-name": jobName } };
+  if (Object.keys(annotations).length > 0) podMetadata["annotations"] = annotations;
+
+  const jobSpec: Obj = {
+    backoffLimit: 0,
+    ttlSecondsAfterFinished: 300,
+    template: { metadata: podMetadata, spec: podSpec },
+  };
+  if (typeof launcher["activeDeadlineSeconds"] === "number") {
+    jobSpec["activeDeadlineSeconds"] = launcher["activeDeadlineSeconds"];
+  }
+  const job = {
+    apiVersion: "batch/v1",
+    kind: "Job",
+    metadata: { name: jobName, namespace, labels },
+    spec: jobSpec,
+  };
+  return { job, namespace };
+}
+
+// A failed request as a launch's failure, with what the API server said
+// about it where there's nothing more particular to say.
+function launchFailure(error: unknown): { ok: false; error: string; detail?: string } {
+  const reason = error instanceof ApiError ? error.reason : "api_error";
+  const code = LAUNCH_ERRORS[reason] ?? "launch_api_error";
+  const detail = LAUNCH_DETAILS[reason] ?? (error instanceof ApiError ? error.detail : null);
+  return detail ? { ok: false, error: code, detail } : { ok: false, error: code };
+}
+
 const nonEmpty = (value: unknown) => Array.isArray(value) && value.length > 0;
 
+const podStatus = (pod: Obj): Obj => (isObject(pod["status"]) ? pod["status"] : {});
+
+function podMessage(pod: Obj): string | null {
+  const message = podStatus(pod)["message"];
+  return typeof message === "string" && message !== "" ? message : null;
+}
+
 function containerStatuses(pod: Obj): Obj[] {
-  const status = isObject(pod["status"]) ? pod["status"] : {};
+  const status = podStatus(pod);
   return (Array.isArray(status["containerStatuses"]) ? status["containerStatuses"] : []) as Obj[];
+}
+
+// What a pod that isn't running yet is waiting on: to be scheduled, or for its
+// container, which may be pulling an image, or backing off one it couldn't.
+// Null for one that's running.
+function pendingDetail(pod: Obj): string | null {
+  const status = podStatus(pod);
+  if (status["phase"] !== "Pending") return null;
+  const conditions = (Array.isArray(status["conditions"]) ? status["conditions"] : []) as Obj[];
+  const scheduled = conditions.find((c) => c["type"] === "PodScheduled");
+  if (scheduled && scheduled["status"] !== "True") {
+    const reason = typeof scheduled["reason"] === "string" ? scheduled["reason"] : "Unscheduled";
+    const message = typeof scheduled["message"] === "string" ? scheduled["message"] : "";
+    return message ? `${reason}: ${message}` : reason;
+  }
+  for (const container of containerStatuses(pod)) {
+    const state = isObject(container["state"]) ? container["state"] : {};
+    const waiting = state["waiting"];
+    if (!isObject(waiting) || typeof waiting["reason"] !== "string") continue;
+    const message = typeof waiting["message"] === "string" ? waiting["message"] : "";
+    return message ? `${waiting["reason"]}: ${message}` : waiting["reason"];
+  }
+  return "Pending";
 }
 
 function terminatedReason(pod: Obj): string | null {

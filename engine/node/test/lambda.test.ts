@@ -264,6 +264,54 @@ test("a Lambda launch that's turned down fails with a code for what went wrong, 
   }
 });
 
+test("a Lambda pool is checked against the function's configuration, read afresh, without invoking it", async () => {
+  let configuration: Partial<HttpResponse> = {};
+  const requests: HttpRequest[] = [];
+  const launcher = new LambdaLauncher(
+    new Aws(async (request) => {
+      requests.push(request);
+      return { status: 200, headers: {}, body: "{}", ...configuration };
+    }),
+  );
+  const check = (body: unknown, status = 200, headers: { [name: string]: string } = {}) => {
+    configuration = { status, headers, body: JSON.stringify(body) };
+    return launcher.check({ pool: "p", launcher: pool(), env: ENV, args: ARGS });
+  };
+  const arn = "arn:aws:lambda:eu-west-1:123456789012:function:worker";
+  assert.deepEqual(await check({ FunctionArn: arn, Timeout: 300, MemorySize: 1024, State: "Active" }), {
+    ok: true,
+    detail: `Function ${arn}, timeout 300s, memory 1024 MB`,
+  });
+  assert.deepEqual(await check({ Timeout: 45, State: "Active" }), {
+    ok: false,
+    error: "launch_function_timeout_too_short",
+    detail: "The function's timeout is 45s; a worker needs at least 60s",
+  });
+  // One that's pending, or inactive from going uninvoked, will be invoked.
+  assert.deepEqual(await check({ FunctionArn: arn, Timeout: 300, State: "Inactive" }), {
+    ok: true,
+    detail: `Function ${arn}, timeout 300s, inactive`,
+  });
+  assert.deepEqual(await check({ FunctionArn: arn, Timeout: 300, State: "Pending" }), {
+    ok: true,
+    detail: `Function ${arn}, timeout 300s, pending`,
+  });
+  assert.deepEqual(await check({ Timeout: 300, State: "Failed", StateReason: "The role can't be assumed." }), {
+    ok: false,
+    error: "launch_function_not_ready",
+    detail: "The function has failed: The role can't be assumed.",
+  });
+  const missing = apiError(404, "ResourceNotFoundException", "Function not found: worker");
+  configuration = missing;
+  assert.deepEqual(await launcher.check({ pool: "p", launcher: pool(), env: ENV, args: ARGS }), {
+    ok: false,
+    error: "launch_function_not_found",
+    detail: "Function not found: worker",
+  });
+  assert.equal(of(requests, "/configuration").length, 6, "read every time");
+  assert.equal(of(requests, "/invocations").length, 0);
+});
+
 test("a Lambda invocation that fails once it's been accepted is reported with what Lambda said", async () => {
   const { launcher, data, fake } = await launched();
   await fake.answer(apiError(500, "ServiceException", "Lost it"));

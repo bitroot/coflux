@@ -183,6 +183,16 @@ func TestHeartbeatsReportWhatsRunningThenGoQuiet(t *testing.T) {
 	if beats := h.engine.FramesSince(mark, "record_heartbeats"); len(beats) != 0 {
 		t.Errorf("expected an idle worker to stop heartbeating, got %d more", len(beats))
 	}
+
+	// On another connection it says so again, once, as the engine may have
+	// given it something that was lost with the last.
+	mark = h.engine.Mark()
+	h.engine.Drop()
+	h.engine.WaitConnections(t, 2)
+	time.Sleep(50 * time.Millisecond)
+	if beats := h.engine.FramesSince(mark, "record_heartbeats"); len(beats) != 1 {
+		t.Errorf("expected one heartbeat after reconnecting, got %d", len(beats))
+	}
 }
 
 // An abort stops the execution's process. The engine already knows how

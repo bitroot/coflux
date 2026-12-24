@@ -141,18 +141,34 @@ func TestRefusedRequestSaysWhy(t *testing.T) {
 
 func TestNotificationHasNoID(t *testing.T) {
 	c, p := connected(t)
-	sent := make(chan struct{})
-	if err := c.NotifyWithCallback(func() { close(sent) }, "put_result", "E1", []any{"raw", 1, []any{}}); err != nil {
+	if err := c.Notify("put_result", "E1", []any{"raw", 1, []any{}}); err != nil {
 		t.Fatal(err)
 	}
 	f := p.next(t)
 	if _, ok := f["id"]; ok || f["request"] != "put_result" || jsonOf(f["params"]) != `["E1",["raw",1,[]]]` {
 		t.Fatalf("notification: %v", f)
 	}
-	select {
-	case <-sent:
-	case <-time.After(5 * time.Second):
-		t.Fatal("the callback wasn't called once the notification was written")
+}
+
+// More than can be queued waits to be, and stops waiting if the connection goes.
+func TestNotificationsWaitTheirTurnUntilTheConnectionGoes(t *testing.T) {
+	c, p := connected(t)
+	for n := range 500 {
+		if err := c.Notify("n", n); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for n := range 500 {
+		if f := p.next(t); jsonOf(f["params"]) != "["+jsonOf(n)+"]" {
+			t.Fatalf("expected %d, got %v", n, f)
+		}
+	}
+	_ = c.Close()
+	if err := c.Notify("n"); !errors.Is(err, ErrConnectionLost) {
+		t.Fatalf("got %v", err)
+	}
+	if _, err := c.Request(context.Background(), "r"); !errors.Is(err, ErrConnectionLost) {
+		t.Fatalf("got %v", err)
 	}
 }
 

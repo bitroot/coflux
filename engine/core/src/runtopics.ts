@@ -8,6 +8,7 @@
 import { parsePrincipal } from "./auth.ts";
 import { catalogWaitPending, publishedBy } from "./catalog.ts";
 import { type AttemptCheckpoints, transition } from "./checkpoints.ts";
+import { sessionOrigins } from "./fleet.ts";
 import { readInput, runInputs } from "./inputs.ts";
 import { outcome } from "./lifecycle.ts";
 import {
@@ -327,6 +328,11 @@ function stepsValue(state: State, projection: Projection, number?: number): { [k
     });
     if (isExpanded(row.step, row.attempt)) details.set(row.step, row);
   }
+  // Where each ran. (A bundle keeps the session by the number it had here.)
+  const origins = sessionOrigins(
+    state,
+    [...details.values()].flatMap((row) => (row.session_id == null ? [] : [row.session_id])),
+  );
 
   const recorded = new Map<number, Map<string, Stored>>();
   for (const row of rows.dependencies(number)) {
@@ -390,6 +396,9 @@ function stepsValue(state: State, projection: Projection, number?: number): { [k
       published: publishedBy(state, row.published),
       result: row.result ? (JSON.parse(row.result) as Json) : null,
       resultAt: row.result_at,
+      // The session it was given to, and the pool's worker that was, if it
+      // was one. Null until it's given to one.
+      session: (row.session_id != null && origins.get(row.session_id)) || null,
     };
     values[model.stepId(step.number)] = {
       arguments: JSON.parse(step.arguments) as Json,

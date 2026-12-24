@@ -3,6 +3,8 @@
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import type { Tags } from "../../core/src/state.ts";
+import { canMeet } from "../../core/src/tags.ts";
 import { attemptOf, handle, raw, setup } from "./harness.ts";
 import { attempts, parent } from "./scenarios.ts";
 
@@ -85,6 +87,72 @@ test("a child inherits the run's requires, and can drop them", () => {
   const topic = harness.topic(workspace, runId);
   assert.deepEqual(topic.requires, { gpu: ["a"] });
   assert.deepEqual(topic.steps[`${runId}:3`].requires, { gpu: [] });
+});
+
+test("a tag of any value is met by the key, and meets only a requirement for any", () => {
+  const p = (provides: Tags, accepts: Tags = {}) => ({ provides, accepts });
+  const cases: [ReturnType<typeof p>, Tags, boolean][] = [
+    [p({ gpu: ["a100"] }), { gpu: true }, true],
+    [p({ gpu: true }), { gpu: true }, true],
+    [p({ gpu: true }), { gpu: ["a100"] }, false],
+    [p({}), { gpu: true }, false],
+    [p({ gpu: [] }), { gpu: true }, false],
+    [p({}, { gpu: true }), { gpu: ["a100"] }, true],
+    [p({}, { gpu: true }), { gpu: true }, true],
+    [p({}, { gpu: true }), {}, false],
+    [p({}, { gpu: ["a100"] }), { gpu: true }, true],
+    [p({}, { gpu: ["a100"] }), { gpu: ["h100"] }, false],
+    [p({ gpu: true }, { pool: ["x"] }), { gpu: true }, false],
+  ];
+  for (const [{ provides, accepts }, requires, expected] of cases) {
+    assert.equal(
+      canMeet(provides, accepts, requires),
+      expected,
+      JSON.stringify({ provides, accepts, requires }),
+    );
+  }
+});
+
+test("work can require a tag with any value, or drop one with false", () => {
+  const { harness, workspace } = setup();
+  const connect = (conn: string, provides: unknown) => {
+    const { sessionId } = harness.post("create_session", { workspaceId: workspace, provides });
+    const token = Buffer.from(sessionId).toString("base64url");
+    const upgrade = harness.engine.upgrade({
+      method: "GET",
+      path: "/worker",
+      query: { workspaceId: workspace },
+      headers: { "sec-websocket-protocol": `session.${token}, v1` },
+      body: "",
+    });
+    assert.ok(upgrade.ok);
+    harness.sockets.set(conn, upgrade.attachment);
+    harness.engine.opened(conn, upgrade.attachment);
+    harness.message(conn, "declare_targets", [{ test: { workflow: ["ok", "child"] } }, 0]);
+  };
+  connect("a100", { gpu: ["a100"] });
+  connect("some", { gpu: true });
+  harness.worker("plain", workspace, ["child"]);
+
+  const { executionId: root, runId } = harness.post("submit_workflow", {
+    workspaceId: workspace,
+    module: "test",
+    target: "ok",
+    arguments: [],
+    requires: { gpu: true },
+  });
+  assert.ok(!harness.executes("plain").includes(root));
+  const host = harness.executes("a100").includes(root) ? "a100" : "some";
+  assert.ok(harness.executes(host).includes(root));
+  const particular = harness.child(host, 1, root, "child", [], { requires: { gpu: ["a100"] } });
+  const drops = harness.child(host, 2, root, "child", [], { requires: { gpu: false } });
+  assert.ok(harness.executes("a100").includes(particular));
+  assert.ok(
+    ["plain", "a100", "some"].some((conn) => harness.executes(conn).includes(drops)),
+    "with nothing required, anything can run it",
+  );
+  assert.deepEqual(harness.topic(workspace, runId).steps[`${runId}:3`].requires, { gpu: [] });
+  assert.deepEqual(harness.topic(workspace, runId).requires, { gpu: true });
 });
 
 test("dependencies show what's outstanding, following a retry", () => {

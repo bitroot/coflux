@@ -48,6 +48,8 @@ export interface ExecutionRow {
   metrics?: string | null;
   published: string | null;
   created_by: string | null;
+  // The session it was given to, once it has been.
+  session_id: number | null;
 }
 
 export interface StepRow {
@@ -226,7 +228,7 @@ class HotRows implements RunRows {
   executions(step?: number) {
     return this.scoped<ExecutionRow>(
       `SELECT step, attempt, workspace_id, checkpoints, result, result_at, completed_at,
-         successor, assets, metrics, published, created_by
+         successor, assets, metrics, published, created_by, session_id
        FROM executions WHERE run_id = ?`,
       "step",
       step,

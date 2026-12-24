@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/bitroot/coflux/cli/internal/workertest"
 )
@@ -52,7 +53,7 @@ func TestSubmittedChildCarriesItsWholeDefinition(t *testing.T) {
 		map[string]any{"limit": 3, "backoff_min_ms": 100, "backoff_max_ms": 200},
 		true, map[string]any{"gpu": []any{"A100"}}, 9000,
 		map[string]any{"buffer": nil, "timeout_ms": 50},
-		map[string]any{"limit": 2, "params": true, "namespace": "pool"},
+		map[string]any{"limit": 2, "params": true, "namespace": "pool"}, 1,
 	})
 	h.engine.Reply(submit, []any{"R1:2:1", "m", "child"})
 	response := x.Response(t, id)
@@ -66,7 +67,7 @@ func TestSubmittedChildWithNoOptions(t *testing.T) {
 	x.Request("submit_execution", map[string]any{"execution_id": "R1:1:1", "module": "m", "target": "t", "arguments": []any{}})
 	submit := h.engine.Expect(t, "submit")
 	jsonEqual(t, "submit", submit.Params, []any{
-		"m", "t", "task", []any{}, "R1:1:1", nil, nil, nil, nil, nil, 0, nil, false, nil, nil, nil, nil,
+		"m", "t", "task", []any{}, "R1:1:1", nil, nil, nil, nil, nil, 0, nil, false, nil, nil, nil, nil, 1,
 	})
 }
 
@@ -173,6 +174,125 @@ func TestSelectIsAskedAgainAfterAReconnect(t *testing.T) {
 	jsonEqual(t, "select result", rawJSON(x.Response(t, id).Result), map[string]any{"winner": 0, "status": "cancelled"})
 }
 
+// Anything asked when the connection is lost is asked again on the next, with
+// the same key if it has one, and the adapter only sees the answer.
+func TestRequestsAreAskedAgainAfterAReconnect(t *testing.T) {
+	cases := []struct {
+		method, request string
+		params          map[string]any
+		reply           any
+	}{
+		{"submit_execution", "submit", map[string]any{"module": "m", "target": "t", "arguments": []any{}}, []any{"R1:2:1", "m", "t"}},
+		{"submit_input", "submit_input", map[string]any{"template": "ok?", "key": "k"}, "I1"},
+		{"persist_asset", "put_asset", map[string]any{"entries": map[string]any{"a": []any{"b1", 1, map[string]any{}}}}, []any{"A1", nil, 1, 1}},
+		{"get_asset", "get_asset", map[string]any{"asset_id": "A1"}, map[string]any{}},
+		{"catalog_publish", "catalog_publish", map[string]any{"path": "p", "value": inline(1)}, 1},
+		{"catalog_get", "catalog_get", map[string]any{"path": "p"}, nil},
+		{"stream_register", "stream_register", map[string]any{"position": 0}, map[string]any{"id": "R1:1_0", "index": 0, "head": -1}},
+		{"cancel", "cancel", map[string]any{"handles": []any{}}, nil},
+	}
+	for _, c := range cases {
+		t.Run(c.method, func(t *testing.T) {
+			h, x := started(t)
+			h.holdReconnects()
+			h.engine.Greet("R1:1:1")
+			c.params["execution_id"] = "R1:1:1"
+			id := x.Request(c.method, c.params)
+			first := h.engine.Expect(t, c.request)
+			h.engine.Drop()
+			h.disconnected()
+			h.reconnect()
+			again := h.engine.Expect(t, c.request)
+			jsonEqual(t, "asked again", again.Params, first.Params)
+			h.engine.Reply(again, c.reply)
+			if response := x.Response(t, id); response.Error != nil {
+				t.Fatalf("got %s", response.Raw)
+			}
+		})
+	}
+}
+
+// Nor does it matter if there was no connection when it was first asked. A
+// group is sent before any child that's submitted into it.
+func TestSubmittingWhileDisconnectedWaits(t *testing.T) {
+	h, x := started(t)
+	h.holdReconnects()
+	h.engine.Greet("R1:1:1")
+	h.engine.Drop()
+	h.disconnected()
+	x.Send("register_group", map[string]any{"execution_id": "R1:1:1", "group_id": 1, "concurrency": 3})
+	child := map[string]any{"execution_id": "R1:1:1", "module": "m", "target": "t", "arguments": []any{}, "group_id": 1}
+	x.Request("submit_execution", child)
+	x.Request("submit_execution", child)
+	h.reconnect()
+	group := h.engine.Expect(t, "register_group")
+	one, two := h.engine.Expect(t, "submit"), h.engine.Expect(t, "submit")
+	if group.Seq > one.Seq {
+		t.Error("the group was sent after the child")
+	}
+	if one.Params[17] == two.Params[17] {
+		t.Errorf("both have the key %v", one.Params[17])
+	}
+}
+
+// What an execution was asking isn't asked again if it's over by the time
+// there's a connection: the engine would close it.
+func TestEndedExecutionAsksNothingMore(t *testing.T) {
+	h, x := started(t)
+	h.holdReconnects()
+	x.Request("submit_execution", map[string]any{"execution_id": "R1:1:1", "module": "m", "target": "t", "arguments": []any{}})
+	h.engine.Expect(t, "submit")
+	h.engine.Drop()
+	h.disconnected()
+	h.reconnect()
+	h.engine.Expect(t, "declare_targets")
+	h.finished(2)
+	time.Sleep(20 * time.Millisecond)
+	if n := len(h.engine.Frames("submit")); n != 1 {
+		t.Errorf("asked %d times", n)
+	}
+}
+
+// A worker stops though something's waiting for a connection.
+func TestStoppingWhileARequestWaits(t *testing.T) {
+	h, x := started(t)
+	h.holdReconnects()
+	h.engine.Drop()
+	h.disconnected()
+	x.Send("checkpoint_update", map[string]any{"execution_id": "R1:1:1", "set": map[string]any{"n": inline(1)}})
+	x.Request("flush", map[string]any{"execution_id": "R1:1:1"})
+	x.Request("submit_execution", map[string]any{"execution_id": "R1:1:1", "module": "m", "target": "t", "arguments": []any{}})
+	time.Sleep(20 * time.Millisecond)
+	h.cancel()
+	_ = h.exited()
+}
+
+// A checkpoint that the result follows reaches the engine first, though both
+// were given while there was no connection. Running out of time in the
+// meantime doesn't lose the result.
+func TestCheckpointAndResultGivenWhileDisconnected(t *testing.T) {
+	h := newHarness(t)
+	h.start()
+	x := h.executeWith("R1:1:1", nil, 300, nil, nil)
+	h.holdReconnects()
+	h.engine.Greet("R1:1:1")
+	h.engine.Drop()
+	h.disconnected()
+	x.Send("checkpoint_update", map[string]any{"execution_id": "R1:1:1", "set": map[string]any{"n": inline(1)}})
+	x.Send("execution_result", map[string]any{"execution_id": "R1:1:1", "result": inline("done")})
+	x.Exit()
+	time.Sleep(400 * time.Millisecond)
+	h.reconnect()
+	checkpoint, result := h.engine.Expect(t, "checkpoint_update"), h.engine.Expect(t, "put_result")
+	if checkpoint.Seq > result.Seq {
+		t.Error("the result was sent before the checkpoint")
+	}
+	h.engine.Expect(t, "notify_terminated")
+	if frames := h.engine.Frames("put_timeout"); len(frames) > 0 {
+		t.Error("it was said to have run out of time")
+	}
+}
+
 func TestSuspensionsAreSentWithWhatTheyWaitFor(t *testing.T) {
 	cases := []struct {
 		name   string
@@ -262,7 +382,7 @@ func TestCatalogPublishAndGet(t *testing.T) {
 	h, x := started(t)
 	id := x.Request("catalog_publish", map[string]any{"execution_id": "R1:1:1", "path": "models/best", "value": inline("v1")})
 	published := h.engine.Expect(t, "catalog_publish")
-	jsonEqual(t, "catalog_publish", published.Params, []any{"R1:1:1", "models/best", []any{"raw", "v1", []any{}}})
+	jsonEqual(t, "catalog_publish", published.Params, []any{"R1:1:1", "models/best", []any{"raw", "v1", []any{}}, 1})
 	h.engine.Reply(published, 3)
 	jsonEqual(t, "publish result", rawJSON(x.Response(t, id).Result), map[string]any{"number": 3})
 

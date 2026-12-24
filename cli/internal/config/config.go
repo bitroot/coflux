@@ -1,8 +1,9 @@
 package config
 
 import (
-	"strings"
 	"time"
+
+	"github.com/bitroot/coflux/cli/internal/tags"
 )
 
 // Config represents the coflux.toml configuration file.
@@ -52,18 +53,10 @@ type WorkerConfig struct {
 }
 
 // ParseProvides converts a flat provides list (e.g., ["gpu:A100", "gpu:H100", "region:eu"])
-// into a grouped map (e.g., {"gpu": ["A100", "H100"], "region": ["eu"]}).
-// Strings without ":" are treated as boolean tags with value "true".
-func ParseProvides(provides []string) map[string][]string {
-	result := make(map[string][]string)
-	for _, p := range provides {
-		if key, value, ok := strings.Cut(p, ":"); ok {
-			result[key] = append(result[key], value)
-		} else {
-			result[p] = append(result[p], "true")
-		}
-	}
-	return result
+// into a grouped set (e.g., {"gpu": ["A100", "H100"], "region": ["eu"]}).
+// Strings without ":" are tags with any value.
+func ParseProvides(provides []string) tags.Set {
+	return tags.Parse(provides)
 }
 
 // BlobsConfig holds blob storage configuration

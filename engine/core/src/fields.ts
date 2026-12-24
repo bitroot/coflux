@@ -81,16 +81,17 @@ export const concurrency = object(
   (value) => ((value["limit"] as number) >= 1 ? null : { limit: "invalid" }),
 );
 
-// Tags by key, each with a value or a list of them.
+// Tags by key, each with a value, a list of them, or a boolean: `true` for any
+// value, `false` for none.
 export const tags: Check = (value) => {
   if (value == null) return null;
   if (!isObject(value) || Object.keys(value).length > MAX_TAGS) return "invalid";
   for (const [key, values] of Object.entries(value)) {
-    const list = Array.isArray(values) ? values : [values];
+    const list = typeof values === "boolean" ? [] : Array.isArray(values) ? values : [values];
     const ok =
       TAG_KEY.test(key) &&
       list.length <= MAX_TAGS &&
-      list.every((v) => typeof v === "boolean" || (typeof v === "string" && TAG_VALUE.test(v)));
+      list.every((v) => typeof v === "string" && TAG_VALUE.test(v));
     if (!ok) return { [key]: "invalid" };
   }
   return null;

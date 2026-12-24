@@ -15,7 +15,7 @@ import (
 
 func secretsEngine(t *testing.T) *enginetest.Engine {
 	engine := enginetest.New(t)
-	engine.Reply("POST", "/api/set_secret", fixture(t, "set_secret"))
+	engine.Reply("POST", "/api/set_secrets", fixture(t, "set_secrets"))
 	engine.Reply("POST", "/api/delete_secret", fixture(t, "delete_secret"))
 	return engine
 }
@@ -31,8 +31,8 @@ func TestSecretsSetSendsTheValueForEachWorkspacePattern(t *testing.T) {
 		t.Errorf("output = %q, want %q", run.stdout, want)
 	}
 	// A single trailing newline is dropped.
-	body := engine.Only("POST", "/api/set_secret").JSON(t)
-	if want := map[string]any{"name": "api-key", "value": "s3cret", "workspaces": []any{"default", "development/*"}}; !reflect.DeepEqual(body, want) {
+	body := engine.Only("POST", "/api/set_secrets").JSON(t)
+	if want := map[string]any{"values": map[string]any{"api-key": "s3cret"}, "workspaces": []any{"default", "development/*"}}; !reflect.DeepEqual(body, want) {
 		t.Errorf("request = %v, want %v", body, want)
 	}
 }
@@ -61,7 +61,7 @@ func TestSecretsSetReadsTheValueFromWhereItsSaid(t *testing.T) {
 			if run := runCLIWith(t, engine, cliOptions{stdin: tt.stdin}, args...); run.err != nil {
 				t.Fatal(run.err)
 			}
-			if got := engine.Only("POST", "/api/set_secret").JSON(t)["value"]; got != tt.want {
+			if got := engine.Only("POST", "/api/set_secrets").JSON(t)["values"].(map[string]any)["api-key"]; got != tt.want {
 				t.Errorf("value = %q, want %q", got, tt.want)
 			}
 		})
@@ -101,9 +101,9 @@ func TestSecretsSetRefusesWhatIsntOneValue(t *testing.T) {
 
 func TestSecretsSetReportsTheEnginesRefusal(t *testing.T) {
 	engine := enginetest.New(t)
-	engine.Fail("POST", "/api/set_secret", http.StatusBadRequest, map[string]any{"error": "bad_request", "details": map[string]any{"name": "invalid", "workspaces": "invalid"}})
+	engine.Fail("POST", "/api/set_secrets", http.StatusBadRequest, map[string]any{"error": "bad_request", "details": map[string]any{"values.bad name": "malformed", "workspaces": "invalid"}})
 	run := runCLIWith(t, engine, cliOptions{stdin: "x"}, "secrets", "set", "bad name", "--workspaces", "a b")
-	if want := "bad_request\n  name: invalid\n  workspaces: invalid"; run.err == nil || run.err.Error() != want {
+	if want := "bad_request\n  values.bad name: malformed\n  workspaces: invalid"; run.err == nil || run.err.Error() != want {
 		t.Errorf("err = %v, want %q", run.err, want)
 	}
 }
