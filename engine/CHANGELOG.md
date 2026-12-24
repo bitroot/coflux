@@ -55,6 +55,11 @@ Changes:
 - Gives workspace patterns one meaning everywhere: `name`, `name/*` (at any depth), or `*`.
 - Checks requests before acting on them, refusing a missing or wrongly typed field with `400 bad_request`.
 - Limits request bodies to 16 MiB, and closes a topic connection that falls more than 8 MiB behind.
+- Limits a message from a worker to 16 MiB, and from any other WebSocket client to 64 KiB, closing the connection of one that sends more.
+- Refuses a worker whose session isn't valid before its connection is opened (`401 session_invalid`), rather than opening it and then closing it.
+- Refuses to start on a data directory that another engine is using (it holds a lock on `engine.lock`). One engine has to stop before another starts in its place.
+- Gives a workflow submitted from another its `timeout` and `recurrent`, which were dropped.
+- Abandons an execution, to be retried as its options say, that a worker still doesn't report 30 seconds after it was assigned: one lost along with the worker's connection, which used to keep its slot.
 - Restricts a project id to one label of a hostname.
 - Requires a run's topics, and `cancel_execution`, to name a workspace the run belongs to.
 - Refuses input schema patterns that can take exponential time to match.

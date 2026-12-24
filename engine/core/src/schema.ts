@@ -789,4 +789,9 @@ export const migrations: readonly string[] = [
   CREATE INDEX pool_versions_deleted ON pool_versions (workspace_id, name, version, definition)
     WHERE definition IS NULL;
   `,
+  `
+  -- Whether a call cancels the executions it was waiting on, besides what
+  -- answered it.
+  ALTER TABLE parked_calls ADD COLUMN cancel_remaining INTEGER NOT NULL DEFAULT 0;
+  `,
 ];

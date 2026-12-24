@@ -64,6 +64,12 @@ Fixes:
 - Lists a new pool's modules in the plan `pools import` prints.
 - Keeps a value set under `env`, `labels`, `annotations` or `nodeSelector` as text (`--set env.PORT=8080`), which was sent as a number or a boolean when it looked like one, and refused.
 - Says a deleted pool isn't found in `pools get`, rather than printing an empty one.
+- Passes what an executor writes to its real stderr (a logging handler set up at import, a subprocess) on to the worker's, which nothing read before, so that a task writing enough of it hung.
+- Tells the engine that an execution has ended when its arguments can't be fetched or its process can't be started, which kept its slot.
+- Fetches an execution's arguments, and stream items, without holding up anything else the engine says, such as an abort. A blob store that doesn't start answering within 60 seconds is given up on.
+- Asks again for an execution to be suspended, when the connection is lost before the engine hears of it. The execution was left waiting to be stopped.
+- Keeps a worker's downloaded blobs in a temporary directory that only its user can read, removed when it exits. The directory was named after the session's token, which other users of the machine could see.
+- Downloads a blob that's wanted several times at once only once, and doesn't take one that's still downloading for the whole of it.
 
 ## 0.12.0
 

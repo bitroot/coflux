@@ -94,6 +94,8 @@ Setting `COFLUX_HOLD` to a reason (a word, such as `maintenance`) puts every pro
 
 The engine stores data in the configured data directory. Each project has a directory under `projects/`, holding an SQLite database for orchestration (including service tokens and secrets) and another for logs and metrics. Blobs are stored under `blobs/`, shared between projects.
 
+A data directory is for one engine at a time, and an engine won't start on one that another is using. When replacing an engine (in a rolling deploy, for example), stop the old one before starting the new one. This relies on file locks, which some network filesystems don't support.
+
 To keep a project's database from growing without bound, once it passes `COFLUX_ARCHIVE_THRESHOLD`, its oldest settled runs are moved into the project's `archive/` directory. Archived runs are still served from there, and a run is brought back if one of its steps is re-run.
 
 ### Upgrading from 0.12

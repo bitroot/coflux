@@ -79,7 +79,7 @@ import { loadStreams } from "./streams.ts";
 import { type Json, Topics } from "./topics.ts";
 import { type Usage, usage } from "./usage.ts";
 import { route } from "./views.ts";
-import { type WorkerMessage, namedRuns, workerMessage } from "./worker.ts";
+import { type WorkerMessage, cancelLosers, namedRuns, workerMessage } from "./worker.ts";
 import { liveWorkspace, loadWorkspaces, WORKSPACES, type WorkspaceRow } from "./workspaces.ts";
 
 export type { EngineConfig, Hold, HttpRequest, HttpResponse, Limits };
@@ -328,6 +328,7 @@ export class Engine {
       handles: string;
       expires_at: number | null;
       suspend: number;
+      cancel_remaining: number;
     }>("SELECT * FROM parked_calls")) {
       // Without its connection the call has failed, and the worker will send it
       // again when it's back.
@@ -346,6 +347,7 @@ export class Engine {
         handles: JSON.parse(row.handles) as string[],
         expiresAt: row.expires_at,
         suspend: row.suspend === 1,
+        cancelRemaining: row.cancel_remaining === 1,
       });
     }
 
@@ -366,6 +368,8 @@ export class Engine {
         const value = fn();
         assign(state);
         if (runFleet(state)) assign(state);
+        // Cancelling can finish something that another call was waiting on.
+        while (cancelLosers(state)) assign(state);
         return value;
       });
       if (grows) noticeSize(state);
@@ -375,6 +379,7 @@ export class Engine {
       return result;
     } catch (error) {
       state.effects.length = before;
+      state.losers = [];
       this.load();
       if (this.waking) {
         this.wakeFailures++;
@@ -522,6 +527,10 @@ export class Engine {
       socketToken(request.headers["sec-websocket-protocol"], prefix);
 
     if (request.path === "/worker") {
+      // Checked before there's a socket, so that only a worker gets one. The
+      // rest of what could refuse it is looked at once it's connected.
+      const session = tokenSession(this.state, token("session."));
+      if (!session) return { ok: false, response: failure(401, "session_invalid") };
       return {
         ok: true,
         protocol: "v1",
@@ -596,6 +605,7 @@ export class Engine {
     if (session.conn !== null) {
       state.workers.delete(session.conn);
       state.close(session.conn, "replaced");
+      this.releaseCalls(session);
     }
     const now = state.now();
     state.sql.run(
@@ -751,6 +761,16 @@ export class Engine {
     });
   }
 
+  // Drops the calls a session's worker was waiting on, as its connection has
+  // gone. It makes them again on its next one, where the numbers it gives its
+  // requests start from the beginning.
+  private releaseCalls(session: Session): void {
+    const { state } = this;
+    for (const [from, calls] of [...state.callers]) {
+      if (session.running.has(from)) for (const waiter of [...calls]) release(state, waiter);
+    }
+  }
+
   private disconnect(conn: ConnId): void {
     const { state } = this;
     const id = state.workers.get(conn);
@@ -758,9 +778,7 @@ export class Engine {
     state.workers.delete(conn);
     const session = state.sessions.get(id);
     if (!session) return;
-    for (const [from, calls] of [...state.callers]) {
-      if (session.running.has(from)) for (const waiter of [...calls]) release(state, waiter);
-    }
+    this.releaseCalls(session);
     const now = state.now();
     session.conn = null;
     session.checkAt = null;

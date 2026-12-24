@@ -243,3 +243,21 @@ test("a step run again is a new attempt, and the run's result becomes what that 
   assert.equal(harness.result(workspace, runId).value.data, "again");
   assert.equal(harness.execution(workspace, executionId).result.value.data, "first");
 });
+
+test("a child workflow keeps its timeout, and recurs, waiting its delay between times and not twice before the first", () => {
+  const { harness, workspace } = setup();
+  harness.worker("a", workspace, { test: { workflow: ["ok", "child"], task: [] } }, { concurrency: 0 });
+  const root = harness.submit(workspace).executionId as string;
+  harness.child("a", root, "child", [], { type: "workflow", timeoutMs: 5_000, recurrent: true, delayMs: 1_000 });
+  assert.equal(harness.executes("a").length, 1);
+  harness.advance(1_000);
+  assert.equal(harness.executes("a").length, 2);
+  const first = harness.executes("a")[1]!;
+  assert.equal(harness.executed("a", first)!.timeoutMs, 5_000);
+
+  harness.finish("a", first, null);
+  assert.equal(harness.executes("a").length, 2);
+  harness.advance(1_000);
+  assert.equal(harness.executes("a").length, 3);
+  assert.equal(harness.executes("a")[2], first.replace(/1$/, "2"));
+});

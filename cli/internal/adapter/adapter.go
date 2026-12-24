@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
 	"strings"
 	"sync"
@@ -35,7 +36,6 @@ type Executor struct {
 	cmd    *exec.Cmd
 	stdin  io.WriteCloser
 	stdout *bufio.Reader
-	stderr io.ReadCloser
 
 	mu        sync.Mutex
 	ready     bool
@@ -142,12 +142,11 @@ func (a *CommandAdapter) SpawnExecutor(ctx context.Context) (*Executor, error) {
 		return nil, fmt.Errorf("failed to create stdout pipe: %w", err)
 	}
 
-	stderr, err := cmd.StderrPipe()
-	if err != nil {
-		_ = stdin.Close()
-		_ = stdout.Close()
-		return nil, fmt.Errorf("failed to create stderr pipe: %w", err)
-	}
+	// Given to the process as it is, rather than as a pipe, which would block the
+	// process once it was full. Python's own output is captured before it gets
+	// here, but not what's written by a handler that kept the original stream, by
+	// native code, or by a subprocess.
+	cmd.Stderr = os.Stderr
 
 	if err := cmd.Start(); err != nil {
 		return nil, fmt.Errorf("failed to start executor: %w", err)
@@ -157,7 +156,6 @@ func (a *CommandAdapter) SpawnExecutor(ctx context.Context) (*Executor, error) {
 		cmd:      cmd,
 		stdin:    stdin,
 		stdout:   bufio.NewReader(stdout),
-		stderr:   stderr,
 		messages: make(chan []byte, 100),
 		errors:   make(chan error, 1),
 	}

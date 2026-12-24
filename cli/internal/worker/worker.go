@@ -93,6 +93,11 @@ type Worker struct {
 	streamSubsMu sync.Mutex
 	streamSubs   map[streamSubKey]*streamSubscription
 
+	// What's to be passed on to each subscription's consumer, in order. One
+	// with an entry has a goroutine working through it.
+	deliveriesMu sync.Mutex
+	deliveries   map[streamSubKey][]func() error
+
 	// How often heartbeats are sent, and how the wait before reconnecting
 	// is timed (time.After). Fields so tests needn't wait in real time.
 	heartbeatInterval time.Duration
@@ -140,6 +145,11 @@ type executionState struct {
 	pendingNotify string // "put_result" or "put_error", empty if nothing pending
 	pendingValue  any    // engine-format value or error tuple
 
+	// The params of the suspend that was asked for, if one was. Kept, as a
+	// result is, to be sent again on reconnecting: the process waits to be
+	// stopped, which it never would be if this was lost.
+	pendingSuspend []any
+
 	// Set when the executor process has exited but notify_terminated hasn't been delivered yet
 	pendingTerminated bool
 	// Set once notify_terminated has been queued, after which heartbeats
@@ -161,6 +171,7 @@ func New(cfg *config.Config, adp adapter.Adapter, session string, logger *slog.L
 		stopCh:     make(chan struct{}),
 		executions: make(map[string]*executionState),
 		streamSubs: make(map[streamSubKey]*streamSubscription),
+		deliveries: make(map[streamSubKey][]func() error),
 
 		heartbeatInterval: heartbeatInterval,
 		after:             time.After,
@@ -328,7 +339,14 @@ func (w *Worker) Run(ctx context.Context, modules []string, register bool) error
 	targets := w.buildTargetMap(manifest)
 
 	// Setup blob manager
-	cacheDir := filepath.Join(os.TempDir(), fmt.Sprintf("coflux-%s", sessionID), "cache", "blobs")
+	// (In a directory that only this user can read, as blobs are what's being
+	// worked on.)
+	tempDir, err := os.MkdirTemp("", "coflux-worker-*")
+	if err != nil {
+		return fmt.Errorf("failed to create temporary directory: %w", err)
+	}
+	defer func() { _ = os.RemoveAll(tempDir) }()
+	cacheDir := filepath.Join(tempDir, "blobs")
 	stores := w.createBlobStores(ctx, w.sessionID)
 	w.blobs = blob.NewManager(stores, cacheDir, w.cfg.Blobs.Threshold)
 	w.logger.Debug("blob manager configured", "threshold", w.cfg.Blobs.Threshold, "cache_dir", cacheDir)
@@ -667,18 +685,9 @@ func (w *Worker) handleExecute(params []any) error {
 	// state, resolved server-side and delivered eagerly so the adapter can
 	// answer reads without a round-trip. Values are in the same wire form as
 	// arguments.
-	var checkpoints map[string]*adapter.Value
+	var checkpoints map[string]any
 	if len(params) > 8 && params[8] != nil {
-		if m, ok := params[8].(map[string]any); ok && len(m) > 0 {
-			checkpoints = make(map[string]*adapter.Value, len(m))
-			for name, raw := range m {
-				value, err := w.convertValueFromEngine(raw)
-				if err != nil {
-					return fmt.Errorf("checkpoint %q: %w", name, err)
-				}
-				checkpoints[name] = value
-			}
-		}
+		checkpoints, _ = params[8].(map[string]any)
 	}
 
 	w.logger.Debug("executing", "execution_id", executionID, "module", moduleName, "target", targetName, "run_id", runID, "timeout_ms", timeoutMs)
@@ -704,28 +713,53 @@ func (w *Worker) handleExecute(params []any) error {
 		_ = conn.Notify("started", executionID, map[string]any{})
 	}
 
-	// Convert arguments to adapter format
-	args, err := w.convertArguments(arguments)
-	if err != nil {
-		w.logger.Error("failed to convert arguments", "error", err)
-		w.ReportError(context.Background(), executionID, "internal", err.Error(), "", nil)
-		return nil
+	// Getting it ready can mean downloading what it's given and starting a
+	// process, so it's done apart from the engine's messages: another
+	// execution's abort, say, can't wait for it.
+	prepared := w.pool.Prepare(executionID)
+	go func() {
+		defer prepared()
+		err := w.prepareAndExecute(executionID, moduleName, targetName, arguments, timeoutMs, streams, checkpoints)
+		if err == nil {
+			return
+		}
+		if !errors.Is(err, pool.ErrAborted) {
+			w.logger.Error("failed to execute", "error", err, "execution_id", executionID)
+			_ = w.ReportError(context.Background(), executionID, "internal", err.Error(), "", nil)
+		}
+		// There's no process to exit, so nothing else will say it's over.
+		_ = w.NotifyTerminated(context.Background(), executionID)
+	}()
+
+	return nil
+}
+
+// prepareAndExecute fetches what an execution is given, and starts it.
+func (w *Worker) prepareAndExecute(executionID, module, target string, arguments []any, timeoutMs int64, streams *adapter.StreamsConfig, rawCheckpoints map[string]any) error {
+	var checkpoints map[string]*adapter.Value
+	if len(rawCheckpoints) > 0 {
+		checkpoints = make(map[string]*adapter.Value, len(rawCheckpoints))
+		for name, raw := range rawCheckpoints {
+			value, err := w.convertValueFromEngine(raw)
+			if err != nil {
+				return fmt.Errorf("checkpoint %q: %w", name, err)
+			}
+			checkpoints[name] = value
+		}
 	}
 
-	// Update status
+	args, err := w.convertArguments(arguments)
+	if err != nil {
+		return err
+	}
+
 	w.mu.Lock()
-	if state, ok := w.executions[executionID]; ok {
+	if state, ok := w.executions[executionID]; ok && state.status == "starting" {
 		state.status = "executing"
 	}
 	w.mu.Unlock()
 
-	// Execute on pool
-	if err := w.pool.Execute(context.Background(), executionID, moduleName, targetName, args, timeoutMs, streams, checkpoints); err != nil {
-		w.logger.Error("failed to execute", "error", err, "run_id", runID)
-		w.ReportError(context.Background(), executionID, "internal", err.Error(), "", nil)
-	}
-
-	return nil
+	return w.pool.Execute(context.Background(), executionID, module, target, args, timeoutMs, streams, checkpoints)
 }
 
 func (w *Worker) convertArguments(args []any) ([]adapter.Argument, error) {
@@ -858,18 +892,14 @@ func (w *Worker) handleStreamItems(params []any) error {
 		return fmt.Errorf("stream_items: items is not an array (got %T)", params[2])
 	}
 
-	converted := make([]any, len(rawItems))
+	items := make([][]any, len(rawItems))
 	maxSequence := -1
 	for i, raw := range rawItems {
 		itemArr, ok := raw.([]any)
 		if !ok || len(itemArr) != 2 {
 			return fmt.Errorf("stream_items: item %d malformed", i)
 		}
-		value, err := w.convertValueFromEngine(itemArr[1])
-		if err != nil {
-			return fmt.Errorf("stream_items: item %d value: %w", i, err)
-		}
-		converted[i] = []any{itemArr[0], value}
+		items[i] = itemArr
 		if seq, ok := itemArr[0].(float64); ok && int(seq) > maxSequence {
 			maxSequence = int(seq)
 		}
@@ -877,23 +907,69 @@ func (w *Worker) handleStreamItems(params []any) error {
 
 	// Advance the tracked cursor so a post-reconnect re-subscribe resumes
 	// after the last item the consumer was sent, and count the delivery so
-	// the re-subscribe can restate the credit accounting.
+	// the re-subscribe can restate the credit accounting. Done before the
+	// items are fetched, as they're still delivered if the connection drops
+	// meanwhile, and mustn't be asked for again.
+	key := streamSubKey{executionID, int(subscriptionID)}
 	if maxSequence >= 0 {
 		w.streamSubsMu.Lock()
-		if sub, ok := w.streamSubs[streamSubKey{executionID, int(subscriptionID)}]; ok {
+		if sub, ok := w.streamSubs[key]; ok {
 			if maxSequence+1 > sub.nextSequence {
 				sub.nextSequence = maxSequence + 1
 			}
-			sub.delivered += len(converted)
+			sub.delivered += len(items)
 		}
 		w.streamSubsMu.Unlock()
 	}
 
-	return w.pool.PushToExecutor(executionID, "stream_items", map[string]any{
-		"execution_id":    executionID,
-		"subscription_id": int(subscriptionID),
-		"items":           converted,
+	w.deliver(key, func() error {
+		converted := make([]any, len(items))
+		for i, item := range items {
+			value, err := w.convertValueFromEngine(item[1])
+			if err != nil {
+				return fmt.Errorf("stream_items: item %d value: %w", i, err)
+			}
+			converted[i] = []any{item[0], value}
+		}
+		return w.pool.PushToExecutor(executionID, "stream_items", map[string]any{
+			"execution_id":    executionID,
+			"subscription_id": int(subscriptionID),
+			"items":           converted,
+		})
 	})
+	return nil
+}
+
+// deliver passes something on to a subscription's consumer, after whatever's
+// already waiting to be. It's done apart from the engine's messages, as an item
+// can be a blob that has to be downloaded, and nothing else can wait for that.
+func (w *Worker) deliver(key streamSubKey, delivery func() error) {
+	w.deliveriesMu.Lock()
+	defer w.deliveriesMu.Unlock()
+	waiting, running := w.deliveries[key]
+	w.deliveries[key] = append(waiting, delivery)
+	if !running {
+		go w.runDeliveries(key)
+	}
+}
+
+func (w *Worker) runDeliveries(key streamSubKey) {
+	for {
+		w.deliveriesMu.Lock()
+		waiting := w.deliveries[key]
+		if len(waiting) == 0 {
+			delete(w.deliveries, key)
+			w.deliveriesMu.Unlock()
+			return
+		}
+		w.deliveries[key] = waiting[1:]
+		w.deliveriesMu.Unlock()
+
+		if err := waiting[0](); err != nil {
+			w.logger.Error("failed to deliver to stream consumer", "error", err,
+				"execution_id", key.executionID, "subscription_id", key.subscriptionID)
+		}
+	}
 }
 
 // handleStreamClosed forwards an engine-pushed stream-closed notification.
@@ -919,8 +995,9 @@ func (w *Worker) handleStreamClosed(params []any) error {
 	errField := params[3]
 
 	// The subscription is finished — stop tracking it for re-subscribes.
+	key := streamSubKey{executionID, int(subscriptionID)}
 	w.streamSubsMu.Lock()
-	delete(w.streamSubs, streamSubKey{executionID, int(subscriptionID)})
+	delete(w.streamSubs, key)
 	w.streamSubsMu.Unlock()
 
 	forwarded := map[string]any{
@@ -931,7 +1008,10 @@ func (w *Worker) handleStreamClosed(params []any) error {
 	if errField != nil {
 		forwarded["error"] = errField
 	}
-	return w.pool.PushToExecutor(executionID, "stream_closed", forwarded)
+	w.deliver(key, func() error {
+		return w.pool.PushToExecutor(executionID, "stream_closed", forwarded)
+	})
+	return nil
 }
 
 // handleStreamDemand forwards an engine-pushed demand grant to the producer
@@ -1558,26 +1638,49 @@ func catalogRequestError(err error) error {
 	return err
 }
 
+// Suspend asks the engine to end the execution here and resume it later. If
+// there's no connection, or it's lost before the engine hears, it's asked when
+// there's one again (see flushPending). Asking twice does no harm.
 func (w *Worker) Suspend(ctx context.Context, executionID string, executeAfter *int64, streamWait *adapter.StreamWait, catalogWait *adapter.CatalogWait) error {
-	conn, err := w.requireConn()
-	if err != nil {
-		return err
-	}
 	// Params: (execution_id, execute_after_ms[, wait]). The third is only
 	// sent when there is a wait — a stream position or a catalog path — so
 	// the message stays the shape older engines expect.
+	params := []any{executionID, executeAfter}
 	if streamWait != nil {
-		return conn.Notify("suspend", executionID, executeAfter, map[string]any{
+		params = append(params, map[string]any{
 			"stream_id": streamWait.StreamID,
 			"sequence":  streamWait.Sequence,
 		})
-	}
-	if catalogWait != nil {
-		return conn.Notify("suspend", executionID, executeAfter, map[string]any{
+	} else if catalogWait != nil {
+		params = append(params, map[string]any{
 			"path": catalogWait.Path,
 		})
 	}
-	return conn.Notify("suspend", executionID, executeAfter)
+
+	w.mu.Lock()
+	state, ok := w.executions[executionID]
+	if ok {
+		state.pendingSuspend = params
+	}
+	w.mu.Unlock()
+	if !ok {
+		// Already pruned, and so being stopped.
+		return nil
+	}
+
+	conn := w.getConn()
+	if conn == nil || !conn.IsConnected() {
+		return nil
+	}
+	if err := conn.Notify("suspend", params...); err != nil {
+		// The connection's there, so there may be no reconnecting to send it
+		// on: the execution is told instead.
+		w.mu.Lock()
+		state.pendingSuspend = nil
+		w.mu.Unlock()
+		return err
+	}
+	return nil
 }
 
 // SetCheckpoints buffers a checkpoint delta. Delivery is throttled, so this
@@ -2343,14 +2446,19 @@ func (w *Worker) NotifyTerminated(ctx context.Context, executionID string) error
 	return nil
 }
 
-// flushPending attempts to deliver all buffered results and terminations.
-// Results are sent first; trySendResult chains to trySendTerminated when both
+// flushPending attempts to deliver all buffered suspends, results and
+// terminations. Suspends are sent first, as anything else that's buffered for
+// the same execution came after. Then results; trySendResult chains to trySendTerminated when both
 // are pending. Standalone terminations (result already delivered) are sent after.
 func (w *Worker) flushPending() {
 	w.mu.RLock()
 	var pendingResults []string
 	var pendingTerminations []string
+	var pendingSuspends [][]any
 	for id, state := range w.executions {
+		if state.pendingSuspend != nil {
+			pendingSuspends = append(pendingSuspends, state.pendingSuspend)
+		}
 		if state.pendingNotify != "" {
 			pendingResults = append(pendingResults, id)
 		}
@@ -2360,7 +2468,14 @@ func (w *Worker) flushPending() {
 	}
 	w.mu.RUnlock()
 
-	// Send results first. The write callback in trySendResult chains to
+	if conn := w.getConn(); conn != nil {
+		for _, params := range pendingSuspends {
+			if err := conn.Notify("suspend", params...); err != nil {
+				w.logger.Warn("failed to send suspend, will retry on reconnect", "execution_id", params[0], "error", err)
+			}
+		}
+	}
+	// Then results. The write callback in trySendResult chains to
 	// trySendTerminated if both are pending.
 	for _, id := range pendingResults {
 		w.trySendResult(id)

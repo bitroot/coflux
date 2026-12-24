@@ -252,13 +252,18 @@ function spawn(state: State, key: Key, queued: Queued): void {
       retries: options.retries,
       requires: options.effectiveRequires,
       streams: options.streams,
+      timeoutMs: options.timeoutMs,
+      recurrent: options.recurrent,
+      // Between one recurrence and the next. The step that spawned the run has
+      // already waited for it before the first.
+      delayMs: options.recurrent ? options.delayMs : undefined,
       // Nothing runs the step that spawned the run, so the limits it was under
       // pass to the run's first step.
       concurrencyGate: options.concurrency,
       groupGate: options.group,
     },
     queued.workspaceId,
-    { parent: { executionId: id, module, target } },
+    { parent: { executionId: id, module, target }, delayed: true },
   );
   handoff(state, key, "spawned", { executionId: `${run}:1:1`, module, target });
 }
@@ -535,6 +540,7 @@ export function resolved(state: State, id: string): void {
     const result = outcome(state, id);
     if (!result) continue;
     release(state, waiter);
+    if (waiter.cancelRemaining) state.losers.push(...waiter.handles);
     const session = state.sessions.get(waiter.sessionId);
     if (session?.conn) {
       state.send(session.conn, [
@@ -697,14 +703,16 @@ export function latest(state: State, id: string): string {
 
 export function park(state: State, waiter: Waiter): void {
   state.sql.run(
-    `INSERT INTO parked_calls (session_id, request_id, source, handles, expires_at, suspend)
-     VALUES (?, ?, ?, ?, ?, ?)`,
+    `INSERT INTO parked_calls
+       (session_id, request_id, source, handles, expires_at, suspend, cancel_remaining)
+     VALUES (?, ?, ?, ?, ?, ?, ?)`,
     waiter.sessionId,
     waiter.requestId,
     waiter.from,
     JSON.stringify(waiter.handles),
     waiter.expiresAt,
     waiter.suspend ? 1 : 0,
+    waiter.cancelRemaining ? 1 : 0,
   );
   index(state, waiter);
 }

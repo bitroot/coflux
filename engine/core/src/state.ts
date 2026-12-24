@@ -293,6 +293,9 @@ export interface Waiter {
   handles: string[];
   expiresAt: number | null;
   suspend: boolean;
+  // Whether executions that haven't finished when one of them has an answer are
+  // cancelled.
+  cancelRemaining: boolean;
 }
 
 // The topic group every workspace's queue is in.
@@ -310,6 +313,9 @@ const queueKey = (queued: Queued) =>
 
 export class State {
   effects: Effect[] = [];
+  // What a `select` that cancels the rest was waiting on: any executions that
+  // haven't finished are cancelled before the operation's done.
+  losers: string[] = [];
   sessions = new Map<number, Session>();
   sessionIds = new Map<string, number>();
   workspaces = new Map<number, Workspace>();

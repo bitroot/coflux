@@ -203,10 +203,12 @@ export function createRun(
   state: State,
   spec: StepSpec,
   workspaceId: number,
-  { idempotencyKey = null, parent, catalog = null }: {
+  { idempotencyKey = null, parent, catalog = null, delayed = false }: {
     idempotencyKey?: string | null;
     parent?: RunOptions["parent"];
     catalog?: number | null;
+    // Whether what it was to be delayed by has already passed.
+    delayed?: boolean;
   } = {},
 ): string {
   const external = state.generateId("R", "runs", 3);
@@ -241,7 +243,7 @@ export function createRun(
     1,
     workspaceId,
     step,
-    executeAfter(state, spec),
+    delayed ? null : executeAfter(state, spec),
     [],
     false,
   );

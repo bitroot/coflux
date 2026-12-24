@@ -133,6 +133,7 @@ export class ProjectTelemetry {
       else ws.send(frame);
     });
     this.tails.set(ws, { token: tail.token, end });
+    ws.on("error", socketFailed);
     ws.on("message", (data) => {
       try {
         if (data.toString() !== NEXT) ws.close(4000, "protocol_error");
@@ -160,6 +161,12 @@ export class ProjectTelemetry {
     for (const ws of this.tails.keys()) ws.terminate();
     this.sql.close();
   }
+}
+
+// A socket whose client broke the protocol, sent more than it may, or went
+// away. It closes itself, but an error nothing listens for ends the process.
+export function socketFailed(error: Error): void {
+  console.warn(`socket failed: ${error.message}`);
 }
 
 export async function blobs(

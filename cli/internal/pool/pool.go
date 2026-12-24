@@ -105,15 +105,19 @@ type Pool struct {
 	handler     ExecutionHandler
 	logger      *slog.Logger
 
-	mu       sync.Mutex
-	warm     []*adapter.Executor          // idle, ready executors
-	busy     map[string]*adapter.Executor // executionID -> running executor
-	aborted  map[string]bool              // executions aborted by the engine
-	draining bool                         // set during Drain: skip warm spawning, but still accept Execute
-	shutdown bool                         // set during Stop: refuse Execute entirely
-	cancel   context.CancelFunc
-	ctx      context.Context
-	wg       sync.WaitGroup // tracks runExecution goroutines
+	mu      sync.Mutex
+	warm    []*adapter.Executor          // idle, ready executors
+	busy    map[string]*adapter.Executor // executionID -> running executor
+	aborted map[string]bool              // executions aborted by the engine
+	// Executions being got ready, before Execute, and whether each has been
+	// aborted since. Drain waits for them, as it does for those running.
+	preparing   map[string]bool
+	preparingWg sync.WaitGroup
+	draining    bool // set during Drain: skip warm spawning, but still accept Execute
+	shutdown    bool // set during Stop: refuse Execute entirely
+	cancel      context.CancelFunc
+	ctx         context.Context
+	wg          sync.WaitGroup // tracks runExecution goroutines
 
 	// Idle-timeout timers for registered streams. Registered when the
 	// adapter sends stream_register with a timeout_ms, reset on each
@@ -142,6 +146,7 @@ func NewPool(adp adapter.Adapter, concurrency int, handler ExecutionHandler, log
 		logger:      logger,
 		busy:        make(map[string]*adapter.Executor),
 		aborted:     make(map[string]bool),
+		preparing:   make(map[string]bool),
 	}
 	p.streamTimers = newStreamTimers(p.onStreamTimeout)
 	return p
@@ -212,6 +217,26 @@ func (p *Pool) SetStreamTimerPaused(executionID string, index int, paused bool) 
 	p.streamTimers.SetPaused(streamKey{executionID, index}, paused)
 }
 
+// ErrAborted is Execute declining an execution that was aborted while it was
+// being got ready.
+var ErrAborted = errors.New("execution was aborted")
+
+// Prepare says an execution is being got ready, so that it can be aborted, and
+// is waited for by Drain, before it's running. The function it returns has to
+// be called once Execute has been, or won't be.
+func (p *Pool) Prepare(executionID string) (done func()) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.preparing[executionID] = false
+	p.preparingWg.Add(1)
+	return func() {
+		p.mu.Lock()
+		delete(p.preparing, executionID)
+		p.mu.Unlock()
+		p.preparingWg.Done()
+	}
+}
+
 // Execute runs a target. Uses a warm executor if available, otherwise spawns
 // one on demand. Returns an error if spawning fails (caller should report to engine).
 // timeoutMs, if > 0, enforces a wall-clock timeout on the execution.
@@ -244,6 +269,15 @@ func (p *Pool) Execute(ctx context.Context, executionID, module, target string, 
 	// atomically (otherwise Drain can read busy=0 before wg is incremented,
 	// race wg.Wait, and miss an in-flight execution).
 	p.mu.Lock()
+	if p.shutdown || p.preparing[executionID] {
+		err := ErrAborted
+		if p.shutdown {
+			err = errors.New("pool is shut down")
+		}
+		p.mu.Unlock()
+		_ = exec.Close()
+		return err
+	}
 	p.busy[executionID] = exec
 	p.wg.Add(1)
 	p.mu.Unlock()
@@ -939,6 +973,8 @@ func (p *Pool) Abort(executionID string) error {
 	exec, ok := p.busy[executionID]
 	if ok {
 		p.aborted[executionID] = true
+	} else if _, preparing := p.preparing[executionID]; preparing {
+		p.preparing[executionID] = true
 	}
 	p.mu.Unlock()
 
@@ -988,7 +1024,7 @@ func (p *Pool) Drain(ctx context.Context, timeout time.Duration) int {
 	p.mu.Lock()
 	warm := p.warm
 	p.warm = nil
-	busyCount := len(p.busy)
+	busyCount := len(p.busy) + len(p.preparing)
 	p.draining = true
 	p.mu.Unlock()
 
@@ -1010,6 +1046,9 @@ func (p *Pool) Drain(ctx context.Context, timeout time.Duration) int {
 
 	done := make(chan struct{})
 	go func() {
+		// In this order, as one that's ready is running before it's done
+		// being got ready.
+		p.preparingWg.Wait()
 		p.wg.Wait()
 		close(done)
 	}()
@@ -1020,6 +1059,11 @@ func (p *Pool) Drain(ctx context.Context, timeout time.Duration) int {
 	case <-drainCtx.Done():
 		p.mu.Lock()
 		remaining := len(p.busy)
+		for id := range p.preparing {
+			if _, ok := p.busy[id]; !ok {
+				remaining++
+			}
+		}
 		p.mu.Unlock()
 		return remaining
 	}

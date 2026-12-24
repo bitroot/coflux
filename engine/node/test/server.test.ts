@@ -6,10 +6,11 @@ import { type KeyObject, createHash, generateKeyPairSync, sign } from "node:cryp
 import { existsSync, mkdtempSync, readdirSync } from "node:fs";
 import { type Server, createServer } from "node:http";
 import type { AddressInfo } from "node:net";
+import { connect } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { type EngineConfig, resolveProject, validProject } from "@coflux/core";
+import { Engine, type EngineConfig, resolveProject, validProject } from "@coflux/core";
 import WebSocket from "ws";
 import { config, start } from "../src/server.ts";
 import { TOKEN, send, server } from "./host.ts";
@@ -733,16 +734,9 @@ test("a socket is refused for a host that names no project, for a worker of a pr
     assert.equal(await refusal("/topics", "p1.localhost"), 401);
     assert.equal(await refusal("/elsewhere", "p1.localhost", [BEARER, "v1"]), 404);
 
-    // A worker with no session it can resume is let connect, and told why it's closed.
-    const ws = new WebSocket(`ws://127.0.0.1:${port}/worker?workspaceId=w`, session, {
-      headers: { host: "p1.localhost" },
-    });
-    const closed = await new Promise<[number, string]>((resolve) =>
-      ws.on("close", (code, reason) => resolve([code, reason.toString()])),
-    );
-    assert.deepEqual(closed, [4000, "session_invalid"]);
-    // Time for the host to hear the close too, before it stops.
-    await send(port, "/api/discover", { headers: { host: "p1.localhost", authorization: `Bearer ${TOKEN}` } });
+    // Nor is one opened for a worker with no session it can resume.
+    assert.equal(await refusal("/worker?workspaceId=w", "p1.localhost", session), 401);
+    assert.equal(await refusal("/worker?workspaceId=w", "p1.localhost"), 401);
   } finally {
     stop();
   }
@@ -766,4 +760,111 @@ test("a worker that sends what can't be read is closed as having broken the prot
   } finally {
     stop();
   }
+});
+
+test("a message over the limit, or a frame that isn't one, closes its socket and not the engine", { timeout: 20_000 }, async () => {
+  const { port, stop } = await server();
+  try {
+    const post = api(port);
+    const { id: workspaceId } = (await post("create_workspace", { name: "default" })).body;
+    const { sessionId } = (await post("create_session", { workspaceId })).body;
+    const closing = (ws: WebSocket) => new Promise<number>((resolve) => ws.on("close", resolve));
+
+    // Under the limit, it's read, and found not to be a message.
+    const under = await worker(port, workspaceId, sessionId);
+    await under.session();
+    const underClosed = closing(under.ws);
+    under.ws.send(" ".repeat(16 * 1024 * 1024));
+    assert.equal(await underClosed, 4000);
+
+    // The limit is on the message, and not on each of its fragments.
+    const w = await worker(port, workspaceId, sessionId);
+    await w.session();
+    const workerClosed = closing(w.ws);
+    w.ws.on("error", () => {});
+    for (let i = 0; i < 3; i++) w.ws.send(Buffer.alloc(6 * 1024 * 1024, " "), { binary: false, fin: false });
+    assert.equal(await workerClosed, 1009);
+
+    const client = new WebSocket(`ws://127.0.0.1:${port}/topics`, [BEARER, "v1"], { headers: { host: "p1.localhost" } });
+    await opened(client);
+    const clientClosed = closing(client);
+    client.send(" ".repeat(64 * 1024 + 1));
+    assert.equal(await clientClosed, 1009);
+
+    const malformed = new WebSocket(`ws://127.0.0.1:${port}/topics`, [BEARER, "v1"], { headers: { host: "p1.localhost" } });
+    await opened(malformed);
+    const malformedClosed = closing(malformed);
+    (malformed as unknown as { _socket: { write(data: Buffer): void } })._socket.write(Buffer.from([0xff, 0x00]));
+    assert.equal(await malformedClosed, 1002);
+
+    assert.equal((await post("create_workspace", { name: "after" })).status, 200);
+  } finally {
+    stop();
+  }
+});
+
+test("nothing a refused worker sends is read", { timeout: 20_000 }, async (t) => {
+  const { port, stop } = await server();
+  try {
+    const { id: workspaceId } = (await api(port)("create_workspace", { name: "default" })).body;
+    const { sessionId } = (await api(port)("create_session", { workspaceId })).body;
+    const message = t.mock.method(Engine.prototype, "message");
+    // Its session is real, but for another workspace, which is found once it's open.
+    const session = `session.${Buffer.from(sessionId).toString("base64url")}`;
+    const ws = new WebSocket(`ws://127.0.0.1:${port}/worker?workspaceId=w`, [session, "v1"], { headers: { host: "p1.localhost" } });
+    ws.on("open", () => ws.send("[]"));
+    const code = await new Promise<number>((resolve) => ws.on("close", resolve));
+    assert.equal(code, 4000);
+    await api(port)("create_workspace", { name: "after" });
+    assert.equal(message.mock.callCount(), 0);
+  } finally {
+    stop();
+  }
+});
+
+test("a client that goes while its upgrade is being answered doesn't take the engine with it", { timeout: 20_000 }, async () => {
+  const { port, stop } = await server();
+  try {
+    await api(port)("create_workspace", { name: "default" });
+    for (let i = 0; i < 100; i++) {
+      const socket = connect(port, "127.0.0.1");
+      socket.on("error", () => {});
+      await new Promise((resolve) => socket.once("connect", resolve));
+      socket.write(
+        "GET /nope HTTP/1.1\r\nHost: p1.localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n" +
+          "Sec-WebSocket-Key: AAAAAAAAAAAAAAAAAAAAAA==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+      );
+      if (i % 3) await new Promise((resolve) => setTimeout(resolve, i % 3));
+      socket.resetAndDestroy();
+    }
+    assert.equal((await api(port)("create_workspace", { name: "after" })).status, 200);
+  } finally {
+    stop();
+  }
+});
+
+test("what's delayed for longer than a timer can wait doesn't keep waking the engine", async (t) => {
+  const { port, stop } = await server();
+  try {
+    const { id: workspaceId } = (await api(port)("create_workspace", { name: "default" })).body;
+    const wake = t.mock.method(Engine.prototype, "wake");
+    const delayMs = 30 * 24 * 60 * 60 * 1000;
+    const submitted = await api(port)("submit_workflow", { workspaceId, module: "m", target: "t", arguments: [], delayMs });
+    assert.equal(submitted.status, 200);
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    assert.equal(wake.mock.callCount(), 0);
+  } finally {
+    stop();
+  }
+});
+
+test("a data directory is only used by one engine at a time", async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "coflux-engine-"));
+  const first = await serve(dataDir);
+  try {
+    await assert.rejects(async () => serve(dataDir), /another engine is using the data directory/);
+  } finally {
+    first.stop();
+  }
+  (await serve(dataDir)).stop();
 });

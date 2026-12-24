@@ -173,7 +173,7 @@ test("a key that isn't a hash is refused by every method, and nothing is made on
       const put = await request("PUT", key, {}, Buffer.from("x"));
       assert.deepEqual([put.status, JSON.parse(put.body)], [400, { error: "invalid_key" }], key);
     }
-    assert.deepEqual(readdirSync(dataDir), ["projects"]);
+    assert.deepEqual(readdirSync(dataDir).sort(), ["engine.lock", "projects"]);
   } finally {
     stop();
   }

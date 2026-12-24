@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { migrate, migrations } from "@coflux/core";
 import { NodeSql } from "../src/sql.ts";
-import { setup } from "./harness.ts";
+import { handle, setup } from "./harness.ts";
 import { commands, sentTo } from "./scenarios.ts";
 
 test("a disconnected session is given its reconnection timeout, then abandoned", () => {
@@ -269,6 +269,24 @@ test("a draining worker is given nothing more, after losing memory or reconnecti
   assert.deepEqual(harness.executes("b"), []);
 });
 
+test("an execution whose assignment was lost with the connection is abandoned, and tried again", () => {
+  const { harness, workspace } = setup();
+  const session = harness.worker("a", workspace, ["ok"], { concurrency: 1 });
+  const { executionId } = harness.submit(workspace, "ok", { retries: { limit: 1 } });
+  harness.disconnect("a");
+  harness.now += 2_000;
+  harness.reconnect("b", workspace, session);
+  harness.declare("b", ["ok"], { concurrency: 1 });
+  // It may only just have been sent, so it's given time to be reported.
+  harness.message("b", "record_heartbeats", [{}]);
+  assert.equal(harness.execution(workspace, executionId).result ?? null, null);
+  harness.now += 30_000;
+  harness.message("b", "record_heartbeats", [{}]);
+  assert.equal(harness.execution(workspace, executionId).result.type, "abandoned");
+  harness.advance(60_000);
+  assert.equal(harness.executes("b").length, 1);
+});
+
 const targetSets = (sql: NodeSql) =>
   sql.get<{ count: number }>("SELECT count(*) AS count FROM target_sets")!.count;
 
@@ -391,4 +409,22 @@ test("the lists that sessions already had are each kept once, and a session that
   assert.equal(targetSets(sql), 3);
   const columns = sql.all<{ name: string }>("PRAGMA table_info(sessions)").map((c) => c.name);
   assert.ok(!columns.includes("targets"));
+});
+
+test("a worker that connects again before its last connection is seen to close can wait on the same things afresh", () => {
+  const { harness, workspace } = setup();
+  const session = harness.worker("a", workspace, { test: { workflow: ["ok"], task: ["x"] } }, { concurrency: 0 });
+  const root = harness.submit(workspace).executionId as string;
+  const x = harness.child("a", 1, root, "x", []);
+  const select = (conn: string, id: number) =>
+    harness.call(conn, id, "select", [[handle(x)], root, null, false]);
+  select("a", 2);
+  harness.reconnect("b", workspace, session);
+  // Its requests are numbered from the beginning again.
+  select("b", 1);
+  select("b", 2);
+  const mark = harness.mark();
+  harness.finish("b", x, 1);
+  const replies = harness.since(mark, "b").filter((frame: any) => frame[0] === 2);
+  assert.deepEqual(replies.map((frame: any) => frame[1]).sort(), [1, 2]);
 });

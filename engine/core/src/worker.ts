@@ -12,7 +12,7 @@ import {
 } from "./catalog.ts";
 import { updateCheckpoints } from "./checkpoints.ts";
 import { declared as targetsDeclared } from "./fleet.ts";
-import { closeInput, openInput, recordInputDependency, submitInput } from "./inputs.ts";
+import { closeInput, isInputId, openInput, recordInputDependency, submitInput } from "./inputs.ts";
 import {
   abort,
   cancel,
@@ -27,6 +27,7 @@ import {
   recordResultDependency,
   suspend,
 } from "./lifecycle.ts";
+import { LIVENESS_TIMEOUT_MS } from "./scheduler.ts";
 import type { Session, State, Retries, Tags } from "./state.ts";
 import { targetKey } from "./state.ts";
 import {
@@ -40,6 +41,7 @@ import {
 } from "./steps.ts";
 import type { Params } from "./steps.ts";
 import {
+  isStreamWait,
   ack,
   append,
   closeFromWorker,
@@ -182,8 +184,13 @@ export function workerMessage(state: State, session: Session, message: WorkerMes
         if (session.running.has(id)) session.running.set(id, true);
         else if (finishedOn(state, session, id)) state.command(conn, "abort", [id]);
       }
+      // One that's never been reported may only just have been sent. If it was
+      // sent long enough ago, it was lost, along with the connection.
       for (const [id, seen] of [...session.running]) {
-        if (seen && !(id in reported)) complete(state, id, { type: "abandoned" });
+        if (id in reported) continue;
+        if (seen || assignedBefore(state, id, state.now() - LIVENESS_TIMEOUT_MS)) {
+          complete(state, id, { type: "abandoned" });
+        }
       }
       return;
     }
@@ -596,12 +603,26 @@ function askInput(state: State, session: Session, message: WorkerMessage): void 
   );
 }
 
+function assignedBefore(state: State, id: string, time: number): boolean {
+  const key = executionKey(state, id);
+  const row =
+    key &&
+    state.sql.get<{ assigned_at: number | null }>(
+      "SELECT assigned_at FROM executions WHERE run_id = ? AND step = ? AND attempt = ?",
+      key.runId,
+      key.step,
+      key.attempt,
+    );
+  return row?.assigned_at != null && row.assigned_at <= time;
+}
+
 function select(state: State, session: Session, message: WorkerMessage): void {
-  const [handles, from, timeoutMs, suspends] = message.params as [
+  const [handles, from, timeoutMs, suspends, cancelRemaining = false] = message.params as [
     Stored[],
     string,
     number | null,
     boolean,
+    boolean?,
   ];
   const conn = session.conn!;
   const reply = (value: Json) => state.send(conn, [2, message.id!, value]);
@@ -656,6 +677,7 @@ function select(state: State, session: Session, message: WorkerMessage): void {
     const result = outcome(state, id);
     if (!result) continue;
     if (isCatalogWait(id)) recordWon(state, reader, id);
+    if (cancelRemaining) state.losers.push(...ids);
     return reply({ winner: index, ...result });
   }
   if (timeoutMs === 0) {
@@ -670,5 +692,21 @@ function select(state: State, session: Session, message: WorkerMessage): void {
     handles: ids,
     expiresAt: timeoutMs === null ? null : state.now() + timeoutMs,
     suspend: suspends,
+    cancelRemaining,
   });
+}
+
+// Cancels the executions that lost to something else a call was waiting on,
+// unless they've finished since. An input is left: it's the same one whenever
+// the run asks it again, so a step that's run again would find it cancelled.
+// Streams and catalog paths have nothing to cancel. Gives whether there was
+// anything.
+export function cancelLosers(state: State): boolean {
+  const losers = state.losers;
+  state.losers = [];
+  for (const id of losers) {
+    if (isStreamWait(id) || isCatalogWait(id) || isInputId(id) || outcome(state, id)) continue;
+    cancel(state, id);
+  }
+  return losers.length > 0;
 }

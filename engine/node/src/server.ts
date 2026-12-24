@@ -27,8 +27,9 @@ import {
 } from "@coflux/core";
 import type { TelemetryConfig } from "@coflux/data";
 import { type WebSocket, WebSocketServer } from "ws";
-import { FsBlobStore, ProjectTelemetry, blobs } from "./data.ts";
+import { FsBlobStore, ProjectTelemetry, blobs, socketFailed } from "./data.ts";
 import { Launchers } from "./launchers/index.ts";
+import { lockDirectory } from "./lock.ts";
 import { migrateProject, needsMigration } from "./migrate/index.ts";
 import { NodeSql } from "./sql.ts";
 
@@ -189,7 +190,8 @@ class Project {
           if (this.timer) clearTimeout(this.timer);
           this.timer = null;
           if (effect.at !== null) {
-            const delay = Math.max(0, effect.at - Date.now());
+            // Waking early finds nothing due, and sets the timer again.
+            const delay = Math.min(Math.max(0, effect.at - Date.now()), MAX_TIMER_MS);
             this.timer = setTimeout(() => this.callback(() => this.engine.wake()), delay);
           }
           break;
@@ -327,6 +329,9 @@ export interface ServerConfig {
 }
 
 const DAY_MS = 24 * 60 * 60 * 1000;
+
+// The longest a timer can wait. One set for longer goes off straight away.
+const MAX_TIMER_MS = 2 ** 31 - 1;
 
 // Set when the engine is built into a single executable, which has no files of its
 // own to read the version from.
@@ -486,8 +491,12 @@ async function fetchNeed(project: Fetcher, need: Need): Promise<void> {
 }
 
 export function start(config: ServerConfig): Promise<{ server: Server; stop(): void }> {
+  const unlock = lockDirectory(config.dataDir);
   const projects = new Map<string, Project>();
-  const sockets = new WebSocketServer({ noServer: true, handleProtocols: chooseProtocol });
+  const accept = (maxPayload: number) =>
+    new WebSocketServer({ noServer: true, handleProtocols: chooseProtocol, maxPayload });
+  const workerSockets = accept(MAX_WORKER_MESSAGE_BYTES);
+  const clientSockets = accept(MAX_CLIENT_MESSAGE_BYTES);
   const launchers = new Launchers(
     config.engine.launcherTypes ?? [],
     config.cliPath,
@@ -691,7 +700,7 @@ export function start(config: ServerConfig): Promise<{ server: Server; stop(): v
     }
     // The socket is handed over before this returns, so the tail is
     // subscribed before anything more can be written.
-    sockets.handleUpgrade(request, socket, head, (ws) => target.telemetry.tail(ws, opened));
+    clientSockets.handleUpgrade(request, socket, head, (ws) => target.telemetry.tail(ws, opened));
     return;
   }
   const upgrade = target.engine.upgrade(engineRequest);
@@ -699,10 +708,16 @@ export function start(config: ServerConfig): Promise<{ server: Server; stop(): v
     refuse(upgrade.response.status, upgrade.response.body);
     return;
   }
+  const sockets = engineRequest.path === "/worker" ? workerSockets : clientSockets;
   sockets.handleUpgrade(request, socket, head, (ws) => {
     const id = randomUUID();
+    let refused = false;
     target.sockets.set(id, { ws, attachment: upgrade.attachment });
+    ws.on("error", socketFailed);
     ws.on("message", (data) => {
+      // Still arriving while the socket closes, from someone who hasn't shown
+      // they're a worker: decoding it would cost many times its size.
+      if (refused) return;
       try {
         target.engine.message(id, data.toString());
       } catch (error) {
@@ -719,10 +734,15 @@ export function start(config: ServerConfig): Promise<{ server: Server; stop(): v
       }
     });
     target.engine.opened(id, upgrade.attachment);
+    // A worker's session is only checked once it's connected.
+    refused = ws.readyState !== ws.OPEN;
   });
   }
 
   server.on("upgrade", (request, socket, head) => {
+    // Its client can go at any point before it's a WebSocket, which listens for
+    // itself, and an error nothing listens for ends the process.
+    socket.on("error", () => socket.destroy());
     upgrade(request, socket, head).catch((error: unknown) => {
       console.error(error);
       socket.destroy();
@@ -737,6 +757,7 @@ export function start(config: ServerConfig): Promise<{ server: Server; stop(): v
           server.close();
           for (const p of projects.values()) p.stop();
           launchers.stop();
+          unlock();
         },
       });
     });
@@ -756,6 +777,13 @@ const feedOf = (path: string) =>
 // What a request may send, which is far more than any API request or batch of
 // logs needs. Blobs are streamed to the store, and don't count.
 const MAX_BODY_BYTES = 16 * 1024 * 1024;
+
+// What one WebSocket message may be, however many frames it's split into. It's
+// held in memory whole, and decoded can take tens of times its size. Workers
+// send values, unless they're in the blob store, so may send as much as a
+// request; other clients only ask for topics, or for the next page of a tail.
+const MAX_WORKER_MESSAGE_BYTES = MAX_BODY_BYTES;
+const MAX_CLIENT_MESSAGE_BYTES = 64 * 1024;
 
 // The body, or null if it's over the limit, in which case it's left unread.
 function readBody(request: IncomingMessage): Promise<string | null> {

@@ -70,8 +70,13 @@ test("a socket that expects another API version is refused before it's opened", 
       error: "version_mismatch",
       details: { engine: "0.4.2", server: "0.4.2", expected: "0.3" },
     });
-    assert.ok(upgrade(path, "0.4").ok, path);
-    assert.ok(upgrade(path).ok, path);
+  }
+  // One that expects this version, or none, gets as far as who it's from.
+  for (const version of ["0.4", undefined]) {
+    assert.ok(upgrade("/topics", version).ok);
+    const refused = upgrade("/worker", version);
+    assert.ok(!refused.ok);
+    assert.equal(refused.response.status, 401);
   }
 });
 
