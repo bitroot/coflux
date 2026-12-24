@@ -84,6 +84,10 @@ type Connection struct {
 	recvCh      chan engineMessage
 	doneCh      chan struct{}
 	reconnectCh chan struct{}
+
+	// Closed once nothing more will be written.
+	unwritable     chan struct{}
+	unwritableOnce sync.Once
 }
 
 type engineMessage struct {
@@ -109,6 +113,7 @@ func NewConnection(host string, secure bool, workspace, sessionID string, logger
 		recvCh:      make(chan engineMessage, 100),
 		doneCh:      make(chan struct{}),
 		reconnectCh: make(chan struct{}, 1),
+		unwritable:  make(chan struct{}),
 	}
 }
 
@@ -251,7 +256,12 @@ func (c *Connection) readLoop(ctx context.Context) {
 	}
 }
 
+func (c *Connection) stopWriting() {
+	c.unwritableOnce.Do(func() { close(c.unwritable) })
+}
+
 func (c *Connection) writeLoop(ctx context.Context) {
+	defer c.stopWriting()
 	ticker := time.NewTicker(pingPeriod)
 	defer ticker.Stop()
 
@@ -260,23 +270,13 @@ func (c *Connection) writeLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 
-		case rawMsg := <-c.sendCh:
+		case msg := <-c.sendCh:
 			c.mu.Lock()
 			conn := c.conn
 			c.mu.Unlock()
 
 			if conn == nil {
 				continue
-			}
-
-			// Unwrap callback wrapper if present
-			var msg any
-			var onSent func()
-			if wrapped, ok := rawMsg.(sendWithCallback); ok {
-				msg = wrapped.msg
-				onSent = wrapped.onSent
-			} else {
-				msg = rawMsg
 			}
 
 			data, err := json.Marshal(msg)
@@ -288,11 +288,9 @@ func (c *Connection) writeLoop(ctx context.Context) {
 			conn.SetWriteDeadline(time.Now().Add(writeWait))
 			if err := conn.WriteMessage(websocket.TextMessage, data); err != nil {
 				c.logger.Error("failed to write message", "error", err)
+				// Nothing more can be written, so there's no use reading.
+				_ = conn.Close()
 				return
-			}
-
-			if onSent != nil {
-				onSent()
 			}
 
 		case <-ticker.C:
@@ -306,6 +304,7 @@ func (c *Connection) writeLoop(ctx context.Context) {
 
 			conn.SetWriteDeadline(time.Now().Add(writeWait))
 			if err := conn.WriteMessage(websocket.PingMessage, nil); err != nil {
+				_ = conn.Close()
 				return
 			}
 		}
@@ -378,7 +377,9 @@ func (c *Connection) handleMessage(msgType int, payload any) error {
 	}
 }
 
-// Notify sends a notification to the engine (no response expected)
+// Notify sends a notification to the engine (no response expected). It waits
+// if others are still to be written, and only fails if the connection has gone.
+// Not failing doesn't mean that the engine will get it.
 func (c *Connection) Notify(request string, params ...any) error {
 	req := Request{
 		Request: request,
@@ -386,34 +387,15 @@ func (c *Connection) Notify(request string, params ...any) error {
 	}
 
 	select {
+	case <-c.unwritable:
+		return ErrConnectionLost
+	default:
+	}
+	select {
 	case c.sendCh <- req:
 		return nil
-	default:
-		return fmt.Errorf("send queue full")
-	}
-}
-
-// sendWithCallback wraps a message with an onSent callback
-type sendWithCallback struct {
-	msg    any
-	onSent func()
-}
-
-// NotifyWithCallback sends a notification and calls onSent after the message
-// has been written to the WebSocket. If the write fails or the connection is
-// nil, onSent is NOT called.
-func (c *Connection) NotifyWithCallback(onSent func(), request string, params ...any) error {
-	req := Request{
-		Request: request,
-		Params:  params,
-	}
-
-	wrapped := sendWithCallback{msg: req, onSent: onSent}
-	select {
-	case c.sendCh <- wrapped:
-		return nil
-	default:
-		return fmt.Errorf("send queue full")
+	case <-c.unwritable:
+		return ErrConnectionLost
 	}
 }
 
@@ -437,6 +419,10 @@ func (c *Connection) Request(ctx context.Context, request string, params ...any)
 	}
 
 	c.mu.Lock()
+	if !c.connected {
+		c.mu.Unlock()
+		return nil, fmt.Errorf("engine error: %w", ErrConnectionLost)
+	}
 	c.requests[id] = callbacks
 	c.mu.Unlock()
 
@@ -448,6 +434,11 @@ func (c *Connection) Request(ctx context.Context, request string, params ...any)
 
 	select {
 	case c.sendCh <- req:
+	case <-c.unwritable:
+		c.mu.Lock()
+		delete(c.requests, id)
+		c.mu.Unlock()
+		return nil, fmt.Errorf("engine error: %w", ErrConnectionLost)
 	case <-ctx.Done():
 		c.mu.Lock()
 		delete(c.requests, id)
@@ -473,6 +464,7 @@ func (c *Connection) Request(ctx context.Context, request string, params ...any)
 
 // Close closes the connection and fails all pending requests
 func (c *Connection) Close() error {
+	c.stopWriting()
 	c.mu.Lock()
 	conn := c.conn
 	c.conn = nil

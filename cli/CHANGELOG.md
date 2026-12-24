@@ -68,6 +68,10 @@ Fixes:
 - Tells the engine that an execution has ended when its arguments can't be fetched or its process can't be started, which kept its slot.
 - Fetches an execution's arguments, and stream items, without holding up anything else the engine says, such as an abort. A blob store that doesn't start answering within 60 seconds is given up on.
 - Asks again for an execution to be suspended, when the connection is lost before the engine hears of it. The execution was left waiting to be stopped.
+- Sends again the items of a stream, and its close, that the engine hasn't confirmed when the connection is lost, in order. They were dropped, which left gaps in the stream, and had a step that had succeeded run again when the close was among them. While there's no connection, up to 1,000 are kept for each execution, after which its producer waits.
+- Closes a stream with an error when one of its items can't be stored, and ends a consumer's subscription with one when an item can't be fetched, rather than going on without it.
+- Waits to send a message to the engine when many are queued, rather than dropping it.
+- Subscribes to a stream once there's a connection, if there wasn't one when it was asked to.
 - Keeps a worker's downloaded blobs in a temporary directory that only its user can read, removed when it exits. The directory was named after the session's token, which other users of the machine could see.
 - Downloads a blob that's wanted several times at once only once, and doesn't take one that's still downloading for the whole of it.
 

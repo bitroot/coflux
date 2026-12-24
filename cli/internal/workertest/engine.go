@@ -90,6 +90,7 @@ func NewEngine(t testing.TB) *Engine {
 		workspaces: map[string]map[string]any{"W1": {"name": "dev", "state": "active"}},
 		greeting:   []string{},
 		responders: map[string]func(Frame) (any, string){
+			"sync": func(Frame) (any, string) { return nil, "" },
 			// A checkpoint write is acknowledged, as the engine does.
 			"checkpoint_update": func(Frame) (any, string) { return nil, "" },
 		},

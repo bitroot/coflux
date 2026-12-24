@@ -177,6 +177,12 @@ export function workerMessage(state: State, session: Session, message: WorkerMes
       return;
     case "started":
       return;
+    // Says that everything the worker sent before this has been handled, so
+    // that it needn't keep it to send again. (A pong wouldn't: a host can have
+    // it sent before the engine has seen what came first.)
+    case "sync":
+      if (message.id !== undefined) state.send(conn, [2, message.id, null]);
+      return;
     case "record_heartbeats": {
       const reported = params[0] as Record<string, number>;
       for (const id of Object.keys(reported)) {

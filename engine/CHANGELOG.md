@@ -60,6 +60,7 @@ Changes:
 - Refuses to start on a data directory that another engine is using (it holds a lock on `engine.lock`). One engine has to stop before another starts in its place.
 - Gives a workflow submitted from another its `timeout` and `recurrent`, which were dropped.
 - Abandons an execution, to be retried as its options say, that a worker doesn't report once it's reconnected: one lost along with its last connection, which used to keep its slot.
+- Answers a worker's `sync` once everything the worker sent before it has been handled, so that the worker knows what it needn't send again.
 - Restricts a project id to one label of a hostname.
 - Requires a run's topics, and `cancel_execution`, to name a workspace the run belongs to.
 - Refuses input schema patterns that can take exponential time to match.

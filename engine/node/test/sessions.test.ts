@@ -428,3 +428,24 @@ test("a worker that connects again before its last connection is seen to close c
   const replies = harness.since(mark, "b").filter((frame: any) => frame[0] === 2);
   assert.deepEqual(replies.map((frame: any) => frame[1]).sort(), [1, 2]);
 });
+
+test("a worker is told once what it sent has been handled, and what it sends again changes nothing", () => {
+  const { harness, workspace } = setup();
+  const session = harness.worker("a", workspace, ["ok"]);
+  const id = harness.submit(workspace, "ok").executionId as string;
+  const stream = harness.registerStream("a", id, 0);
+  const send = (conn: string, sequence: number) =>
+    harness.message(conn, "stream_append", [id, stream.index, sequence, ["raw", sequence, []]]);
+  send("a", 0);
+  const mark = harness.mark();
+  const asked = harness.call("a", "sync", []);
+  assert.deepEqual(harness.since(mark, "a"), [[2, asked, null]]);
+
+  harness.disconnect("a");
+  harness.reconnect("b", workspace, session);
+  for (const sequence of [0, 1, 2]) send("b", sequence);
+  for (let i = 0; i < 2; i++) harness.message("b", "stream_close", [id, stream.index, null]);
+  const { items, closure } = harness.get(`streams/${stream.id}`);
+  assert.deepEqual(items.map((item: any) => item.sequence), [0, 1, 2]);
+  assert.equal(closure.reason, "complete");
+});

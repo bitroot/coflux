@@ -82,6 +82,17 @@ type Worker struct {
 
 	mu         sync.RWMutex
 	executions map[string]*executionState
+	// Closed, and replaced, when the engine has had more of the stream
+	// messages it was sent. Guarded by mu.
+	synced chan struct{}
+
+	// Held to send what the engine has to have in order (see outbox.go), and
+	// guards the rest of these. Taken before mu.
+	sendMu sync.Mutex
+	// The connection, once what was kept from before it has been sent on it.
+	caughtUp          *api.Connection
+	lastStreamMessage uint64
+	syncing           bool
 
 	// Active stream subscriptions, tracked so they can be re-established
 	// after a reconnect: the engine holds subscriptions in memory only,
@@ -94,6 +105,8 @@ type Worker struct {
 	// with an entry has a goroutine working through it.
 	deliveriesMu sync.Mutex
 	deliveries   map[streamSubKey][]func() error
+	// Those that something couldn't be passed on to, which get no more.
+	failedDeliveries map[streamSubKey]struct{}
 
 	// How often heartbeats are sent, and how the wait before reconnecting
 	// is timed (time.After). Fields so tests needn't wait in real time.
@@ -147,6 +160,10 @@ type executionState struct {
 	// stopped, which it never would be if this was lost.
 	pendingSuspend []any
 
+	// What's been said about streams it's producing that the engine might not
+	// have had, in order.
+	unsynced []streamMessage
+
 	// Set when the executor process has exited but notify_terminated hasn't been delivered yet
 	pendingTerminated bool
 	// Set once notify_terminated has been queued, after which heartbeats
@@ -160,15 +177,17 @@ func New(cfg *config.Config, adp adapter.Adapter, session string, logger *slog.L
 		logger = slog.Default()
 	}
 	return &Worker{
-		cfg:        cfg,
-		adapter:    adp,
-		session:    session,
-		logger:     logger,
-		connCh:     make(chan struct{}),
-		stopCh:     make(chan struct{}),
-		executions: make(map[string]*executionState),
-		streamSubs: make(map[streamSubKey]*streamSubscription),
-		deliveries: make(map[streamSubKey][]func() error),
+		cfg:              cfg,
+		adapter:          adp,
+		session:          session,
+		logger:           logger,
+		connCh:           make(chan struct{}),
+		stopCh:           make(chan struct{}),
+		executions:       make(map[string]*executionState),
+		streamSubs:       make(map[streamSubKey]*streamSubscription),
+		deliveries:       make(map[streamSubKey][]func() error),
+		failedDeliveries: make(map[streamSubKey]struct{}),
+		synced:           make(chan struct{}),
 
 		heartbeatInterval: heartbeatInterval,
 		after:             time.After,
@@ -495,6 +514,7 @@ func (w *Worker) runConnection(ctx context.Context, targets map[string]map[strin
 	defer func() {
 		w.setConn(nil)
 		_ = conn.Close()
+		w.disconnected(conn)
 	}()
 
 	// Make connection available to other goroutines
@@ -943,6 +963,9 @@ func (w *Worker) handleStreamItems(params []any) error {
 func (w *Worker) deliver(key streamSubKey, delivery func() error) {
 	w.deliveriesMu.Lock()
 	defer w.deliveriesMu.Unlock()
+	if _, failed := w.failedDeliveries[key]; failed {
+		return
+	}
 	waiting, running := w.deliveries[key]
 	w.deliveries[key] = append(waiting, delivery)
 	if !running {
@@ -965,8 +988,27 @@ func (w *Worker) runDeliveries(key streamSubKey) {
 		if err := waiting[0](); err != nil {
 			w.logger.Error("failed to deliver to stream consumer", "error", err,
 				"execution_id", key.executionID, "subscription_id", key.subscriptionID)
+			w.failDeliveries(key, err)
+			return
 		}
 	}
+}
+
+// failDeliveries ends a subscription that something couldn't be passed on to,
+// with an error, rather than have its consumer carry on without it.
+func (w *Worker) failDeliveries(key streamSubKey, cause error) {
+	w.deliveriesMu.Lock()
+	delete(w.deliveries, key)
+	w.failedDeliveries[key] = struct{}{}
+	w.deliveriesMu.Unlock()
+
+	_ = w.pool.PushToExecutor(key.executionID, "stream_closed", map[string]any{
+		"execution_id":    key.executionID,
+		"subscription_id": key.subscriptionID,
+		"reason":          "errored",
+		"error":           map[string]any{"type": "internal", "message": cause.Error(), "frames": []any{}},
+	})
+	_ = w.StreamUnsubscribe(context.Background(), key.executionID, key.subscriptionID)
 }
 
 // handleStreamClosed forwards an engine-pushed stream-closed notification.
@@ -1645,7 +1687,7 @@ func catalogRequestError(err error) error {
 
 // Suspend asks the engine to end the execution here and resume it later. If
 // there's no connection, or it's lost before the engine hears, it's asked when
-// there's one again (see flushPending). Asking twice does no harm.
+// there's one again (see catchUp). Asking twice does no harm.
 func (w *Worker) Suspend(ctx context.Context, executionID string, executeAfter *int64, streamWait *adapter.StreamWait, catalogWait *adapter.CatalogWait) error {
 	// Params: (execution_id, execute_after_ms[, wait]). The third is only
 	// sent when there is a wait — a stream position or a catalog path — so
@@ -1673,18 +1715,9 @@ func (w *Worker) Suspend(ctx context.Context, executionID string, executeAfter *
 		return nil
 	}
 
-	conn := w.getConn()
-	if conn == nil || !conn.IsConnected() {
-		return nil
-	}
-	if err := conn.Notify("suspend", params...); err != nil {
-		// The connection's there, so there may be no reconnecting to send it
-		// on: the execution is told instead.
-		w.mu.Lock()
-		state.pendingSuspend = nil
-		w.mu.Unlock()
-		return err
-	}
+	w.sendMu.Lock()
+	defer w.sendMu.Unlock()
+	w.sendSuspend(executionID)
 	return nil
 }
 
@@ -1839,23 +1872,21 @@ func (w *Worker) StreamRegister(ctx context.Context, executionID string, positio
 }
 
 func (w *Worker) StreamAppend(ctx context.Context, executionID string, index int, sequence int, value *adapter.Value) error {
-	conn, err := w.requireConn()
-	if err != nil {
-		return err
-	}
 	// Apply blob threshold + upload fragment references just like ReportResult.
 	engineValue, err := w.convertValueToEngineFormat(value)
 	if err != nil {
+		// The stream can't go on without it, or consumers would miss it
+		// without knowing.
+		_ = w.StreamClose(ctx, executionID, index, &adapter.StreamCloseError{
+			Type:    "internal",
+			Message: fmt.Sprintf("failed to store stream item %d: %s", sequence, err),
+		}, nil)
 		return err
 	}
-	return conn.Notify("stream_append", executionID, index, sequence, engineValue)
+	return w.sendStream(ctx, executionID, true, "stream_append", executionID, index, sequence, engineValue)
 }
 
 func (w *Worker) StreamClose(ctx context.Context, executionID string, index int, streamErr *adapter.StreamCloseError, reason *string) error {
-	conn, err := w.requireConn()
-	if err != nil {
-		return err
-	}
 	var errTuple any
 	if streamErr != nil {
 		// Match the shape used for put_error: [type, message, frames].
@@ -1869,20 +1900,15 @@ func (w *Worker) StreamClose(ctx context.Context, executionID string, index int,
 	// object→errored). A non-nil reason (today only "timeout") is
 	// passed through explicitly.
 	if reason == nil {
-		return conn.Notify("stream_close", executionID, index, errTuple)
+		return w.sendStream(ctx, executionID, false, "stream_close", executionID, index, errTuple)
 	}
-	return conn.Notify("stream_close", executionID, index, errTuple, *reason)
+	return w.sendStream(ctx, executionID, false, "stream_close", executionID, index, errTuple, *reason)
 }
 
 func (w *Worker) StreamSubscribe(ctx context.Context, executionID string, subscriptionID int, streamID string, fromSequence int, stride map[string]any, prefetch int) error {
-	conn, err := w.requireConn()
-	if err != nil {
-		return err
-	}
-
-	// Track before notifying so the subscription is re-established on
-	// reconnect (see resubscribeStreams) even if the connection drops
-	// immediately after this send.
+	// Track before notifying so the subscription is (re-)established on
+	// reconnect (see resubscribeStreams) if there's no connection, or it
+	// drops immediately after this send.
 	w.streamSubsMu.Lock()
 	w.streamSubs[streamSubKey{executionID, subscriptionID}] = &streamSubscription{
 		streamID:     streamID,
@@ -1893,6 +1919,10 @@ func (w *Worker) StreamSubscribe(ctx context.Context, executionID string, subscr
 	}
 	w.streamSubsMu.Unlock()
 
+	conn := w.getConn()
+	if conn == nil {
+		return nil
+	}
 	// Params: [subscription_id, consumer_execution_id, stream_id, from_sequence, stride, prefetch]
 	return conn.Notify("stream_subscribe", subscriptionID, executionID, streamID, fromSequence, stride, prefetch)
 }
@@ -1924,14 +1954,14 @@ func (w *Worker) StreamAck(ctx context.Context, executionID string, subscription
 }
 
 func (w *Worker) StreamUnsubscribe(ctx context.Context, executionID string, subscriptionID int) error {
+	w.streamSubsMu.Lock()
+	delete(w.streamSubs, streamSubKey{executionID, subscriptionID})
+	w.streamSubsMu.Unlock()
+
 	conn, err := w.requireConn()
 	if err != nil {
 		return err
 	}
-
-	w.streamSubsMu.Lock()
-	delete(w.streamSubs, streamSubKey{executionID, subscriptionID})
-	w.streamSubsMu.Unlock()
 
 	// Engine params: [consumer_execution_id, subscription_id]. The consumer
 	// id scopes the subscription key server-side, so two adapters in the
@@ -2246,7 +2276,7 @@ func (w *Worker) ReportResult(ctx context.Context, executionID string, result *a
 	}
 
 	// Try to send immediately
-	w.trySendResult(executionID)
+	w.reportResult(executionID)
 	return nil
 }
 
@@ -2276,7 +2306,7 @@ func (w *Worker) ReportError(ctx context.Context, executionID string, errorType,
 	}
 
 	// Try to send immediately
-	w.trySendResult(executionID)
+	w.reportResult(executionID)
 	return nil
 }
 
@@ -2296,7 +2326,7 @@ func (w *Worker) ReportTimeout(ctx context.Context, executionID string) error {
 		return nil
 	}
 
-	w.trySendResult(executionID)
+	w.reportResult(executionID)
 	return nil
 }
 
@@ -2345,87 +2375,12 @@ func (w *Worker) convertValueToEngineFormat(v *adapter.Value) (any, error) {
 	}
 }
 
-// trySendResult attempts to deliver the buffered result for an execution.
-// The result stays buffered (pendingNotify is never cleared) so it can be
-// re-sent on reconnect — a successful local WebSocket write doesn't guarantee
-// the data reaches the engine if the connection drops mid-flight. The engine
-// deduplicates via has_result?.
-// After the write completes, chains to trySendTerminated if the process has
-// already exited, relying on sendCh FIFO ordering to ensure the result
-// message precedes notify_terminated.
-func (w *Worker) trySendResult(executionID string) {
-	conn := w.getConn()
-	if conn == nil || !conn.IsConnected() {
-		return
-	}
-
-	// Read pending data under read lock
-	w.mu.RLock()
-	state, ok := w.executions[executionID]
-	if !ok || state.pendingNotify == "" {
-		w.mu.RUnlock()
-		return
-	}
-	notify := state.pendingNotify
-	value := state.pendingValue
-	w.mu.RUnlock()
-
-	// After the write completes, chain to trySendTerminated if pending.
-	// pendingNotify is NOT cleared — the result stays buffered for potential
-	// re-send on reconnect.
-	onSent := func() {
-		w.mu.RLock()
-		sendTerminated := false
-		if state, ok := w.executions[executionID]; ok && state.pendingTerminated {
-			sendTerminated = true
-		}
-		w.mu.RUnlock()
-
-		if sendTerminated {
-			w.trySendTerminated(executionID)
-		}
-	}
-
-	if err := conn.NotifyWithCallback(onSent, notify, executionID, value); err != nil {
-		w.logger.Warn("failed to send result, will retry on reconnect", "execution_id", executionID, "error", err)
-		return
-	}
-}
-
-// trySendTerminated attempts to deliver a pending notify_terminated message.
-// Should only be called after the result has been queued to sendCh (either
-// via the write callback chain or from flushPending), so that FIFO ordering
-// ensures the result message precedes notify_terminated.
-//
-// The execution entry stays in w.executions (with pendingTerminated = true)
-// even after a successful send — "successful" here means the local write
-// didn't error, which doesn't guarantee delivery when the underlying TCP
-// connection is failing silently. The authoritative signal that the
-// engine received the termination is the next session message: if the
-// execution isn't in the engine's known set, handleSession drops it.
-// Until then, a reconnect triggers flushPending which re-sends both the
-// buffered result (via trySendResult) and this termination.
-func (w *Worker) trySendTerminated(executionID string) {
-	conn := w.getConn()
-	if conn == nil || !conn.IsConnected() {
-		return
-	}
-
-	w.mu.RLock()
-	state, ok := w.executions[executionID]
-	if !ok || !state.pendingTerminated {
-		w.mu.RUnlock()
-		return
-	}
-	w.mu.RUnlock()
-
-	if err := conn.Notify("notify_terminated", []string{executionID}); err != nil {
-		w.logger.Warn("failed to send terminated, will retry on reconnect", "execution_id", executionID, "error", err)
-		return
-	}
-	w.mu.Lock()
-	state.terminationQueued = true
-	w.mu.Unlock()
+// reportResult sends a result that's just been kept. It stays kept, as being
+// written to the connection doesn't mean that the engine has had it.
+func (w *Worker) reportResult(executionID string) {
+	w.sendMu.Lock()
+	defer w.sendMu.Unlock()
+	w.sendResult(executionID)
 }
 
 // NotifyTerminated is called by the pool after an execution's process has exited.
@@ -2447,48 +2402,18 @@ func (w *Worker) NotifyTerminated(ctx context.Context, executionID string) error
 	state.pendingTerminated = true
 	w.mu.Unlock()
 
-	w.trySendTerminated(executionID)
+	w.deliveriesMu.Lock()
+	for key := range w.failedDeliveries {
+		if key.executionID == executionID {
+			delete(w.failedDeliveries, key)
+		}
+	}
+	w.deliveriesMu.Unlock()
+
+	w.sendMu.Lock()
+	defer w.sendMu.Unlock()
+	w.sendTerminated(executionID)
 	return nil
-}
-
-// flushPending attempts to deliver all buffered suspends, results and
-// terminations. Suspends are sent first, as anything else that's buffered for
-// the same execution came after. Then results; trySendResult chains to trySendTerminated when both
-// are pending. Standalone terminations (result already delivered) are sent after.
-func (w *Worker) flushPending() {
-	w.mu.RLock()
-	var pendingResults []string
-	var pendingTerminations []string
-	var pendingSuspends [][]any
-	for id, state := range w.executions {
-		if state.pendingSuspend != nil {
-			pendingSuspends = append(pendingSuspends, state.pendingSuspend)
-		}
-		if state.pendingNotify != "" {
-			pendingResults = append(pendingResults, id)
-		}
-		if state.pendingTerminated {
-			pendingTerminations = append(pendingTerminations, id)
-		}
-	}
-	w.mu.RUnlock()
-
-	if conn := w.getConn(); conn != nil {
-		for _, params := range pendingSuspends {
-			if err := conn.Notify("suspend", params...); err != nil {
-				w.logger.Warn("failed to send suspend, will retry on reconnect", "execution_id", params[0], "error", err)
-			}
-		}
-	}
-	// Then results. The write callback in trySendResult chains to
-	// trySendTerminated if both are pending.
-	for _, id := range pendingResults {
-		w.trySendResult(id)
-	}
-	// Send any remaining terminations (where result was already delivered earlier)
-	for _, id := range pendingTerminations {
-		w.trySendTerminated(id)
-	}
 }
 
 // handleSession is called when a session message is received (including on reconnect).
@@ -2513,6 +2438,7 @@ func (w *Worker) handleSession(executionIDs []string) {
 			stale = append(stale, id)
 		}
 	}
+	w.madeRoom()
 	w.mu.Unlock()
 	if w.pool != nil {
 		for _, id := range stale {
@@ -2520,8 +2446,9 @@ func (w *Worker) handleSession(executionIDs []string) {
 		}
 	}
 
-	// Flush any buffered results and terminations
-	w.flushPending()
+	if conn := w.getConn(); conn != nil {
+		w.catchUp(conn)
+	}
 
 	w.resubscribeStreams(known)
 }

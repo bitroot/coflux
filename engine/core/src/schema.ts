@@ -700,7 +700,8 @@ export const migrations: readonly string[] = [
 
   -- The versions that were only being enabled or disabled: the pool as the
   -- one before had it.
-  CREATE TEMP TABLE switches AS
+  -- (Not temporary tables, as Cloud can't make them.)
+  CREATE TABLE switches AS
   SELECT v.workspace_id, v.name, v.version, v.disabled, v.created_at, v.created_by
   FROM pool_versions v
   WHERE v.definition IS NOT NULL AND v.restored IS NULL
@@ -712,7 +713,7 @@ export const migrations: readonly string[] = [
 
   -- What's left of each, by the version that it's now part of: the latest
   -- before it that's staying.
-  CREATE TEMP TABLE switched AS
+  CREATE TABLE switched AS
   SELECT s.workspace_id, s.name, s.version, (
     SELECT MAX(p.version) FROM pool_versions p
     WHERE p.workspace_id = s.workspace_id AND p.name = s.name AND p.version < s.version
