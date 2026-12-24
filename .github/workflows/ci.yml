@@ -308,14 +308,8 @@ jobs:
           - os: linux
             arch: arm64
             runner: ubuntu-24.04-arm
-          - os: darwin
-            arch: amd64
-            runner: macos-15-intel
-          - os: darwin
-            arch: arm64
-            runner: macos-latest
     runs-on: ${{ matrix.runner }}
-    steps:
+    steps: &build-engine-binary-steps
       - uses: actions/checkout@v4
 
       - name: Set up Node
@@ -361,3 +355,19 @@ jobs:
         with:
           name: coflux-engine-${{ matrix.os }}-${{ matrix.arch }}
           path: engine/dist/coflux-engine-*.gz*
+
+  # Apart from the Linux builds, so that `test-engine-binary` doesn't wait for a
+  # macOS runner, which GitHub can be short of.
+  build-engine-binary-macos:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: darwin
+            arch: amd64
+            runner: macos-15-intel
+          - os: darwin
+            arch: arm64
+            runner: macos-latest
+    runs-on: ${{ matrix.runner }}
+    steps: *build-engine-binary-steps
