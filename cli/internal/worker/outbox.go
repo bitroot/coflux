@@ -116,23 +116,30 @@ func (w *Worker) madeRoom() {
 
 // catchUp sends everything that's been kept on a new connection, after which
 // what comes next can be sent on it as it does. For each execution, that's in
-// the order the engine has to have it: its stream messages, then a suspend or
-// result, and then its termination.
+// the order the engine has to have it: its groups, its stream messages, then a
+// suspend or result, and then its termination.
 func (w *Worker) catchUp(conn *api.Connection) {
 	w.sendMu.Lock()
 	defer w.sendMu.Unlock()
 
 	w.mu.RLock()
 	ids := make([]string, 0, len(w.executions))
+	var groups [][]any
 	var messages []streamMessage
 	for id, state := range w.executions {
 		ids = append(ids, id)
+		groups = append(groups, state.groups...)
 		messages = append(messages, state.unsynced...)
 	}
 	w.mu.RUnlock()
 
 	w.caughtUp = conn
 	w.syncing = false
+	for _, params := range groups {
+		if conn.Notify("register_group", params...) != nil {
+			return
+		}
+	}
 	for _, message := range messages {
 		// Failing means that this connection has gone too.
 		if conn.Notify(message.request, message.params...) != nil {
@@ -178,12 +185,16 @@ func (w *Worker) sendResult(executionID string) {
 	w.mu.RLock()
 	var request string
 	var value any
+	var timedOut bool
 	if state, ok := w.executions[executionID]; ok {
-		request, value = state.pendingNotify, state.pendingValue
+		request, value, timedOut = state.pendingNotify, state.pendingValue, state.timedOut
 	}
 	w.mu.RUnlock()
 	if request != "" {
 		w.sendKept(executionID, request, executionID, value)
+	}
+	if timedOut {
+		w.sendKept(executionID, "put_timeout", executionID, nil)
 	}
 }
 

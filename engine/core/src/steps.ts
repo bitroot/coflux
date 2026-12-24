@@ -168,6 +168,7 @@ function insertStep(
   spec: StepSpec,
   options: StepOptions,
   memoKey: string | null,
+  requestKey: number | null = null,
 ) {
   const step = {
     module: spec.module,
@@ -179,8 +180,8 @@ function insertStep(
   };
   state.sql.run(
     `INSERT INTO steps (run_id, number, parent_step, parent_attempt, module, target,
-       type, arguments, options, memo_key, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       type, arguments, options, memo_key, request_key, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     runId,
     number,
     step.parent_step,
@@ -191,6 +192,7 @@ function insertStep(
     step.arguments,
     step.options,
     memoKey,
+    requestKey,
     state.now(),
   );
   return step;
@@ -345,14 +347,28 @@ export function registerGroup(
 }
 
 // A step submitted by a running execution, or the one it's memoised to. Or
-// the limit that a new step would be past.
+// the limit that a new step would be past. If the request has a key, and has
+// already made a step, that's the answer again.
 export function createChild(
   state: State,
   parent: Key,
   workspaceId: number,
   spec: StepSpec,
   group: Json,
+  requestKey: number | null = null,
 ): string | Exceeded {
+  if (requestKey !== null) {
+    const made = state.sql.get<{ number: number }>(
+      `SELECT number FROM steps
+       WHERE run_id = ? AND parent_step = ? AND parent_attempt = ? AND request_key = ?`,
+      parent.runId,
+      parent.step,
+      parent.attempt,
+      requestKey,
+    );
+    if (made) return `${parent.run}:${made.number}:1`;
+  }
+
   const run = state.sql.get<{ options: string }>(
     "SELECT options FROM runs WHERE id = ?",
     parent.runId,
@@ -379,7 +395,7 @@ export function createChild(
     runOptions.requires,
   );
   if (typeof group === "number") options.groupId = group;
-  const step = insertStep(state, parent.runId, number, parent, spec, options, memoKey);
+  const step = insertStep(state, parent.runId, number, parent, spec, options, memoKey, requestKey);
   schedule(
     state,
     { ...parent, step: number, attempt: 1 },

@@ -29,7 +29,7 @@ type recordingSink struct {
 	hold   chan struct{}
 }
 
-func (s *recordingSink) SetCheckpoints(ctx context.Context, executionID string, set map[string]*adapter.Value, reset []string) error {
+func (s *recordingSink) SetCheckpoints(ctx context.Context, executionID string, set map[string]*adapter.Value, reset []string, _ bool) error {
 	s.mu.Lock()
 	hold, fail := s.hold, s.fail
 	s.mu.Unlock()

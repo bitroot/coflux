@@ -61,6 +61,7 @@ Changes:
 - Gives a workflow submitted from another its `timeout` and `recurrent`, which were dropped.
 - Abandons an execution, to be retried as its options say, that a worker doesn't report once it's reconnected: one lost along with its last connection, which used to keep its slot.
 - Answers a worker's `sync` once everything the worker sent before it has been handled, so that the worker knows what it needn't send again.
+- Takes a key with a worker's `submit` and `catalog_publish`, and answers one that it's already had with the execution or version it made then, so that a worker that lost its connection before the answer can ask again.
 - Restricts a project id to one label of a hostname.
 - Requires a run's topics, and `cancel_execution`, to name a workspace the run belongs to.
 - Refuses input schema patterns that can take exponential time to match.

@@ -449,3 +449,32 @@ test("a worker is told once what it sent has been handled, and what it sends aga
   assert.deepEqual(items.map((item: any) => item.sequence), [0, 1, 2]);
   assert.equal(closure.reason, "complete");
 });
+
+// A connection lost with a reply on it: the worker asks again on the next, and
+// can't know whether it was heard the first time.
+test("a request that's sent again with its key makes nothing more", () => {
+  const { harness, workspace } = setup();
+  const sessionId = harness.worker("a", workspace, ["ok", "child"]);
+  const { runId, executionId } = harness.submit(workspace);
+  const submit = (key?: number) =>
+    ["test", "child", "task", [], executionId, null, null, null, null, null, 0, null, null, null, 0, null, null, key];
+  const publish = (value: unknown, key?: number) => [executionId, "models/m", ["raw", value, []], key];
+
+  const child = harness.reply("a", harness.call("a", "submit", submit(1)))[2];
+  assert.equal(harness.reply("a", harness.call("a", "catalog_publish", publish("v1", 2)))[2], 1);
+  assert.equal(harness.reply("a", harness.call("a", "catalog_publish", publish("v2", 3)))[2], 2);
+
+  harness.disconnect("a");
+  harness.restart();
+  harness.reconnect("b", workspace, sessionId);
+  const ask = (request: string, params: unknown[]) =>
+    harness.reply("b", harness.call("b", request, params))[2];
+  assert.deepEqual(ask("submit", submit(1)), child);
+  assert.equal(ask("catalog_publish", publish("v1", 2)), 1, "though there's one since");
+  assert.equal(Object.keys(harness.topic(workspace, runId).steps).length, 2);
+
+  // The same again with another key, or none, is another.
+  const others = [submit(4), submit(), submit()].map((params) => ask("submit", params)[0]);
+  assert.equal(new Set([child[0], ...others]).size, 4);
+  assert.equal(ask("catalog_publish", publish("v1", 5)), 3);
+});

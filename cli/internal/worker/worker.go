@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/bitroot/coflux/cli/internal/adapter"
@@ -78,7 +79,13 @@ type Worker struct {
 	// treats SIGTERM: drain, then exit.
 	stopCh   chan struct{}
 	stopOnce sync.Once
-	connCh   chan struct{} // closed when a new connection is established
+	// The connection, once it can be asked things on (see request), and closed
+	// and replaced when there is one.
+	ready   *api.Connection
+	readyCh chan struct{}
+	// Closed when the worker won't connect again.
+	stopped        chan struct{}
+	lastRequestKey atomic.Int64
 
 	mu         sync.RWMutex
 	executions map[string]*executionState
@@ -154,11 +161,19 @@ type executionState struct {
 	// Buffered result (set when execution finishes, cleared after successful send)
 	pendingNotify string // "put_result" or "put_error", empty if nothing pending
 	pendingValue  any    // engine-format value or error tuple
+	// Set if it ran out of time. It may have had a result by then, and only been
+	// finishing its streams, or waiting to reconnect. The engine is told both,
+	// and the first stands.
+	timedOut bool
 
 	// The params of the suspend that was asked for, if one was. Kept, as a
 	// result is, to be sent again on reconnecting: the process waits to be
 	// stopped, which it never would be if this was lost.
 	pendingSuspend []any
+
+	// The params of each register_group. They're sent again on reconnecting, as
+	// a group's limit only applies to a child if the engine has the group first.
+	groups [][]any
 
 	// What's been said about streams it's producing that the engine might not
 	// have had, in order.
@@ -181,7 +196,8 @@ func New(cfg *config.Config, adp adapter.Adapter, session string, logger *slog.L
 		adapter:          adp,
 		session:          session,
 		logger:           logger,
-		connCh:           make(chan struct{}),
+		readyCh:          make(chan struct{}),
+		stopped:          make(chan struct{}),
 		stopCh:           make(chan struct{}),
 		executions:       make(map[string]*executionState),
 		streamSubs:       make(map[streamSubKey]*streamSubscription),
@@ -210,48 +226,17 @@ func (w *Worker) getConn() *api.Connection {
 }
 
 // setConn sets the current connection (thread-safe).
-// When a non-nil connection is set, any goroutines waiting in waitForConn are unblocked.
 func (w *Worker) setConn(conn *api.Connection) {
 	w.connMu.Lock()
 	defer w.connMu.Unlock()
 	w.conn = conn
-	if conn != nil {
-		close(w.connCh)
-		w.connCh = make(chan struct{})
+	if conn == nil {
+		w.ready = nil
 	}
 }
 
 // ErrNotConnected is returned when an operation requires an active connection
 var ErrNotConnected = fmt.Errorf("not connected to the engine")
-
-// isConnectionError returns true if the error is due to a lost/closed connection.
-func isConnectionError(err error) bool {
-	if err == nil {
-		return false
-	}
-	if errors.Is(err, ErrNotConnected) {
-		return true
-	}
-	return errors.Is(err, api.ErrConnectionLost)
-}
-
-// waitForConn blocks until a connection is available or the context is cancelled.
-func (w *Worker) waitForConn(ctx context.Context) (*api.Connection, error) {
-	for {
-		w.connMu.RLock()
-		conn := w.conn
-		ch := w.connCh
-		w.connMu.RUnlock()
-		if conn != nil {
-			return conn, nil
-		}
-		select {
-		case <-ch:
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		}
-	}
-}
 
 // requireConn returns the current connection or an error if not connected
 func (w *Worker) requireConn() (*api.Connection, error) {
@@ -420,6 +405,9 @@ func (w *Worker) Run(ctx context.Context, modules []string, register bool) error
 		return fmt.Errorf("failed to start executor pool: %w", err)
 	}
 	defer w.pool.Stop()
+
+	// Before the pool stops, which waits for anything that's waiting for this.
+	defer close(w.stopped)
 
 	// Run with reconnection loop
 	return w.runWithReconnect(ctx, targets)
@@ -1283,12 +1271,8 @@ func (w *Worker) SubmitExecution(ctx context.Context, params *adapter.SubmitExec
 		concurrencyConfig = c
 	}
 
-	// Engine expects: module, target, type, arguments, parent_id, group_id, wait_for, cache, defer, memo, delay, retries, recurrent, requires, timeout, streams, concurrency
-	conn, err := w.requireConn()
-	if err != nil {
-		return nil, err
-	}
-	result, err := conn.Request(ctx, "submit",
+	// Engine expects: module, target, type, arguments, parent_id, group_id, wait_for, cache, defer, memo, delay, retries, recurrent, requires, timeout, streams, concurrency, key
+	result, err := w.request(ctx, params.ExecutionID, "submit",
 		module,             // module
 		name,               // target
 		targetType,         // type
@@ -1306,6 +1290,7 @@ func (w *Worker) SubmitExecution(ctx context.Context, params *adapter.SubmitExec
 		timeout,            // timeout
 		streams,            // streams
 		concurrencyConfig,  // concurrency
+		w.requestKey(),     // key
 	)
 	if err != nil {
 		return nil, err
@@ -1370,27 +1355,15 @@ func (w *Worker) processReferences(refs [][]any) ([]any, error) {
 }
 
 func (w *Worker) Select(ctx context.Context, params *adapter.SelectParams) (*adapter.SelectResult, error) {
-	var result any
-	for {
-		conn, err := w.waitForConn(ctx)
-		if err != nil {
-			return nil, err
-		}
-		result, err = conn.Request(ctx, "select",
-			params.Handles,
-			params.ExecutionID,
-			params.TimeoutMs,
-			params.Suspend,
-			params.CancelRemaining,
-		)
-		if err != nil {
-			if isConnectionError(err) {
-				w.logger.Debug("retrying select after reconnect")
-				continue
-			}
-			return nil, err
-		}
-		break
+	result, err := w.request(ctx, params.ExecutionID, "select",
+		params.Handles,
+		params.ExecutionID,
+		params.TimeoutMs,
+		params.Suspend,
+		params.CancelRemaining,
+	)
+	if err != nil {
+		return nil, err
 	}
 
 	if result == nil {
@@ -1483,11 +1456,6 @@ func (w *Worker) engineValueToAdapter(valueArr []any) (*adapter.Value, error) {
 }
 
 func (w *Worker) SubmitInput(ctx context.Context, params *adapter.SubmitInputParams) (string, error) {
-	conn, err := w.requireConn()
-	if err != nil {
-		return "", err
-	}
-
 	// Convert placeholder values to engine format
 	var enginePlaceholders map[string]any
 	if params.Placeholders != nil {
@@ -1515,7 +1483,7 @@ func (w *Worker) SubmitInput(ctx context.Context, params *adapter.SubmitInputPar
 		params.Requires,
 	}
 
-	result, err := conn.Request(ctx, "submit_input", reqParams...)
+	result, err := w.request(ctx, params.ExecutionID, "submit_input", reqParams...)
 	if err != nil {
 		return "", err
 	}
@@ -1567,11 +1535,7 @@ func (w *Worker) PersistAsset(ctx context.Context, executionID string, paths map
 	}
 
 	// Python params: (execution_id, name, entries)
-	conn, err := w.requireConn()
-	if err != nil {
-		return nil, err
-	}
-	result, err := conn.Request(ctx, "put_asset", executionID, name, entries)
+	result, err := w.request(ctx, executionID, "put_asset", executionID, name, entries)
 	if err != nil {
 		return nil, err
 	}
@@ -1593,11 +1557,7 @@ func (w *Worker) PersistAsset(ctx context.Context, executionID string, paths map
 
 func (w *Worker) GetAsset(ctx context.Context, executionID string, assetID string) (map[string]any, error) {
 	// Python params: (asset_id, execution_id)
-	conn, err := w.requireConn()
-	if err != nil {
-		return nil, err
-	}
-	result, err := conn.Request(ctx, "get_asset", assetID, executionID)
+	result, err := w.request(ctx, executionID, "get_asset", assetID, executionID)
 	if err != nil {
 		return nil, err
 	}
@@ -1617,15 +1577,11 @@ func (w *Worker) GetAsset(ctx context.Context, executionID string, assetID strin
 // is the resulting version's number: the existing version's when the head
 // already held that value.
 func (w *Worker) CatalogPublish(ctx context.Context, executionID, path string, value *adapter.Value) (int64, error) {
-	conn, err := w.requireConn()
-	if err != nil {
-		return 0, err
-	}
 	engineValue, err := w.convertValueToEngineFormat(value)
 	if err != nil {
 		return 0, err
 	}
-	result, err := conn.Request(ctx, "catalog_publish", executionID, path, engineValue)
+	result, err := w.request(ctx, executionID, "catalog_publish", executionID, path, engineValue, w.requestKey())
 	if err != nil {
 		return 0, catalogRequestError(err)
 	}
@@ -1640,15 +1596,11 @@ func (w *Worker) CatalogPublish(ctx context.Context, executionID, path string, v
 // or a named version, downloading a blob-backed value so the adapter gets
 // a local path. A nil result with no error means nothing is there.
 func (w *Worker) CatalogGet(ctx context.Context, executionID, path string, number *int64) (*adapter.CatalogGetResult, error) {
-	conn, err := w.requireConn()
-	if err != nil {
-		return nil, err
-	}
 	var numberArg any
 	if number != nil {
 		numberArg = *number
 	}
-	result, err := conn.Request(ctx, "catalog_get", executionID, path, numberArg)
+	result, err := w.request(ctx, executionID, "catalog_get", executionID, path, numberArg)
 	if err != nil {
 		return nil, catalogRequestError(err)
 	}
@@ -1768,10 +1720,13 @@ func (w *Worker) FlushBuffers(ctx context.Context, executionID string) error {
 // so the two directions don't share a method name.
 type checkpointSink struct{ w *Worker }
 
-func (s checkpointSink) SetCheckpoints(ctx context.Context, executionID string, set map[string]*adapter.Value, reset []string) error {
-	conn, err := s.w.requireConn()
-	if err != nil {
-		return err
+func (s checkpointSink) SetCheckpoints(ctx context.Context, executionID string, set map[string]*adapter.Value, reset []string, wait bool) error {
+	var conn *api.Connection
+	if !wait {
+		var err error
+		if conn, err = s.w.requireConn(); err != nil {
+			return err
+		}
 	}
 
 	// Values are composed here rather than in the adapter, so a value
@@ -1791,7 +1746,11 @@ func (s checkpointSink) SetCheckpoints(ctx context.Context, executionID string, 
 
 	// A request rather than a notification: the response is what makes a
 	// flush an actual barrier.
-	_, err = conn.Request(ctx, "checkpoint_update", executionID, composed, reset)
+	if wait {
+		_, err := s.w.request(ctx, executionID, "checkpoint_update", executionID, composed, reset)
+		return err
+	}
+	_, err := conn.Request(ctx, "checkpoint_update", executionID, composed, reset)
 	return err
 }
 
@@ -1823,12 +1782,21 @@ func (w *Worker) UploadBlob(ctx context.Context, executionID, sourcePath string)
 }
 
 func (w *Worker) RegisterGroup(ctx context.Context, executionID string, groupID int, name *string, concurrency int) error {
-	conn, err := w.requireConn()
-	if err != nil {
-		return err
-	}
 	// Engine params: (parent_id, group_id, name, concurrency)
-	return conn.Notify("register_group", executionID, groupID, name, concurrency)
+	params := []any{executionID, groupID, name, concurrency}
+
+	w.sendMu.Lock()
+	defer w.sendMu.Unlock()
+	w.mu.Lock()
+	state, ok := w.executions[executionID]
+	if ok {
+		state.groups = append(state.groups, params)
+	}
+	w.mu.Unlock()
+	if ok {
+		w.sendKept(executionID, "register_group", params...)
+	}
+	return nil
 }
 
 // StreamRegister declares an execution's k-th stream to the engine, which
@@ -1837,10 +1805,6 @@ func (w *Worker) RegisterGroup(ctx context.Context, executionID string, groupID 
 // than a notification: the producer needs the reply (id, index, head)
 // before it can embed the handle in its result or append anything.
 func (w *Worker) StreamRegister(ctx context.Context, executionID string, position int, buffer *int, timeoutMs *int) (*adapter.StreamRegisterResult, error) {
-	conn, err := w.waitForConn(ctx)
-	if err != nil {
-		return nil, err
-	}
 	// The wire protocol takes buffer and timeout_ms positionally; nil
 	// encodes to JSON null. Engine reads [execution_id, position, buffer,
 	// timeout_ms].
@@ -1851,7 +1815,7 @@ func (w *Worker) StreamRegister(ctx context.Context, executionID string, positio
 	if timeoutMs != nil {
 		timeoutArg = *timeoutMs
 	}
-	result, err := conn.Request(ctx, "stream_register", executionID, position, bufferArg, timeoutArg)
+	result, err := w.request(ctx, executionID, "stream_register", executionID, position, bufferArg, timeoutArg)
 	if err != nil {
 		return nil, err
 	}
@@ -1970,11 +1934,7 @@ func (w *Worker) StreamUnsubscribe(ctx context.Context, executionID string, subs
 }
 
 func (w *Worker) Cancel(ctx context.Context, executionID string, handles []adapter.SelectHandle) error {
-	conn, err := w.waitForConn(ctx)
-	if err != nil {
-		return err
-	}
-	_, err = conn.Request(ctx, "cancel", handles, executionID)
+	_, err := w.request(ctx, executionID, "cancel", handles, executionID)
 	return err
 }
 
@@ -2315,8 +2275,7 @@ func (w *Worker) ReportTimeout(ctx context.Context, executionID string) error {
 	w.mu.Lock()
 	state, ok := w.executions[executionID]
 	if ok {
-		state.pendingNotify = "put_timeout"
-		state.pendingValue = nil
+		state.timedOut = true
 		elapsed := time.Since(state.startTime).Round(time.Millisecond)
 		w.logger.Info("execution timed out", "execution_id", executionID, "target", state.target, "elapsed", elapsed)
 	}
@@ -2448,6 +2407,7 @@ func (w *Worker) handleSession(executionIDs []string) {
 
 	if conn := w.getConn(); conn != nil {
 		w.catchUp(conn)
+		w.setReady(conn)
 	}
 
 	w.resubscribeStreams(known)

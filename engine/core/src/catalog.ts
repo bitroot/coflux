@@ -149,14 +149,25 @@ export const missingAsset = (value: Stored) =>
 
 // Publishes a value, unless it's what the path already holds as the publisher
 // sees it, in which case that version is the answer. That's what makes a publish
-// safe to repeat after a suspension.
+// safe to repeat after a suspension. If the request has a key, and has already
+// published a version, that's the answer, whatever's been published since.
 export function publish(
   state: State,
   path: string,
   workspaceId: number,
   value: Stored,
   publisher: Key | null,
+  requestKey: number | null = null,
 ): { version: Json; number: number; created: boolean } {
+  const by = publisher && `${publisher.run}:${publisher.step}:${publisher.attempt}`;
+  if (by !== null && requestKey !== null) {
+    const made = state.sql.get<VersionRow>(
+      `SELECT ${COLUMNS} FROM catalog_versions WHERE published_by = ? AND request_key = ?`,
+      by,
+      requestKey,
+    );
+    if (made) return { version: versionValue(state, made), number: made.number, created: false };
+  }
   const existing = head(state, path, state.chain(workspaceId));
   if (existing && sameValue(JSON.parse(existing.value) as Stored, value)) {
     return { version: versionValue(state, existing), number: existing.number, created: false };
@@ -167,14 +178,15 @@ export function publish(
   )!;
   const row = state.sql.get<VersionRow>(
     `INSERT INTO catalog_versions (path, number, workspace_id, value, published_by, created_by,
-       created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING ${COLUMNS}`,
+       request_key, created_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING ${COLUMNS}`,
     path,
     number,
     workspaceId,
     JSON.stringify(value),
-    publisher && `${publisher.run}:${publisher.step}:${publisher.attempt}`,
+    by,
     principalJson(state.actor),
+    requestKey,
     state.now(),
   )!;
   if (publisher) recordPublished(state, publisher, row.id);

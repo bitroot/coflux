@@ -795,4 +795,21 @@ export const migrations: readonly string[] = [
   -- answered it.
   ALTER TABLE parked_calls ADD COLUMN cancel_remaining INTEGER NOT NULL DEFAULT 0;
   `,
+  `
+  -- What a worker called the request that made this, so that when it's sent
+  -- again, the reply having been lost with the connection, it isn't made again.
+  -- Unique among the requests of the attempt that asked, and null for a run's
+  -- first step or a version published through the API.
+  ALTER TABLE steps ADD COLUMN request_key INTEGER;
+  ALTER TABLE catalog_versions ADD COLUMN request_key INTEGER;
+
+  -- A key is looked for on every submit, so it's in the index of a step's
+  -- children, rather than all of them being gone through or there being another
+  -- index to write to.
+  DROP INDEX steps_parent;
+  CREATE INDEX steps_parent ON steps (run_id, parent_step, parent_attempt, request_key)
+    WHERE parent_step IS NOT NULL;
+  CREATE INDEX catalog_versions_request ON catalog_versions (published_by, request_key)
+    WHERE request_key IS NOT NULL;
+  `,
 ];

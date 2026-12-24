@@ -334,6 +334,12 @@ loop:
 		if err != nil {
 			// Check if this was a timeout
 			if execCtx.Err() == context.DeadlineExceeded && ctx.Err() == nil {
+				if resultReported && exec.IsClosed() {
+					// It had finished, and only we were late: its result can
+					// have had to wait for a connection.
+					execCtx = ctx
+					continue
+				}
 				logger.Info("execution timed out", "timeout_ms", timeoutMs)
 				timedOut = true
 				p.mu.Lock()
@@ -380,13 +386,14 @@ loop:
 			// committed. Stop reading only when the adapter process exits
 			// (Receive returns an error), which happens after wait_all in
 			// the adapter drains every generator.
-			p.handleExecutionResult(execCtx, executionID, params, logger)
+			// Not with the deadline, which it has met.
+			p.handleExecutionResult(ctx, executionID, params, logger)
 			resultReported = true
 
 		case "execution_error":
 			// Error is terminal — a task that raised before yielding any
 			// generators has nothing to stream. Stop reading.
-			p.handleExecutionError(execCtx, executionID, params, logger)
+			p.handleExecutionError(ctx, executionID, params, logger)
 			break loop
 
 		case "log":

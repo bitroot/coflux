@@ -68,6 +68,8 @@ Fixes:
 - Tells the engine that an execution has ended when its arguments can't be fetched or its process can't be started, which kept its slot.
 - Fetches an execution's arguments, and stream items, without holding up anything else the engine says, such as an abort. A blob store that doesn't start answering within 60 seconds is given up on.
 - Asks again for an execution to be suspended, when the connection is lost before the engine hears of it. The execution was left waiting to be stopped.
+- Asks the engine again, once there's a connection, for whatever an execution was asking when the connection was lost, or while there was none: submitting a child or an input, publishing to or reading the catalog, putting or getting an asset, and flushing checkpoints, for instance. The execution was given an error. A child is only made once, though the engine may be asked for it twice.
+- Sends an execution's last checkpoint before its result when both were given while there was no connection. The checkpoint was lost.
 - Sends again the items of a stream, and its close, that the engine hasn't confirmed when the connection is lost, in order. They were dropped, which left gaps in the stream, and had a step that had succeeded run again when the close was among them. While there's no connection, up to 1,000 are kept for each execution, after which its producer waits.
 - Closes a stream with an error when one of its items can't be stored, and ends a consumer's subscription with one when an item can't be fetched, rather than going on without it.
 - Waits to send a message to the engine when many are queued, rather than dropping it.

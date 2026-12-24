@@ -371,19 +371,26 @@ function refuseCatalogWait(state: State, id: string, path: Json): void {
 }
 
 function catalogPublish(state: State, session: Session, message: WorkerMessage): void {
-  const [id, path, value] = message.params as [string, Json, Json[]];
+  const [id, path, value, key] = message.params as [string, Json, Json[], Json | undefined];
   const fail = (error: string) => state.send(session.conn!, [3, message.id!, error]);
   if (!validPath(path)) return fail("invalid_path");
   const stored = formatValue(value, state);
   if (missingAsset(stored)) return fail("asset_not_found");
-  const key = executionKey(state, id)!;
+  const publisher = executionKey(state, id)!;
   const { workspace_id } = state.sql.get<{ workspace_id: number }>(
     "SELECT workspace_id FROM executions WHERE run_id = ? AND step = ? AND attempt = ?",
-    key.runId,
-    key.step,
-    key.attempt,
+    publisher.runId,
+    publisher.step,
+    publisher.attempt,
   )!;
-  const { number } = publishCatalog(state, path, workspace_id, stored, key);
+  const { number } = publishCatalog(
+    state,
+    path,
+    workspace_id,
+    stored,
+    publisher,
+    requestKey(key),
+  );
   state.send(session.conn!, [2, message.id!, number]);
 }
 
@@ -428,6 +435,11 @@ function ownedByRow(state: State, session: Session, id: string): boolean {
   return row?.session_id === session.id;
 }
 
+// What a worker calls a request that makes something, for it to be known if it's
+// sent again. Without one, it's taken as new.
+const requestKey = (value: Json | undefined): number | null =>
+  Number.isSafeInteger(value) ? (value as number) : null;
+
 function submit(state: State, session: Session, message: WorkerMessage): void {
   const [
     module,
@@ -447,6 +459,7 @@ function submit(state: State, session: Session, message: WorkerMessage): void {
     timeoutMs,
     streams,
     concurrency,
+    key,
   ] = message.params as [
     string,
     string,
@@ -465,6 +478,7 @@ function submit(state: State, session: Session, message: WorkerMessage): void {
     number | null | undefined,
     Json,
     Json,
+    Json | undefined,
   ];
   if (!session.running.has(parent)) return state.close(session.conn!, "execution_invalid");
   const id = createChild(
@@ -489,6 +503,7 @@ function submit(state: State, session: Session, message: WorkerMessage): void {
       concurrency: parseConcurrency(concurrency),
     },
     group,
+    requestKey(key),
   );
   if (typeof id !== "string") {
     return state.send(session.conn!, [3, message.id!, "limit_exceeded", id]);
